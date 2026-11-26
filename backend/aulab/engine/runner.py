@@ -297,6 +297,7 @@ def run_backtest_from_df(
     cerebro.addstrategy(
         strategy_cls,
         instrument=instrument,
+        timeframe=timeframe,
         contract_size=cost.contract_size,
         margin_mode=cost.margin_mode,
         margin_rate=cost.margin_rate,

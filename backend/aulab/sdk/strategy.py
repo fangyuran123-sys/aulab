@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import backtrader as bt
 
+from aulab.data.session import TIMEFRAME_MINUTES
 from aulab.domain import (
     INSTRUMENT_PRESETS,
     ExecutionRecord,
@@ -39,6 +41,7 @@ class BaseGoldStrategy(bt.Strategy):
 
     params = (
         ("instrument", "AU"),
+        ("timeframe", "15m"),
         ("contract_size", 1000.0),
         ("margin_mode", "rate"),
         ("margin_rate", 0.12),
@@ -50,6 +53,7 @@ class BaseGoldStrategy(bt.Strategy):
 
     def __init__(self) -> None:
         self._instrument: InstrumentCode = self.p.instrument
+        self._timeframe: str = str(self.p.timeframe)
         self._contract_size: float = float(self.p.contract_size)
         self._margin_mode: str = str(self.p.margin_mode)
         self._margin_rate: float = float(self.p.margin_rate)
@@ -117,8 +121,6 @@ class BaseGoldStrategy(bt.Strategy):
 
     def in_session(self) -> bool:
         """Return True if current bar lies inside any Trading Session window."""
-        from zoneinfo import ZoneInfo
-
         spec = INSTRUMENT_PRESETS[self._instrument].session
         local_t = self.bar_datetime().astimezone(ZoneInfo(spec.timezone)).time()
         for win in spec.windows:
@@ -132,19 +134,23 @@ class BaseGoldStrategy(bt.Strategy):
         return False
 
     def is_session_close_bar(self, minutes_before: int = 15) -> bool:
-        """Return True when current bar is within `minutes_before` of day close."""
-        from datetime import datetime as dt
-        from datetime import timedelta
-        from zoneinfo import ZoneInfo
+        """Return True when current bar reaches the pre-close exit window.
 
+        Accounts for left-labeled bar duration (`self._timeframe`) and Next-Bar Open
+        execution so an exit order fills before the session closes rather than rolling
+        into the next trading session.
+        """
         spec = INSTRUMENT_PRESETS[self._instrument].session
         local_dt = self.bar_datetime().astimezone(ZoneInfo(spec.timezone))
         # Use day session close when present; otherwise use the overnight session's close (e.g. GC 16:00 CT).
         non_overnight = [w.end for w in spec.windows if not w.overnight]
         close_time = max(non_overnight) if non_overnight else spec.windows[-1].end
-        close_dt = dt.combine(local_dt.date(), close_time, tzinfo=local_dt.tzinfo)
-        delta = close_dt - local_dt
-        return timedelta(0) <= delta <= timedelta(minutes=minutes_before)
+        bar_minutes = TIMEFRAME_MINUTES.get(self._timeframe, 15)
+        bar_end = local_dt + timedelta(minutes=bar_minutes)
+        close_dt = datetime.combine(local_dt.date(), close_time, tzinfo=local_dt.tzinfo)
+        effective_lead = timedelta(minutes=max(minutes_before, bar_minutes))
+        delta = close_dt - bar_end
+        return timedelta(0) <= delta <= effective_lead or local_dt.time() == close_time
 
     # --- Order & risk primitives -------------------------------------------
 

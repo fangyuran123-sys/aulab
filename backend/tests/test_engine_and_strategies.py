@@ -127,26 +127,50 @@ def test_discover_builtin_strategies_and_gc_session_close() -> None:
     assert discovered["builtin_intraday_breakout"].category == "日内突破"
 
     class CloseProbeStrategy(BaseGoldStrategy):
-        def __init__(self) -> None:
+        def on_init(self) -> None:
             self.closed_hits: list[datetime] = []
-            super().__init__()
 
         def on_bar(self) -> None:
-            if self.is_session_close_bar(minutes_before=15):
+            if self.is_session_close_bar(minutes_before=10):
                 self.closed_hits.append(self.bar_datetime())
 
-    # 2026-10-12 15:50 America/Chicago (CDT = UTC-5 -> 20:50 UTC) is 10m before GC 16:00 close
+    # GC 15m: 15:30 CT (20:30 UTC in CDT) ends at 15:45 CT; 15:45 CT ends at 16:00 CT close.
+    # Even with minutes_before=10, effective_lead=max(10, 15)=15m catches 15:30 CT so exit fills on 15:45 open.
     gc_bars = pd.DataFrame(
         [
             {"timestamp": datetime(2026, 10, 12, 19, 0, tzinfo=UTC), "open": 2650.0, "high": 2652.0, "low": 2648.0, "close": 2651.0, "volume": 100.0},
-            {"timestamp": datetime(2026, 10, 12, 20, 50, tzinfo=UTC), "open": 2651.0, "high": 2653.0, "low": 2650.0, "close": 2652.0, "volume": 100.0},
-            {"timestamp": datetime(2026, 10, 12, 22, 10, tzinfo=UTC), "open": 2652.0, "high": 2654.0, "low": 2651.0, "close": 2653.0, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 12, 20, 30, tzinfo=UTC), "open": 2651.0, "high": 2653.0, "low": 2650.0, "close": 2652.0, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 12, 20, 45, tzinfo=UTC), "open": 2651.5, "high": 2653.0, "low": 2650.0, "close": 2652.5, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 12, 22, 15, tzinfo=UTC), "open": 2652.0, "high": 2654.0, "low": 2651.0, "close": 2653.0, "volume": 100.0},
         ]
     )
     res, _, _ = run_backtest_from_df(
         gc_bars, CloseProbeStrategy, "GC", "15m", INSTRUMENT_PRESETS["GC"].default_cost
     )
     assert res.metrics.currency == "USD"
+
+    # Verify AU 15m triggers 14:30 CST (06:30 UTC) -> fills 14:45 open before 15:00 close
+    class ExitBeforeCloseStrat(BaseGoldStrategy):
+        def on_bar(self) -> None:
+            if self.is_session_close_bar(minutes_before=10):
+                self.close_position("flat")
+            elif self.get_position() == 0:
+                self.open_long(size=1)
+
+    au_bars = pd.DataFrame(
+        [
+            {"timestamp": datetime(2026, 10, 13, 6, 0, tzinfo=UTC), "open": 600.0, "high": 601.0, "low": 599.0, "close": 600.5, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 13, 6, 15, tzinfo=UTC), "open": 601.0, "high": 602.0, "low": 600.0, "close": 601.5, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 13, 6, 30, tzinfo=UTC), "open": 602.0, "high": 603.0, "low": 601.0, "close": 602.5, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 13, 6, 45, tzinfo=UTC), "open": 603.0, "high": 604.0, "low": 602.0, "close": 603.5, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 13, 13, 0, tzinfo=UTC), "open": 604.0, "high": 605.0, "low": 603.0, "close": 604.5, "volume": 100.0},
+        ]
+    )
+    au_res, _, _ = run_backtest_from_df(
+        au_bars, ExitBeforeCloseStrat, "AU", "15m", INSTRUMENT_PRESETS["AU"].default_cost
+    )
+    assert len(au_res.trades) == 1
+    assert au_res.trades[0].exit_time == datetime(2026, 10, 13, 6, 45, tzinfo=UTC)
 
 
 def test_fixed_margin_per_lot_mode() -> None:
