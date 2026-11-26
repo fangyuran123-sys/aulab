@@ -16,15 +16,23 @@ from pydantic import BaseModel
 from aulab.config import Settings
 from aulab.data.session import validate_timeframe_order
 from aulab.db.market_pg import inspect_columns, inspect_tables, preview_datasource
-from aulab.db.state import BacktestRunRow, DataSourceConfigRow, StateStore, StrategyDraftRow
+from aulab.db.state import (
+    BacktestRunRow,
+    DataSourceConfigRow,
+    StateStore,
+    StrategyDraftRow,
+    SweepRunRow,
+)
 from aulab.domain import (
     INSTRUMENT_PRESETS,
     BacktestRequest,
     DataSourceMapping,
     ParamSpec,
     StrategySummary,
+    SweepRequest,
 )
 from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
+from aulab.engine.sweep import expand_param_combinations
 from aulab.engine.worker import cancel_run_subprocess, run_job_in_subprocess
 from aulab.strategies.builtin import BUILTIN_STRATEGIES
 
@@ -553,3 +561,215 @@ async def stream_backtest_status(run_id: str, request: Request) -> StreamingResp
             await asyncio.sleep(0.5)
 
     return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+# --- Parameter Sweeps (Grid / Random + IS/OOS) ------------------------------
+
+
+def _resolve_strategy_and_ds(
+    strategy_id: str,
+    datasource_id: str,
+    timeframe: str,
+    store: StateStore,
+) -> tuple[StrategySummary, DataSourceMapping]:
+    if strategy_id in BUILTIN_STRATEGIES:
+        summary = _builtin_to_summary(strategy_id)
+    else:
+        with store.session() as db:
+            draft = db.get(StrategyDraftRow, strategy_id)
+            if not draft:
+                raise HTTPException(status_code=404, detail="Strategy not found")
+            summary = _draft_to_summary(draft)
+
+    try:
+        extract_strategy_meta(summary.code)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Strategy validation failed: {exc}") from exc
+
+    with store.session() as db:
+        ds_row = db.get(DataSourceConfigRow, datasource_id)
+        if not ds_row:
+            raise HTTPException(status_code=404, detail="Datasource not found")
+        ds_mapping = _row_to_mapping(ds_row)
+
+    try:
+        validate_timeframe_order(ds_mapping.source_timeframe, timeframe)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return summary, ds_mapping
+
+
+async def _execute_sweep_task(
+    sweep_id: str,
+    job_payload: dict[str, Any],
+    store: StateStore,
+    timeout_sec: int,
+) -> None:
+    with store.session() as db:
+        row = db.get(SweepRunRow, sweep_id)
+        if not row or row.status == "cancelled":
+            return
+        row.status = "running"
+        db.commit()
+
+    def _on_progress(done: int, total: int) -> None:
+        with store.session() as db:
+            row = db.get(SweepRunRow, sweep_id)
+            if row:
+                row.progress_done = done
+                row.progress_total = total
+                db.commit()
+
+    try:
+        output = await run_job_in_subprocess(
+            sweep_id, job_payload, max(timeout_sec, 300), on_progress=_on_progress
+        )
+        with store.session() as db:
+            row = db.get(SweepRunRow, sweep_id)
+            if not row or row.status == "cancelled":
+                return
+            row.status = "succeeded"
+            row.progress_done = row.progress_total
+            row.results_json = json.dumps(output["sweep"])
+            row.finished_at = datetime.now(UTC)
+            db.commit()
+    except asyncio.CancelledError:
+        with store.session() as db:
+            row = db.get(SweepRunRow, sweep_id)
+            if row:
+                row.status = "cancelled"
+                row.finished_at = datetime.now(UTC)
+                db.commit()
+    except Exception as exc:
+        with store.session() as db:
+            row = db.get(SweepRunRow, sweep_id)
+            if row and row.status != "cancelled":
+                row.status = "failed"
+                row.error_message = str(exc)
+                row.finished_at = datetime.now(UTC)
+                db.commit()
+
+
+@router.post("/sweeps")
+def submit_sweep(
+    payload: SweepRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+) -> dict[str, Any]:
+    store = _store(request)
+    settings = _settings(request)
+    summary, ds_mapping = _resolve_strategy_and_ds(
+        payload.strategy_id, payload.datasource_id, payload.timeframe, store
+    )
+
+    try:
+        combos = expand_param_combinations(
+            summary.params, payload.axes, payload.method, payload.max_trials
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    cost = payload.cost_override or INSTRUMENT_PRESETS[payload.instrument].default_cost
+    sweep_id = uuid4().hex
+    with store.session() as db:
+        row = SweepRunRow(
+            id=sweep_id,
+            status="pending",
+            strategy_id=summary.id,
+            strategy_name=summary.name,
+            strategy_code_snapshot=summary.code,
+            instrument=payload.instrument,
+            datasource_id=payload.datasource_id,
+            timeframe=payload.timeframe,
+            config_json=payload.model_dump_json(),
+            progress_done=0,
+            progress_total=len(combos),
+        )
+        db.add(row)
+        db.commit()
+
+    job_payload = {
+        "mode": "sweep",
+        "default_pg_dsn": settings.market_pg_dsn,
+        "datasource": ds_mapping.model_dump(mode="json"),
+        "cost": cost.model_dump(mode="json"),
+        "instrument": payload.instrument,
+        "contract_mode": payload.contract_mode,
+        "contract": payload.contract,
+        "roll_adjust": payload.roll_adjust,
+        "timeframe": payload.timeframe,
+        "start_time": payload.start_time.isoformat(),
+        "end_time": payload.end_time.isoformat(),
+        "code": summary.code,
+        "combos": combos,
+        "objective": payload.objective,
+        "min_trades": payload.min_trades,
+        "oos_ratio": payload.oos_ratio,
+        "top_oos_count": payload.top_oos_count,
+        "close_on_end": payload.close_on_end,
+    }
+    background_tasks.add_task(
+        _execute_sweep_task, sweep_id, job_payload, store, settings.backtest_timeout_sec
+    )
+    return {"sweep_id": sweep_id, "status": "pending", "total_trials": len(combos)}
+
+
+@router.get("/sweeps")
+def list_sweeps(request: Request, limit: int = Query(30, ge=1, le=100)) -> list[dict[str, Any]]:
+    with _store(request).session() as db:
+        rows = db.query(SweepRunRow).order_by(SweepRunRow.created_at.desc()).limit(limit).all()
+        return [
+            {
+                "id": r.id,
+                "status": r.status,
+                "strategy_id": r.strategy_id,
+                "strategy_name": r.strategy_name,
+                "instrument": r.instrument,
+                "timeframe": r.timeframe,
+                "progress_done": r.progress_done,
+                "progress_total": r.progress_total,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+                "error_message": r.error_message,
+            }
+            for r in rows
+        ]
+
+
+@router.get("/sweeps/{sweep_id}")
+def get_sweep_detail(sweep_id: str, request: Request) -> dict[str, Any]:
+    with _store(request).session() as db:
+        r = db.get(SweepRunRow, sweep_id)
+        if not r:
+            raise HTTPException(status_code=404, detail="Sweep run not found")
+        return {
+            "id": r.id,
+            "status": r.status,
+            "strategy_id": r.strategy_id,
+            "strategy_name": r.strategy_name,
+            "instrument": r.instrument,
+            "datasource_id": r.datasource_id,
+            "timeframe": r.timeframe,
+            "config": json.loads(r.config_json),
+            "progress_done": r.progress_done,
+            "progress_total": r.progress_total,
+            "result": json.loads(r.results_json) if r.results_json else None,
+            "error_message": r.error_message,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+            "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+        }
+
+
+@router.post("/sweeps/{sweep_id}/cancel")
+async def cancel_sweep(sweep_id: str, request: Request) -> dict[str, Any]:
+    killed = await cancel_run_subprocess(sweep_id)
+    with _store(request).session() as db:
+        r = db.get(SweepRunRow, sweep_id)
+        if not r:
+            raise HTTPException(status_code=404, detail="Sweep run not found")
+        if r.status in ("pending", "running"):
+            r.status = "cancelled"
+            r.finished_at = datetime.now(UTC)
+            db.commit()
+        return {"id": r.id, "status": r.status, "terminated_process": killed}

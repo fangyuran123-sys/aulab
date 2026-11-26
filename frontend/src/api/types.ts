@@ -207,3 +207,79 @@ export interface BacktestSubmitPayload {
   cost_override?: TradingCostModel | null;
   close_on_end?: boolean;
 }
+
+export type SweepMethod = 'grid' | 'random';
+export type SweepObjective =
+  | 'sharpe_ratio'
+  | 'calmar_ratio'
+  | 'realized_pnl'
+  | 'total_return_pct'
+  | 'profit_factor';
+
+export interface ParamAxisSpec {
+  name: string;
+  mode: 'fixed' | 'range' | 'values';
+  value?: number | boolean | string | null;
+  start?: number | null;
+  stop?: number | null;
+  step?: number | null;
+  values?: Array<number | boolean | string> | null;
+}
+
+export interface SweepRequestPayload {
+  strategy_id: string;
+  instrument: InstrumentCode;
+  datasource_id: string;
+  contract_mode: 'continuous' | 'single';
+  contract?: string | null;
+  roll_adjust: RollAdjustMethod;
+  timeframe: '1m' | '5m' | '15m' | '1h' | '1d';
+  start_time: string;
+  end_time: string;
+  axes: ParamAxisSpec[];
+  method: SweepMethod;
+  max_trials: number;
+  objective: SweepObjective;
+  min_trades: number;
+  oos_ratio: number;
+  top_oos_count: number;
+  cost_override?: TradingCostModel | null;
+  close_on_end: boolean;
+}
+
+export interface SweepTrialResult {
+  trial_index: number;
+  params: Record<string, number | boolean | string>;
+  is_metrics: PerformanceMetrics;
+  oos_metrics?: PerformanceMetrics | null;
+  passed_min_trades: boolean;
+  score: number;
+}
+
+export interface SweepResult {
+  total_bars: number;
+  is_bars: number;
+  oos_bars: number;
+  split_time?: string | null;
+  trials: SweepTrialResult[];
+}
+
+export interface SweepRunSummary {
+  id: string;
+  status: RunStatus;
+  strategy_id: string;
+  strategy_name: string;
+  instrument: InstrumentCode;
+  timeframe: string;
+  progress_done: number;
+  progress_total: number;
+  created_at?: string | null;
+  finished_at?: string | null;
+  error_message?: string | null;
+}
+
+export interface SweepRunDetail extends SweepRunSummary {
+  datasource_id: string;
+  config: SweepRequestPayload;
+  result?: SweepResult | null;
+}

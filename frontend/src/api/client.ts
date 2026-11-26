@@ -7,6 +7,9 @@ import type {
   InstrumentSpec,
   OhlcvBar,
   StrategySummary,
+  SweepRequestPayload,
+  SweepRunDetail,
+  SweepRunSummary,
 } from './types';
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -73,4 +76,14 @@ export const api = {
     ),
   cancelBacktest: (id: string) =>
     apiFetch<{ id: string; status: string }>(`/api/backtests/${id}/cancel`, { method: 'POST' }),
+
+  submitSweep: (payload: SweepRequestPayload) =>
+    apiFetch<{ sweep_id: string; status: string; total_trials: number }>('/api/sweeps', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listSweeps: () => apiFetch<SweepRunSummary[]>('/api/sweeps'),
+  getSweep: (id: string) => apiFetch<SweepRunDetail>(`/api/sweeps/${id}`),
+  cancelSweep: (id: string) =>
+    apiFetch<{ id: string; status: string }>(`/api/sweeps/${id}/cancel`, { method: 'POST' }),
 };

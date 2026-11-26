@@ -1,4 +1,4 @@
-"""Isolated subprocess entrypoint and async process manager for Backtest Runs."""
+"""Isolated subprocess entrypoint and async process manager for Backtest and Sweep Runs."""
 
 from __future__ import annotations
 
@@ -6,24 +6,26 @@ import asyncio
 import json
 import sys
 import tempfile
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import pandas as pd
 
 from aulab.data.continuous import build_continuous_series
 from aulab.data.session import ensure_utc, resample_bars, validate_timeframe_order
 from aulab.db.market_pg import load_bars_df
 from aulab.domain import DataSourceMapping, RolloverEvent, TradingCostModel
 from aulab.engine.runner import load_strategy_class, run_backtest_from_df
+from aulab.engine.sweep import run_sweep_on_df
 
 # Active subprocess handles keyed by run_id so API callers can cancel running jobs.
 _ACTIVE_PROCS: dict[str, asyncio.subprocess.Process] = {}
 
 
-def execute_worker_job(job: dict[str, Any]) -> dict[str, Any]:
-    """Execute one backtest job inside the worker subprocess and return serializable payload."""
+def _load_prepared_bars(job: dict[str, Any]) -> tuple[pd.DataFrame, list[RolloverEvent]]:
     mapping = DataSourceMapping(**job["datasource"])
-    cost = TradingCostModel(**job["cost"])
     start_time = ensure_utc(datetime.fromisoformat(job["start_time"]))
     end_time = ensure_utc(datetime.fromisoformat(job["end_time"]))
     instrument = job["instrument"]
@@ -51,6 +53,36 @@ def execute_worker_job(job: dict[str, Any]) -> dict[str, Any]:
 
     if timeframe != mapping.source_timeframe:
         prepared_df = resample_bars(prepared_df, instrument, timeframe)
+    return prepared_df, rollovers
+
+
+def execute_worker_job(
+    job: dict[str, Any],
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Execute one backtest or parameter sweep job inside the worker subprocess."""
+    prepared_df, rollovers = _load_prepared_bars(job)
+    cost = TradingCostModel(**job["cost"])
+    instrument = job["instrument"]
+    timeframe = job["timeframe"]
+    close_on_end = bool(job.get("close_on_end", False))
+
+    if job.get("mode") == "sweep":
+        sweep_res = run_sweep_on_df(
+            prepared_df=prepared_df,
+            code=job["code"],
+            instrument=instrument,
+            timeframe=timeframe,
+            cost=cost,
+            combos=job["combos"],
+            objective=job.get("objective", "sharpe_ratio"),
+            min_trades=int(job.get("min_trades", 10)),
+            oos_ratio=float(job.get("oos_ratio", 0.3)),
+            top_oos_count=int(job.get("top_oos_count", 5)),
+            close_on_end=close_on_end,
+            progress_cb=progress_cb,
+        )
+        return {"sweep": sweep_res.model_dump(mode="json")}
 
     strategy_cls = load_strategy_class(job["code"])
     result, compact_bars, logs = run_backtest_from_df(
@@ -61,7 +93,7 @@ def execute_worker_job(job: dict[str, Any]) -> dict[str, Any]:
         cost=cost,
         user_params=job.get("params", {}),
         rollovers=rollovers,
-        close_on_end=bool(job.get("close_on_end", False)),
+        close_on_end=close_on_end,
     )
     return {
         "result": result.model_dump(mode="json"),
@@ -74,11 +106,13 @@ async def run_job_in_subprocess(
     run_id: str,
     job_payload: dict[str, Any],
     timeout_sec: int,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Launch `python -m aulab.engine.worker` in an isolated subprocess with timeout & cancel."""
     with tempfile.TemporaryDirectory(prefix=f"aulab_run_{run_id}_") as tmp_dir:
         in_path = Path(tmp_dir) / "job.json"
         out_path = Path(tmp_dir) / "output.json"
+        prog_path = Path(tmp_dir) / "progress.json"
         in_path.write_text(json.dumps(job_payload), encoding="utf-8")
 
         proc = await asyncio.create_subprocess_exec(
@@ -87,21 +121,40 @@ async def run_job_in_subprocess(
             "aulab.engine.worker",
             str(in_path),
             str(out_path),
+            str(prog_path),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         _ACTIVE_PROCS[run_id] = proc
+
+        async def _watch_progress() -> None:
+            last_done = -1
+            while proc.returncode is None:
+                if on_progress and prog_path.exists():
+                    try:
+                        p = json.loads(prog_path.read_text(encoding="utf-8"))
+                        done, total = int(p.get("done", 0)), int(p.get("total", 0))
+                        if done != last_done:
+                            last_done = done
+                            on_progress(done, total)
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.4)
+
+        watcher = asyncio.create_task(_watch_progress()) if on_progress else None
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         except TimeoutError as exc:
             proc.kill()
             await proc.wait()
-            raise TimeoutError(f"Backtest timed out after {timeout_sec}s") from exc
+            raise TimeoutError(f"Task timed out after {timeout_sec}s") from exc
         finally:
+            if watcher is not None:
+                watcher.cancel()
             _ACTIVE_PROCS.pop(run_id, None)
 
         if proc.returncode == -9 or proc.returncode == -15:
-            raise asyncio.CancelledError("Backtest cancelled by user")
+            raise asyncio.CancelledError("Task cancelled by user")
         if proc.returncode != 0:
             err_text = stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(err_text or f"Worker exited with code {proc.returncode}")
@@ -124,13 +177,22 @@ async def cancel_run_subprocess(run_id: str) -> bool:
 
 
 def _main() -> None:
-    if len(sys.argv) != 3:
-        print("Usage: python -m aulab.engine.worker <job.json> <output.json>", file=sys.stderr)
+    if len(sys.argv) not in (3, 4):
+        print(
+            "Usage: python -m aulab.engine.worker <job.json> <output.json> [progress.json]",
+            file=sys.stderr,
+        )
         sys.exit(2)
     in_path = Path(sys.argv[1])
     out_path = Path(sys.argv[2])
+    prog_path = Path(sys.argv[3]) if len(sys.argv) == 4 else None
+
+    def _write_progress(done: int, total: int) -> None:
+        if prog_path is not None:
+            prog_path.write_text(json.dumps({"done": done, "total": total}), encoding="utf-8")
+
     job = json.loads(in_path.read_text(encoding="utf-8"))
-    payload = execute_worker_job(job)
+    payload = execute_worker_job(job, progress_cb=_write_progress if prog_path else None)
     payload["completed_at"] = datetime.now(UTC).isoformat()
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 

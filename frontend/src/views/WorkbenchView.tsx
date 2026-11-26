@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import Editor from '@monaco-editor/react';
 import { api } from '../api/client';
 import type {
-  BacktestRunDetail,
   BacktestSubmitPayload,
   DataSourceMapping,
   DataSourcePreview,
@@ -13,6 +12,7 @@ import type {
   StrategySummary,
   TradingCostModel,
 } from '../api/types';
+import type { WorkbenchPreset } from './SweepView';
 
 const TIMEFRAME_ORDER: Record<BacktestSubmitPayload['timeframe'], number> = {
   '1m': 1,
@@ -54,8 +54,8 @@ interface Props {
   datasources: DataSourceMapping[];
   strategies: StrategySummary[];
   isDark: boolean;
-  reloadDetail: BacktestRunDetail | null;
-  onReloadConsumed: () => void;
+  preset: WorkbenchPreset | null;
+  onPresetConsumed: () => void;
   onStrategiesChanged: () => Promise<void>;
   onOpenReport: (runId: string) => void;
 }
@@ -65,8 +65,8 @@ export function WorkbenchView({
   datasources,
   strategies,
   isDark,
-  reloadDetail,
-  onReloadConsumed,
+  preset,
+  onPresetConsumed,
   onStrategiesChanged,
   onOpenReport,
 }: Props) {
@@ -114,19 +114,19 @@ export function WorkbenchView({
   }, [selectedStrategy?.id]);
 
   useEffect(() => {
-    if (reloadDetail) {
-      setSelectedId(reloadDetail.strategy_id);
-      setInstrument(reloadDetail.instrument);
-      setDatasourceId(reloadDetail.datasource_id);
-      setContractMode(reloadDetail.contract_mode);
-      setContract(reloadDetail.contract ?? '');
-      setRollAdjust(reloadDetail.roll_adjust);
-      setTimeframe(reloadDetail.timeframe as BacktestSubmitPayload['timeframe']);
-      setStartDate(reloadDetail.start_time.slice(0, 10));
-      setEndDate(reloadDetail.end_time.slice(0, 10));
-      setParamValues(reloadDetail.params);
-      setCostModel(reloadDetail.cost);
-      onReloadConsumed();
+    if (preset) {
+      setSelectedId(preset.strategy_id);
+      setInstrument(preset.instrument);
+      setDatasourceId(preset.datasource_id);
+      setContractMode(preset.contract_mode);
+      setContract(preset.contract ?? '');
+      setRollAdjust(preset.roll_adjust);
+      setTimeframe(preset.timeframe);
+      setStartDate(preset.start_date);
+      setEndDate(preset.end_date);
+      setParamValues(preset.params);
+      setCostModel(preset.cost);
+      onPresetConsumed();
       return;
     }
 
@@ -140,7 +140,7 @@ export function WorkbenchView({
     if (preferred?.id) {
       setDatasourceId(preferred.id);
     }
-  }, [instrument, instruments, datasources, reloadDetail]);
+  }, [instrument, instruments, datasources, preset]);
 
   const currentDs = datasources.find((d) => d.id === datasourceId);
   const sourceMinMinutes =

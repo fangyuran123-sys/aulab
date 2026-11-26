@@ -47,3 +47,7 @@ _Avoid_: Fill、Order（未成交委托）、Trade
 **Trade（完整交易）**:
 从开仓建立头寸到对应头寸完全平仓结束的一次完整买卖闭环，用于计算胜率、持仓周期与盈亏比。
 _Avoid_: 成交、Order、Record
+
+**Parameter Sweep（参数寻优）**:
+针对选定策略的参数空间批量运行回测并结合样本内外切分（IS/OOS）与交易笔数门槛筛选稳健参数组合的评估过程。
+_Avoid_: 调参实验、Grid Job

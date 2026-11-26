@@ -291,3 +291,69 @@ class BacktestResult(BaseModel):
     trades: list[TradeRecord]
     rollovers: list[RolloverEvent] = Field(default_factory=list)
     bars_count: int = 0
+
+
+SweepMethod = Literal["grid", "random"]
+SweepObjective = Literal[
+    "sharpe_ratio",
+    "calmar_ratio",
+    "realized_pnl",
+    "total_return_pct",
+    "profit_factor",
+]
+
+
+class ParamAxisSpec(BaseModel):
+    """Configuration for one strategy parameter axis in a Parameter Sweep."""
+
+    name: str
+    mode: Literal["fixed", "range", "values"] = "fixed"
+    value: int | float | bool | str | None = None
+    start: float | None = None
+    stop: float | None = None
+    step: float | None = None
+    values: list[int | float | bool | str] | None = None
+
+
+class SweepRequest(BaseModel):
+    """Submission payload to launch a Parameter Sweep with optional IS/OOS validation."""
+
+    strategy_id: str
+    instrument: InstrumentCode
+    datasource_id: str
+    contract_mode: Literal["continuous", "single"] = "continuous"
+    contract: str | None = None
+    roll_adjust: RollAdjustMethod = "backward_additive"
+    timeframe: Literal["1m", "5m", "15m", "1h", "1d"] = "1h"
+    start_time: datetime
+    end_time: datetime
+    axes: list[ParamAxisSpec] = Field(default_factory=list)
+    method: SweepMethod = "grid"
+    max_trials: int = Field(default=150, ge=1, le=500)
+    objective: SweepObjective = "sharpe_ratio"
+    min_trades: int = Field(default=10, ge=0)
+    oos_ratio: float = Field(default=0.3, ge=0.0, le=0.5)
+    top_oos_count: int = Field(default=5, ge=1, le=20)
+    cost_override: TradingCostModel | None = None
+    close_on_end: bool = True
+
+
+class SweepTrialResult(BaseModel):
+    """Evaluation summary for a single parameter combination."""
+
+    trial_index: int
+    params: dict[str, Any]
+    is_metrics: PerformanceMetrics
+    oos_metrics: PerformanceMetrics | None = None
+    passed_min_trades: bool
+    score: float
+
+
+class SweepResult(BaseModel):
+    """Aggregated Parameter Sweep output."""
+
+    total_bars: int
+    is_bars: int
+    oos_bars: int
+    split_time: datetime | None = None
+    trials: list[SweepTrialResult]

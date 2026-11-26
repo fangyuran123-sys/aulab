@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { api } from './api/client';
-import type { BacktestRunDetail, DataSourceMapping, InstrumentSpec, StrategySummary } from './api/types';
+import type { DataSourceMapping, InstrumentSpec, StrategySummary } from './api/types';
 import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
 import { ReportView } from './views/ReportView';
+import { SweepView, type WorkbenchPreset } from './views/SweepView';
 import { WorkbenchView } from './views/WorkbenchView';
 
-type ActiveView = 'workbench' | 'report' | 'history';
+type ActiveView = 'workbench' | 'sweep' | 'report' | 'history';
 
 export function App() {
   const [view, setView] = useState<ActiveView>('workbench');
@@ -13,7 +14,7 @@ export function App() {
   const [datasources, setDatasources] = useState<DataSourceMapping[]>([]);
   const [strategies, setStrategies] = useState<StrategySummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [reloadDetail, setReloadDetail] = useState<BacktestRunDetail | null>(null);
+  const [workbenchPreset, setWorkbenchPreset] = useState<WorkbenchPreset | null>(null);
   const [backendState, setBackendState] = useState<string>('connecting...');
   const [isDark, setIsDark] = useState<boolean>(
     () => window.matchMedia('(prefers-color-scheme: dark)').matches,
@@ -60,7 +61,24 @@ export function App() {
 
   async function handleReloadToWorkbench(runId: string) {
     const detail = await api.getBacktest(runId);
-    setReloadDetail(detail);
+    setWorkbenchPreset({
+      strategy_id: detail.strategy_id,
+      instrument: detail.instrument,
+      datasource_id: detail.datasource_id,
+      contract_mode: detail.contract_mode,
+      contract: detail.contract ?? null,
+      roll_adjust: detail.roll_adjust,
+      timeframe: detail.timeframe as WorkbenchPreset['timeframe'],
+      start_date: detail.start_time.slice(0, 10),
+      end_date: detail.end_time.slice(0, 10),
+      params: detail.params,
+      cost: detail.cost,
+    });
+    setView('workbench');
+  }
+
+  function handleApplySweepPreset(preset: WorkbenchPreset) {
+    setWorkbenchPreset(preset);
     setView('workbench');
   }
 
@@ -79,6 +97,14 @@ export function App() {
             onClick={() => setView('workbench')}
           >
             策略工作台
+          </button>
+          <button
+            type="button"
+            className="nav-btn"
+            aria-current={view === 'sweep' ? 'page' : undefined}
+            onClick={() => setView('sweep')}
+          >
+            参数寻优
           </button>
           <button
             type="button"
@@ -106,10 +132,19 @@ export function App() {
             datasources={datasources}
             strategies={strategies}
             isDark={isDark}
-            reloadDetail={reloadDetail}
-            onReloadConsumed={() => setReloadDetail(null)}
+            preset={workbenchPreset}
+            onPresetConsumed={() => setWorkbenchPreset(null)}
             onStrategiesChanged={loadStrategies}
             onOpenReport={openReport}
+          />
+        )}
+        {view === 'sweep' && (
+          <SweepView
+            instruments={instruments}
+            datasources={datasources}
+            strategies={strategies}
+            isDark={isDark}
+            onApplyToWorkbench={handleApplySweepPreset}
           />
         )}
         {view === 'report' && <ReportView runId={selectedRunId} isDark={isDark} />}
