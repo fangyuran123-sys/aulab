@@ -2,8 +2,10 @@ import { useEffect, useState } from 'react';
 import Editor from '@monaco-editor/react';
 import { api } from '../api/client';
 import type {
+  BacktestRunDetail,
   BacktestSubmitPayload,
   DataSourceMapping,
+  DataSourcePreview,
   InstrumentCode,
   InstrumentSpec,
   RollAdjustMethod,
@@ -11,6 +13,14 @@ import type {
   StrategySummary,
   TradingCostModel,
 } from '../api/types';
+
+const TIMEFRAME_ORDER: Record<BacktestSubmitPayload['timeframe'], number> = {
+  '1m': 1,
+  '5m': 5,
+  '15m': 15,
+  '1h': 60,
+  '1d': 1440,
+};
 
 const STARTER_STRATEGY_CODE = `import backtrader as bt
 from aulab.sdk import BaseGoldStrategy, ParamSpec
@@ -20,7 +30,7 @@ class CustomGoldStrategy(BaseGoldStrategy):
     strategy_id = "custom_gold"
     strategy_name = "自定义黄金策略"
     description = "基于 BaseGoldStrategy 编写的示例策略。"
-    default_timeframe = "15m"
+    default_timeframe = "1h"
     param_specs = (
         ParamSpec(name="period", label="均线周期", type="int", default=20, min=5, max=200, step=1),
         ParamSpec(name="lots", label="手数", type="int", default=1, min=1, max=20, step=1),
@@ -43,6 +53,8 @@ interface Props {
   datasources: DataSourceMapping[];
   strategies: StrategySummary[];
   isDark: boolean;
+  reloadDetail: BacktestRunDetail | null;
+  onReloadConsumed: () => void;
   onStrategiesChanged: () => Promise<void>;
   onOpenReport: (runId: string) => void;
 }
@@ -52,6 +64,8 @@ export function WorkbenchView({
   datasources,
   strategies,
   isDark,
+  reloadDetail,
+  onReloadConsumed,
   onStrategiesChanged,
   onOpenReport,
 }: Props) {
@@ -66,15 +80,17 @@ export function WorkbenchView({
   const [datasourceId, setDatasourceId] = useState<string>('');
   const [contractMode, setContractMode] = useState<'continuous' | 'single'>('continuous');
   const [contract, setContract] = useState<string>('');
+  const [contractInfos, setContractInfos] = useState<DataSourcePreview['contracts']>([]);
   const [rollAdjust, setRollAdjust] = useState<RollAdjustMethod>('backward_additive');
-  const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '1h' | '1d'>('15m');
-  const [startDate, setStartDate] = useState('2026-09-01');
+  const [timeframe, setTimeframe] = useState<BacktestSubmitPayload['timeframe']>('1h');
+  const [startDate, setStartDate] = useState('2026-09-02');
   const [endDate, setEndDate] = useState('2026-11-26');
   const [paramValues, setParamValues] = useState<Record<string, number | boolean | string>>({});
   const [costModel, setCostModel] = useState<TradingCostModel | null>(null);
 
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatus | null>(null);
+  const [runError, setRunError] = useState<string>('');
   const [logs, setLogs] = useState<string>('');
 
   useEffect(() => {
@@ -96,18 +112,82 @@ export function WorkbenchView({
   }, [selectedStrategy?.id]);
 
   useEffect(() => {
+    if (reloadDetail) {
+      setSelectedId(reloadDetail.strategy_id);
+      setInstrument(reloadDetail.instrument);
+      setDatasourceId(reloadDetail.datasource_id);
+      setContractMode(reloadDetail.contract_mode);
+      setContract(reloadDetail.contract ?? '');
+      setRollAdjust(reloadDetail.roll_adjust);
+      setTimeframe(reloadDetail.timeframe as BacktestSubmitPayload['timeframe']);
+      setStartDate(reloadDetail.start_time.slice(0, 10));
+      setEndDate(reloadDetail.end_time.slice(0, 10));
+      setParamValues(reloadDetail.params);
+      setCostModel(reloadDetail.cost);
+      onReloadConsumed();
+      return;
+    }
+
     const instSpec = instruments.find((i) => i.code === instrument);
     if (instSpec) {
       setCostModel({ ...instSpec.default_cost });
     }
-    const matchingDs = datasources.find((d) => d.instrument === instrument);
-    if (matchingDs?.id) {
-      setDatasourceId(matchingDs.id);
+    const instSources = datasources.filter((d) => d.instrument === instrument);
+    const preferred =
+      instSources.find((d) => d.source_timeframe === '1h') ?? instSources[0];
+    if (preferred?.id) {
+      setDatasourceId(preferred.id);
     }
-  }, [instrument, instruments, datasources]);
+  }, [instrument, instruments, datasources, reloadDetail]);
+
+  const currentDs = datasources.find((d) => d.id === datasourceId);
+  const sourceMinMinutes =
+    TIMEFRAME_ORDER[(currentDs?.source_timeframe as BacktestSubmitPayload['timeframe']) ?? '1m'] ?? 1;
+
+  useEffect(() => {
+    if (TIMEFRAME_ORDER[timeframe] < sourceMinMinutes) {
+      const validTf = (Object.keys(TIMEFRAME_ORDER) as Array<BacktestSubmitPayload['timeframe']>).find(
+        (tf) => TIMEFRAME_ORDER[tf] >= sourceMinMinutes,
+      );
+      if (validTf) setTimeframe(validTf);
+    }
+  }, [sourceMinMinutes, timeframe]);
+
+  useEffect(() => {
+    if (!datasourceId) return;
+    void (async () => {
+      try {
+        const prev = await api.previewDatasource(datasourceId);
+        setContractInfos(prev.contracts);
+        const list = prev.contracts.map((c) => c.contract);
+        if (list.length > 0 && !list.includes(contract)) {
+          setContract(list[0]);
+        }
+      } catch {
+        setContractInfos([]);
+      }
+    })();
+  }, [datasourceId]);
 
   useEffect(() => {
     if (!activeRunId) return;
+    let stopped = false;
+
+    const syncDetail = async () => {
+      try {
+        const d = await api.getBacktest(activeRunId);
+        if (stopped) return;
+        setRunStatus(d.status);
+        setLogs(d.logs);
+        setRunError(d.error_message ?? '');
+        if (['succeeded', 'failed', 'cancelled'].includes(d.status)) {
+          stopped = true;
+        }
+      } catch {
+        // Ignore transient poll errors while task initializes.
+      }
+    };
+
     const es = new EventSource(`/api/backtests/${activeRunId}/stream`);
     es.onmessage = (ev) => {
       const data = JSON.parse(ev.data) as {
@@ -117,14 +197,23 @@ export function WorkbenchView({
       };
       if (data.status) setRunStatus(data.status);
       if (data.logs !== undefined) setLogs(data.logs);
+      if (data.error_message) setRunError(data.error_message);
       if (data.status && ['succeeded', 'failed', 'cancelled'].includes(data.status)) {
+        stopped = true;
         es.close();
       }
     };
-    es.onerror = () => {
+    es.onerror = () => es.close();
+
+    const timer = window.setInterval(() => {
+      if (!stopped) void syncDetail();
+    }, 1500);
+
+    return () => {
+      stopped = true;
       es.close();
+      window.clearInterval(timer);
     };
-    return () => es.close();
   }, [activeRunId]);
 
   async function handleValidate() {
@@ -162,26 +251,31 @@ export function WorkbenchView({
 
   async function handleRunBacktest() {
     if (!selectedStrategy || !datasourceId) return;
-    if (!selectedStrategy.readonly) {
-      await handleSaveDraft();
+    setRunError('');
+    try {
+      if (!selectedStrategy.readonly) {
+        await handleSaveDraft();
+      }
+      const payload: BacktestSubmitPayload = {
+        strategy_id: selectedStrategy.id,
+        instrument,
+        datasource_id: datasourceId,
+        contract_mode: contractMode,
+        contract: contractMode === 'single' && contract ? contract : null,
+        roll_adjust: rollAdjust,
+        timeframe,
+        start_time: `${startDate}T00:00:00Z`,
+        end_time: `${endDate}T23:59:59Z`,
+        params: paramValues,
+        cost_override: costModel,
+      };
+      setLogs('正在提交回测任务...\n');
+      const res = await api.submitBacktest(payload);
+      setActiveRunId(res.run_id);
+      setRunStatus('pending');
+    } catch (err) {
+      setRunError(String(err));
     }
-    const payload: BacktestSubmitPayload = {
-      strategy_id: selectedStrategy.id,
-      instrument,
-      datasource_id: datasourceId,
-      contract_mode: contractMode,
-      contract: contractMode === 'single' && contract ? contract : null,
-      roll_adjust: rollAdjust,
-      timeframe,
-      start_time: `${startDate}T00:00:00Z`,
-      end_time: `${endDate}T23:59:59Z`,
-      params: paramValues,
-      cost_override: costModel,
-    };
-    setLogs('正在提交回测任务...\n');
-    const res = await api.submitBacktest(payload);
-    setActiveRunId(res.run_id);
-    setRunStatus('pending');
   }
 
   async function handleCancel() {
@@ -258,6 +352,20 @@ export function WorkbenchView({
             {validationMsg && <span className="badge">{validationMsg}</span>}
           </div>
 
+          <details style={{ marginBottom: 10 }}>
+            <summary style={{ cursor: 'pointer', color: 'var(--muted)', fontSize: 13 }}>
+              BaseGoldStrategy SDK 速查（生命周期 / 下单 / 风控 / 时段原语）
+            </summary>
+            <div className="log-box" style={{ marginTop: 6, maxHeight: 160 }}>
+              {`生命周期: on_init(self) 初始化 bt.indicators.* | on_bar(self) 每根Bar收盘执行信号
+参数声明: param_specs = (ParamSpec(name, label, type, default, min, max, step), ...) | self.param("name")
+下单原语: open_long(size=1 | pct=0.3) | open_short(size=1 | pct=0.3) | close_position(reason="")
+状态查询: get_position() -> float | get_equity() -> float | bar_datetime() -> UTC datetime | log(msg)
+风控模板: set_risk_rules(stop_loss_pct=0.015, take_profit_pct=0.03, trailing_stop_pct=None, atr_stop_mult=None)
+时段原语: in_session() -> bool | is_session_close_bar(minutes_before=15) -> bool`}
+            </div>
+          </details>
+
           <div style={{ height: 460, border: '1px solid var(--border)', borderRadius: 6, overflow: 'hidden' }}>
             <Editor
               height="100%"
@@ -284,6 +392,7 @@ export function WorkbenchView({
               </button>
             )}
           </div>
+          {runError && <p className="neg" style={{ margin: '0 0 8px' }}>{runError}</p>}
           <div className="log-box">{logs || '等待运行回测...'}</div>
         </div>
       </section>
@@ -330,11 +439,11 @@ export function WorkbenchView({
               value={timeframe}
               onChange={(e) => setTimeframe(e.target.value as BacktestSubmitPayload['timeframe'])}
             >
-              <option value="1m">1m</option>
-              <option value="5m">5m</option>
-              <option value="15m">15m</option>
-              <option value="1h">1h</option>
-              <option value="1d">1d</option>
+              {(Object.keys(TIMEFRAME_ORDER) as Array<BacktestSubmitPayload['timeframe']>).map((tf) => (
+                <option key={tf} value={tf} disabled={TIMEFRAME_ORDER[tf] < sourceMinMinutes}>
+                  {tf}
+                </option>
+              ))}
             </select>
           </label>
         </div>
@@ -349,10 +458,45 @@ export function WorkbenchView({
             </select>
           </label>
         ) : (
-          <label>
-            <span>合约代码 (如 au2612.SHFE)</span>
-            <input value={contract} onChange={(e) => setContract(e.target.value)} placeholder="au2612.SHFE" />
-          </label>
+          <div>
+            <label>
+              <span>指定合约（按成交量降序）</span>
+              {contractInfos.length > 0 ? (
+                <select value={contract} onChange={(e) => setContract(e.target.value)}>
+                  {contractInfos.map((c) => (
+                    <option key={c.contract} value={c.contract}>
+                      {c.contract} ({c.min_ts?.slice(5, 10) ?? ''}~{c.max_ts?.slice(5, 10) ?? ''} · 量
+                      {Math.round(c.total_volume ?? 0).toLocaleString()})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input value={contract} onChange={(e) => setContract(e.target.value)} placeholder="GC2612.COMEX" />
+              )}
+            </label>
+            {(() => {
+              const info = contractInfos.find((c) => c.contract === contract);
+              if (!info?.min_ts || !info?.max_ts) return null;
+              const minD = info.min_ts.slice(0, 10);
+              const maxD = info.max_ts.slice(0, 10);
+              return (
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4, fontSize: 12, color: 'var(--muted)' }}>
+                  <span>数据覆盖: {minD} ~ {maxD}</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: '2px 8px', fontSize: 11 }}
+                    onClick={() => {
+                      setStartDate(minD);
+                      setEndDate(maxD);
+                    }}
+                  >
+                    填入该区间
+                  </button>
+                </div>
+              );
+            })()}
+          </div>
         )}
 
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -408,16 +552,47 @@ export function WorkbenchView({
                 />
               </label>
               <label>
-                <span>保证金率</span>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={costModel.margin_rate}
-                  onChange={(e) =>
-                    setCostModel({ ...costModel, margin_rate: Number(e.target.value) || 0.1 })
-                  }
-                />
+                <span>保证金方式</span>
+                <select
+                  value={costModel.margin_mode ?? 'rate'}
+                  onChange={(e) => {
+                    const mode = e.target.value as 'rate' | 'fixed_per_lot';
+                    setCostModel({
+                      ...costModel,
+                      margin_mode: mode,
+                      fixed_margin: mode === 'fixed_per_lot' && !costModel.fixed_margin ? 20000 : costModel.fixed_margin,
+                    });
+                  }}
+                >
+                  <option value="rate">按合约比例</option>
+                  <option value="fixed_per_lot">固定金额/手</option>
+                </select>
               </label>
+              {costModel.margin_mode === 'fixed_per_lot' ? (
+                <label>
+                  <span>每手保证金 ({activeCurrency})</span>
+                  <input
+                    type="number"
+                    step="500"
+                    value={costModel.fixed_margin}
+                    onChange={(e) =>
+                      setCostModel({ ...costModel, fixed_margin: Number(e.target.value) || 0 })
+                    }
+                  />
+                </label>
+              ) : (
+                <label>
+                  <span>保证金率</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={costModel.margin_rate}
+                    onChange={(e) =>
+                      setCostModel({ ...costModel, margin_rate: Number(e.target.value) || 0.1 })
+                    }
+                  />
+                </label>
+              )}
               <label>
                 <span>手续费</span>
                 <input

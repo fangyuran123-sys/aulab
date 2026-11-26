@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from aulab.data.continuous import build_continuous_series
-from aulab.data.session import ensure_utc, resample_bars
+from aulab.data.session import ensure_utc, resample_bars, validate_timeframe_order
 from aulab.db.market_pg import load_bars_df
 from aulab.domain import DataSourceMapping, RolloverEvent, TradingCostModel
 from aulab.engine.runner import load_strategy_class, run_backtest_from_df
@@ -31,6 +31,7 @@ def execute_worker_job(job: dict[str, Any]) -> dict[str, Any]:
     contract = job.get("contract")
     roll_adjust = job.get("roll_adjust", "backward_additive")
     timeframe = job["timeframe"]
+    validate_timeframe_order(mapping.source_timeframe, timeframe)
 
     raw_df = load_bars_df(
         mapping=mapping,

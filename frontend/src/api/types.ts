@@ -4,7 +4,9 @@ export type RunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancel
 
 export interface TradingCostModel {
   initial_capital: number;
+  margin_mode: 'rate' | 'fixed_per_lot';
   margin_rate: number;
+  fixed_margin: number;
   contract_size: number;
   commission_mode: 'per_lot' | 'ratio';
   commission_value: number;
@@ -73,6 +75,7 @@ export interface DataSourcePreview {
     min_ts: string | null;
     max_ts: string | null;
     count: number;
+    total_volume?: number;
   }>;
   samples: Array<{
     timestamp: string | null;

@@ -11,21 +11,28 @@ interface Props {
   datasources: DataSourceMapping[];
   onDatasourcesChanged: () => Promise<void>;
   onOpenReport: (runId: string) => void;
+  onReloadToWorkbench: (runId: string) => void;
 }
 
-export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOpenReport }: Props) {
+export function HistoryDataSourcesView({
+  datasources,
+  onDatasourcesChanged,
+  onOpenReport,
+  onReloadToWorkbench,
+}: Props) {
   const [runs, setRuns] = useState<BacktestRunSummary[]>([]);
   const [preview, setPreview] = useState<DataSourcePreview | null>(null);
   const [previewMsg, setPreviewMsg] = useState<string>('');
   const [tables, setTables] = useState<string[]>([]);
+  const [columns, setColumns] = useState<Array<{ name: string; type: string }>>([]);
 
   const [newDs, setNewDs] = useState<DataSourceMapping>({
     name: '',
     instrument: 'AU',
     schema_name: 'public',
-    table_name: 'market_bars_1m',
+    table_name: 'market_bars_1h',
     symbol_pattern: 'au%.SHFE',
-    source_timeframe: '1m',
+    source_timeframe: '1h',
     source_timezone: 'Asia/Shanghai',
     ts_col: 'data_timestamp',
     symbol_col: 'vt_symbol',
@@ -34,6 +41,7 @@ export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOp
     low_col: 'low_price',
     close_col: 'close_price',
     volume_col: 'volume',
+    oi_col: '',
   });
 
   async function refreshRuns() {
@@ -48,6 +56,7 @@ export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOp
     try {
       const res = await api.inspectPg({ schema_name: newDs.schema_name, table_name: newDs.table_name });
       setTables(res.tables);
+      setColumns(res.columns);
       setPreviewMsg(`探测成功，发现 ${res.tables.length} 张表，当前表 ${res.columns.length} 列`);
     } catch (err) {
       setPreviewMsg(`探测失败: ${String(err)}`);
@@ -66,7 +75,10 @@ export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOp
 
   async function handleCreateDs() {
     if (!newDs.name.trim()) return;
-    await api.createDatasource(newDs);
+    await api.createDatasource({
+      ...newDs,
+      oi_col: newDs.oi_col?.trim() ? newDs.oi_col.trim() : null,
+    });
     setNewDs({ ...newDs, name: '' });
     await onDatasourcesChanged();
   }
@@ -113,9 +125,12 @@ export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOp
                     {r.metrics ? `${r.metrics.total_return_pct.toFixed(2)}%` : '--'}
                   </td>
                   <td>{r.metrics ? `${r.metrics.max_drawdown_pct.toFixed(2)}%` : '--'}</td>
-                  <td>
+                  <td style={{ display: 'flex', gap: 6 }}>
                     <button type="button" className="btn" onClick={() => onOpenReport(r.id)}>
                       打开报告
+                    </button>
+                    <button type="button" className="btn" onClick={() => onReloadToWorkbench(r.id)}>
+                      加载回工作台
                     </button>
                   </td>
                 </tr>
@@ -181,7 +196,7 @@ export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOp
             <input
               value={newDs.name}
               onChange={(e) => setNewDs({ ...newDs, name: e.target.value })}
-              placeholder="例如: 沪金日线"
+              placeholder="例如: 沪金小时线"
             />
           </label>
           <label>
@@ -196,11 +211,24 @@ export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOp
             </select>
           </label>
           <label>
+            <span>Schema</span>
+            <input
+              value={newDs.schema_name}
+              onChange={(e) => setNewDs({ ...newDs, schema_name: e.target.value })}
+            />
+          </label>
+          <label>
             <span>表名 ({tables.length > 0 ? `${tables.length} 张` : 'public'})</span>
             <input
+              list="pg-tables-list"
               value={newDs.table_name}
               onChange={(e) => setNewDs({ ...newDs, table_name: e.target.value })}
             />
+            <datalist id="pg-tables-list">
+              {tables.map((t) => (
+                <option key={t} value={t} />
+              ))}
+            </datalist>
           </label>
           <label>
             <span>Symbol LIKE</span>
@@ -209,7 +237,52 @@ export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOp
               onChange={(e) => setNewDs({ ...newDs, symbol_pattern: e.target.value })}
             />
           </label>
+          <label>
+            <span>原始周期</span>
+            <select
+              value={newDs.source_timeframe}
+              onChange={(e) => setNewDs({ ...newDs, source_timeframe: e.target.value })}
+            >
+              <option value="1m">1m</option>
+              <option value="5m">5m</option>
+              <option value="15m">15m</option>
+              <option value="1h">1h</option>
+              <option value="1d">1d</option>
+            </select>
+          </label>
+          <label>
+            <span>时间列</span>
+            <input
+              list="pg-cols-list"
+              value={newDs.ts_col}
+              onChange={(e) => setNewDs({ ...newDs, ts_col: e.target.value })}
+            />
+          </label>
+          <label>
+            <span>合约列</span>
+            <input
+              list="pg-cols-list"
+              value={newDs.symbol_col}
+              onChange={(e) => setNewDs({ ...newDs, symbol_col: e.target.value })}
+            />
+          </label>
+          <label>
+            <span>持仓量列 (可选)</span>
+            <input
+              list="pg-cols-list"
+              value={newDs.oi_col ?? ''}
+              placeholder="留空则按成交量"
+              onChange={(e) => setNewDs({ ...newDs, oi_col: e.target.value })}
+            />
+          </label>
         </div>
+        <datalist id="pg-cols-list">
+          {columns.map((c) => (
+            <option key={c.name} value={c.name}>
+              {c.type}
+            </option>
+          ))}
+        </datalist>
 
         <div style={{ display: 'flex', gap: 8 }}>
           <button type="button" className="btn" onClick={() => void handleInspectTables()}>
@@ -221,30 +294,66 @@ export function HistoryDataSourcesView({ datasources, onDatasourcesChanged, onOp
         </div>
 
         {preview && (
-          <div style={{ marginTop: 12 }}>
-            <strong>样本预览 ({preview.contracts.length} 个合约)</strong>
-            <div tabIndex={0} role="region" aria-label="合约预览" className="table-wrapper" style={{ marginTop: 6 }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>合约</th>
-                    <th>起始时间 (UTC)</th>
-                    <th>最新时间 (UTC)</th>
-                    <th>Bar 数</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {preview.contracts.slice(0, 15).map((c) => (
-                    <tr key={c.contract}>
-                      <td>{c.contract}</td>
-                      <td>{c.min_ts?.slice(0, 19).replace('T', ' ')}</td>
-                      <td>{c.max_ts?.slice(0, 19).replace('T', ' ')}</td>
-                      <td>{c.count}</td>
+          <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div>
+              <strong>合约覆盖范围 ({preview.contracts.length} 个合约)</strong>
+              <div tabIndex={0} role="region" aria-label="合约预览" className="table-wrapper" style={{ marginTop: 6 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>合约</th>
+                      <th>起始时间 (UTC)</th>
+                      <th>最新时间 (UTC)</th>
+                      <th>Bar 数</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {preview.contracts.slice(0, 15).map((c) => (
+                      <tr key={c.contract}>
+                        <td>{c.contract}</td>
+                        <td>{c.min_ts?.slice(0, 19).replace('T', ' ')}</td>
+                        <td>{c.max_ts?.slice(0, 19).replace('T', ' ')}</td>
+                        <td>{c.count}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
+
+            {preview.samples.length > 0 && (
+              <div>
+                <strong>最新样本 Bar（已归一化为 UTC）</strong>
+                <div tabIndex={0} role="region" aria-label="样本行情" className="table-wrapper" style={{ marginTop: 6 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>时间 (UTC)</th>
+                        <th>合约</th>
+                        <th>开</th>
+                        <th>高</th>
+                        <th>低</th>
+                        <th>收</th>
+                        <th>量</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {preview.samples.map((s, idx) => (
+                        <tr key={idx}>
+                          <td>{s.timestamp?.slice(0, 19).replace('T', ' ')}</td>
+                          <td>{s.contract}</td>
+                          <td>{s.open}</td>
+                          <td>{s.high}</td>
+                          <td>{s.low}</td>
+                          <td>{s.close}</td>
+                          <td>{s.volume}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>

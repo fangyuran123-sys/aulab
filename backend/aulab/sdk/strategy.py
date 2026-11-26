@@ -39,14 +39,18 @@ class BaseGoldStrategy(bt.Strategy):
     params = (
         ("instrument", "AU"),
         ("contract_size", 1000.0),
+        ("margin_mode", "rate"),
         ("margin_rate", 0.12),
+        ("fixed_margin", 0.0),
         ("user_params", {}),
     )
 
     def __init__(self) -> None:
         self._instrument: InstrumentCode = self.p.instrument
         self._contract_size: float = float(self.p.contract_size)
+        self._margin_mode: str = str(self.p.margin_mode)
         self._margin_rate: float = float(self.p.margin_rate)
+        self._fixed_margin: float = float(self.p.fixed_margin)
         self._user_params: dict[str, Any] = dict(self.p.user_params or {})
 
         self._risk_rules: dict[str, float | None] = {
@@ -130,9 +134,9 @@ class BaseGoldStrategy(bt.Strategy):
 
         spec = INSTRUMENT_PRESETS[self._instrument].session
         local_dt = self.bar_datetime().astimezone(ZoneInfo(spec.timezone))
-        # Day session close is the last non-overnight window end (or day_roll_time for 24h markets).
+        # Use day session close when present; otherwise use the overnight session's close (e.g. GC 16:00 CT).
         non_overnight = [w.end for w in spec.windows if not w.overnight]
-        close_time = max(non_overnight) if non_overnight else spec.day_roll_time
+        close_time = max(non_overnight) if non_overnight else spec.windows[-1].end
         close_dt = dt.combine(local_dt.date(), close_time, tzinfo=local_dt.tzinfo)
         delta = close_dt - local_dt
         return timedelta(0) <= delta <= timedelta(minutes=minutes_before)
@@ -143,8 +147,11 @@ class BaseGoldStrategy(bt.Strategy):
         if size is not None:
             return max(1, int(round(size)))
         if pct is not None:
-            price = float(self.data.close[0])
-            margin_per_lot = max(1e-9, price * self._contract_size * self._margin_rate)
+            if self._margin_mode == "fixed_per_lot" and self._fixed_margin > 0:
+                margin_per_lot = self._fixed_margin
+            else:
+                price = float(self.data.close[0])
+                margin_per_lot = max(1e-9, price * self._contract_size * self._margin_rate)
             budget = self.get_equity() * pct
             return max(1, int(budget // margin_per_lot))
         return 1

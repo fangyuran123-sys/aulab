@@ -104,12 +104,16 @@ class GoldCommInfo(bt.CommInfoBase):
         ("commtype", bt.CommInfoBase.COMM_FIXED),
         ("mult", 1.0),
         ("margin", 1.0),
+        ("margin_mode", "rate"),
         ("margin_rate", 0.12),
+        ("fixed_margin", 0.0),
         ("commission_mode", "per_lot"),
         ("commission_value", 0.0),
     )
 
     def get_margin(self, price: float) -> float:
+        if self.p.margin_mode == "fixed_per_lot":
+            return float(self.p.fixed_margin)
         return float(price) * float(self.p.mult) * float(self.p.margin_rate)
 
     def _getcommission(self, size: float, price: float, pseudoexec: bool) -> float:
@@ -274,7 +278,9 @@ def run_backtest_from_df(
 
     comm_info = GoldCommInfo(
         mult=cost.contract_size,
+        margin_mode=cost.margin_mode,
         margin_rate=cost.margin_rate,
+        fixed_margin=cost.fixed_margin,
         commission_mode=cost.commission_mode,
         commission_value=cost.commission_value,
     )
@@ -286,7 +292,9 @@ def run_backtest_from_df(
         strategy_cls,
         instrument=instrument,
         contract_size=cost.contract_size,
+        margin_mode=cost.margin_mode,
         margin_rate=cost.margin_rate,
+        fixed_margin=cost.fixed_margin,
         user_params=user_params or {},
     )
 

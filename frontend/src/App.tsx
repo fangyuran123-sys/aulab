@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from './api/client';
-import type { DataSourceMapping, InstrumentSpec, StrategySummary } from './api/types';
+import type { BacktestRunDetail, DataSourceMapping, InstrumentSpec, StrategySummary } from './api/types';
 import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
 import { ReportView } from './views/ReportView';
 import { WorkbenchView } from './views/WorkbenchView';
@@ -13,6 +13,7 @@ export function App() {
   const [datasources, setDatasources] = useState<DataSourceMapping[]>([]);
   const [strategies, setStrategies] = useState<StrategySummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [reloadDetail, setReloadDetail] = useState<BacktestRunDetail | null>(null);
   const [backendState, setBackendState] = useState<string>('connecting...');
   const [isDark, setIsDark] = useState<boolean>(
     () => window.matchMedia('(prefers-color-scheme: dark)').matches,
@@ -57,6 +58,12 @@ export function App() {
     setView('report');
   }
 
+  async function handleReloadToWorkbench(runId: string) {
+    const detail = await api.getBacktest(runId);
+    setReloadDetail(detail);
+    setView('workbench');
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -99,6 +106,8 @@ export function App() {
             datasources={datasources}
             strategies={strategies}
             isDark={isDark}
+            reloadDetail={reloadDetail}
+            onReloadConsumed={() => setReloadDetail(null)}
             onStrategiesChanged={loadStrategies}
             onOpenReport={openReport}
           />
@@ -109,6 +118,7 @@ export function App() {
             datasources={datasources}
             onDatasourcesChanged={loadDatasources}
             onOpenReport={openReport}
+            onReloadToWorkbench={(runId) => void handleReloadToWorkbench(runId)}
           />
         )}
       </main>

@@ -133,40 +133,101 @@ def init_state_store(settings: Settings) -> StateStore:
 
 
 def _seed_default_datasources(store: StateStore) -> None:
+    defaults = [
+        DataSourceConfigRow(
+            id="au-market-1m",
+            name="沪金 AU 1m (market_bars_1m)",
+            instrument="AU",
+            schema_name="public",
+            table_name="market_bars_1m",
+            symbol_pattern="au%.SHFE",
+            source_timeframe="1m",
+            source_timezone="Asia/Shanghai",
+        ),
+        DataSourceConfigRow(
+            id="au-market-1h",
+            name="沪金 AU 1h (market_bars_1h)",
+            instrument="AU",
+            schema_name="public",
+            table_name="market_bars_1h",
+            symbol_pattern="au%.SHFE",
+            source_timeframe="1h",
+            source_timezone="Asia/Shanghai",
+        ),
+        DataSourceConfigRow(
+            id="au-market-1d",
+            name="沪金 AU 日线 (market_bars_1d)",
+            instrument="AU",
+            schema_name="public",
+            table_name="market_bars_1d",
+            symbol_pattern="au%.SHFE",
+            source_timeframe="1d",
+            source_timezone="Asia/Shanghai",
+        ),
+        DataSourceConfigRow(
+            id="gc-market-1h",
+            name="COMEX GC 1h (market_bars_1h)",
+            instrument="GC",
+            schema_name="public",
+            table_name="market_bars_1h",
+            symbol_pattern="GC%.COMEX",
+            source_timeframe="1h",
+            source_timezone="Asia/Shanghai",
+        ),
+        DataSourceConfigRow(
+            id="gc-market-1d",
+            name="COMEX GC 日线 (market_bars_1d)",
+            instrument="GC",
+            schema_name="public",
+            table_name="market_bars_1d",
+            symbol_pattern="GC%.COMEX",
+            source_timeframe="1d",
+            source_timezone="Asia/Shanghai",
+        ),
+        DataSourceConfigRow(
+            id="gc-market-1m",
+            name="COMEX GC 1m (market_bars_1m)",
+            instrument="GC",
+            schema_name="public",
+            table_name="market_bars_1m",
+            symbol_pattern="GC%.COMEX",
+            source_timeframe="1m",
+            source_timezone="Asia/Shanghai",
+        ),
+        DataSourceConfigRow(
+            id="xau-market-1h",
+            name="现货 XAUUSD 1h (market_bars_1h)",
+            instrument="XAU",
+            schema_name="public",
+            table_name="market_bars_1h",
+            symbol_pattern="XAUUSD%",
+            source_timeframe="1h",
+            source_timezone="Asia/Shanghai",
+        ),
+        DataSourceConfigRow(
+            id="xau-market-1d",
+            name="现货 XAUUSD 日线 (market_bars_1d)",
+            instrument="XAU",
+            schema_name="public",
+            table_name="market_bars_1d",
+            symbol_pattern="XAUUSD%",
+            source_timeframe="1d",
+            source_timezone="Asia/Shanghai",
+        ),
+        DataSourceConfigRow(
+            id="xau-market-1m",
+            name="现货 XAUUSD 1m (market_bars_1m)",
+            instrument="XAU",
+            schema_name="public",
+            table_name="market_bars_1m",
+            symbol_pattern="XAUUSD%",
+            source_timeframe="1m",
+            source_timezone="Asia/Shanghai",
+        ),
+    ]
     with store.session() as db:
-        if db.query(DataSourceConfigRow).count() > 0:
-            return
-        defaults = [
-            DataSourceConfigRow(
-                id="au-market-1m",
-                name="沪金 AU (market_bars_1m)",
-                instrument="AU",
-                schema_name="public",
-                table_name="market_bars_1m",
-                symbol_pattern="au%.SHFE",
-                source_timeframe="1m",
-                source_timezone="Asia/Shanghai",
-            ),
-            DataSourceConfigRow(
-                id="gc-market-1m",
-                name="COMEX GC (market_bars_1m)",
-                instrument="GC",
-                schema_name="public",
-                table_name="market_bars_1m",
-                symbol_pattern="GC%.COMEX",
-                source_timeframe="1m",
-                source_timezone="Asia/Shanghai",
-            ),
-            DataSourceConfigRow(
-                id="xau-market-1m",
-                name="现货 XAUUSD (market_bars_1m)",
-                instrument="XAU",
-                schema_name="public",
-                table_name="market_bars_1m",
-                symbol_pattern="XAUUSD%",
-                source_timeframe="1m",
-                source_timezone="Asia/Shanghai",
-            ),
-        ]
-        db.add_all(defaults)
-        db.commit()
+        existing_ids = {row.id for row in db.query(DataSourceConfigRow.id).all()}
+        missing = [item for item in defaults if item.id not in existing_ids]
+        if missing:
+            db.add_all(missing)
+            db.commit()

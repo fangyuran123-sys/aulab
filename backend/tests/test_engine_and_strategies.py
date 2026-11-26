@@ -13,7 +13,7 @@ from aulab.engine.runner import (
     validate_strategy_source,
 )
 from aulab.sdk import BaseGoldStrategy
-from aulab.strategies.builtin import BUILTIN_STRATEGIES
+from aulab.strategies.builtin import BUILTIN_STRATEGIES, discover_builtin_strategies
 
 
 def _synthetic_bars(n: int = 120, start_px: float = 600.0) -> pd.DataFrame:
@@ -108,3 +108,51 @@ def test_ast_validation_blocks_disallowed_imports_and_calls() -> None:
 
     with pytest.raises(StrategyValidationError):
         validate_strategy_source("open('/etc/passwd')\n")
+
+
+def test_discover_builtin_strategies_and_gc_session_close() -> None:
+    discovered = discover_builtin_strategies()
+    assert {"builtin_dual_ma_atr", "builtin_bollinger_reversion", "builtin_intraday_breakout"} <= set(
+        discovered
+    )
+
+    class CloseProbeStrategy(BaseGoldStrategy):
+        def __init__(self) -> None:
+            self.closed_hits: list[datetime] = []
+            super().__init__()
+
+        def on_bar(self) -> None:
+            if self.is_session_close_bar(minutes_before=15):
+                self.closed_hits.append(self.bar_datetime())
+
+    # 2026-10-12 15:50 America/Chicago (CDT = UTC-5 -> 20:50 UTC) is 10m before GC 16:00 close
+    gc_bars = pd.DataFrame(
+        [
+            {"timestamp": datetime(2026, 10, 12, 19, 0, tzinfo=UTC), "open": 2650.0, "high": 2652.0, "low": 2648.0, "close": 2651.0, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 12, 20, 50, tzinfo=UTC), "open": 2651.0, "high": 2653.0, "low": 2650.0, "close": 2652.0, "volume": 100.0},
+            {"timestamp": datetime(2026, 10, 12, 22, 10, tzinfo=UTC), "open": 2652.0, "high": 2654.0, "low": 2651.0, "close": 2653.0, "volume": 100.0},
+        ]
+    )
+    res, _, _ = run_backtest_from_df(
+        gc_bars, CloseProbeStrategy, "GC", "15m", INSTRUMENT_PRESETS["GC"].default_cost
+    )
+    assert res.metrics.currency == "USD"
+
+
+def test_fixed_margin_per_lot_mode() -> None:
+    bars = _synthetic_bars(10, start_px=4000.0)
+    fixed_cost = TradingCostModel(
+        initial_capital=100_000.0,
+        margin_mode="fixed_per_lot",
+        margin_rate=0.2,
+        fixed_margin=20_000.0,
+        contract_size=100.0,
+        commission_mode="per_lot",
+        commission_value=2.5,
+        slippage_mode="price_tick",
+        slippage_value=0.0,
+    )
+    result, _, logs = run_backtest_from_df(bars, SignalOnBarZeroStrategy, "GC", "15m", fixed_cost)
+    assert len(result.executions) == 2
+    assert not any("Margin" in line for line in logs)
+    assert abs(result.executions[0].value - 20_000.0) < 1e-4

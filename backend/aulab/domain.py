@@ -9,6 +9,7 @@ InstrumentCode = Literal["AU", "GC", "XAU"]
 AssetType = Literal["futures", "spot"]
 RollAdjustMethod = Literal["backward_additive", "ratio", "raw"]
 CommissionMode = Literal["per_lot", "ratio"]
+MarginMode = Literal["rate", "fixed_per_lot"]
 SlippageMode = Literal["price_tick", "bps"]
 ParamType = Literal["int", "float", "bool", "str", "enum"]
 RunStatus = Literal["pending", "running", "succeeded", "failed", "cancelled"]
@@ -36,7 +37,9 @@ class TradingCostModel(BaseModel):
     """Margin, contract multiplier, commission, and slippage rules."""
 
     initial_capital: float = Field(gt=0)
+    margin_mode: MarginMode = "rate"
     margin_rate: float = Field(gt=0, le=1.0)
+    fixed_margin: float = Field(default=0.0, ge=0.0)
     contract_size: float = Field(gt=0)
     commission_mode: CommissionMode
     commission_value: float = Field(ge=0)

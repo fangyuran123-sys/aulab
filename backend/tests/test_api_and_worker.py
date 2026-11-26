@@ -53,6 +53,24 @@ def test_api_strategy_crud_and_backtest_flow(tmp_path: Path, monkeypatch: pytest
         instruments = client.get("/api/instruments").json()
         assert {i["code"] for i in instruments} == {"AU", "GC", "XAU"}
 
+        datasources = client.get("/api/datasources").json()
+        assert len(datasources) == 9
+
+        bad_tf = client.post(
+            "/api/backtests",
+            json={
+                "strategy_id": "builtin_dual_ma_atr",
+                "instrument": "AU",
+                "datasource_id": "au-market-1d",
+                "contract_mode": "continuous",
+                "timeframe": "15m",
+                "start_time": "2026-09-01T00:00:00Z",
+                "end_time": "2026-09-02T00:00:00Z",
+                "params": {},
+            },
+        )
+        assert bad_tf.status_code == 422
+
         strategies = client.get("/api/strategies").json()
         assert len(strategies) >= 3
 

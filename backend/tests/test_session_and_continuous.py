@@ -3,6 +3,7 @@
 from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
+import pytest
 
 from aulab.data.continuous import build_continuous_series
 from aulab.data.session import (
@@ -10,6 +11,7 @@ from aulab.data.session import (
     cny_gram_to_usd_oz,
     resample_bars,
     usd_oz_to_cny_gram,
+    validate_timeframe_order,
 )
 
 
@@ -90,3 +92,10 @@ def test_gold_unit_conversion_roundtrip() -> None:
     cny_g = usd_oz_to_cny_gram(2700.0, 7.10)
     back = cny_gram_to_usd_oz(cny_g, 7.10)
     assert abs(back - 2700.0) < 1e-6
+
+
+def test_validate_timeframe_order_blocks_downsampling() -> None:
+    validate_timeframe_order("1m", "1h")
+    validate_timeframe_order("1h", "1h")
+    with pytest.raises(ValueError, match="Cannot downsample"):
+        validate_timeframe_order("1d", "15m")

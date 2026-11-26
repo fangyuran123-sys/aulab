@@ -18,6 +18,26 @@ TIMEFRAME_FREQ: dict[str, str] = {
     "1h": "1h",
 }
 
+TIMEFRAME_MINUTES: dict[str, int] = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "1h": 60,
+    "1d": 1440,
+}
+
+
+def validate_timeframe_order(source_timeframe: str, target_timeframe: str) -> None:
+    """Reject down-sampling requests (e.g., 1d source -> 15m target)."""
+    src_min = TIMEFRAME_MINUTES.get(source_timeframe)
+    tgt_min = TIMEFRAME_MINUTES.get(target_timeframe)
+    if src_min is None or tgt_min is None:
+        raise ValueError(f"Unsupported timeframe: {source_timeframe} -> {target_timeframe}")
+    if tgt_min < src_min:
+        raise ValueError(
+            f"Cannot downsample from source timeframe '{source_timeframe}' to finer '{target_timeframe}'"
+        )
+
 
 def assign_trading_day(ts_utc: datetime, instrument: InstrumentCode) -> date:
     """Assign a UTC bar timestamp to the Instrument's Trading Session date.

@@ -88,11 +88,12 @@ def preview_datasource(mapping: DataSourceMapping, default_dsn: str, limit: int 
             conn.execute(text("SET TRANSACTION READ ONLY"))
             summary_sql = text(
                 f"""
-                SELECT {sym_q} AS contract, MIN({ts_q}) AS min_ts, MAX({ts_q}) AS max_ts, COUNT(*) AS cnt
+                SELECT {sym_q} AS contract, MIN({ts_q}) AS min_ts, MAX({ts_q}) AS max_ts,
+                       COUNT(*) AS cnt, COALESCE(SUM({v_q}), 0) AS total_vol
                 FROM {schema_q}.{table_q}
                 WHERE {sym_q} LIKE :pattern
                 GROUP BY {sym_q}
-                ORDER BY {sym_q}
+                ORDER BY total_vol DESC, {sym_q} ASC
                 """
             )
             contracts = [
@@ -101,6 +102,7 @@ def preview_datasource(mapping: DataSourceMapping, default_dsn: str, limit: int 
                     "min_ts": row[1].astimezone(UTC).isoformat() if row[1] else None,
                     "max_ts": row[2].astimezone(UTC).isoformat() if row[2] else None,
                     "count": int(row[3]),
+                    "total_volume": float(row[4] or 0.0),
                 }
                 for row in conn.execute(summary_sql, {"pattern": mapping.symbol_pattern}).fetchall()
             ]

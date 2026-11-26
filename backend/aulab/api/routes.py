@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from aulab.config import Settings
+from aulab.data.session import validate_timeframe_order
 from aulab.db.market_pg import inspect_columns, inspect_tables, preview_datasource
 from aulab.db.state import BacktestRunRow, DataSourceConfigRow, StateStore, StrategyDraftRow
 from aulab.domain import (
@@ -361,6 +362,11 @@ def submit_backtest(
         if not ds_row:
             raise HTTPException(status_code=404, detail="Datasource not found")
         ds_mapping = _row_to_mapping(ds_row)
+
+    try:
+        validate_timeframe_order(ds_mapping.source_timeframe, payload.timeframe)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     cost = payload.cost_override or INSTRUMENT_PRESETS[payload.instrument].default_cost
     run_id = uuid4().hex

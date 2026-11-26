@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { createChart, type SeriesMarker, type Time } from 'lightweight-charts';
+import { createChart, type IChartApi, type SeriesMarker, type Time } from 'lightweight-charts';
 import * as echarts from 'echarts';
 import { api } from '../api/client';
 import type { BacktestRunDetail, OhlcvBar } from '../api/types';
@@ -9,7 +9,7 @@ interface Props {
   isDark: boolean;
 }
 
-type DetailTab = 'trades' | 'executions' | 'rollovers' | 'snapshot';
+type DetailTab = 'trades' | 'executions' | 'rollovers' | 'logs' | 'snapshot';
 
 export function ReportView({ runId, isDark }: Props) {
   const [detail, setDetail] = useState<BacktestRunDetail | null>(null);
@@ -18,6 +18,7 @@ export function ReportView({ runId, isDark }: Props) {
   const [error, setError] = useState<string>('');
 
   const klineRef = useRef<HTMLDivElement | null>(null);
+  const chartApiRef = useRef<IChartApi | null>(null);
   const equityRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -28,8 +29,18 @@ export function ReportView({ runId, isDark }: Props) {
         const d = await api.getBacktest(runId);
         setDetail(d);
         if (d.status === 'succeeded') {
-          const b = await api.getBacktestBars(runId, 0, 5000);
-          setBars(b.bars);
+          const allBars: OhlcvBar[] = [];
+          const pageSize = 5000;
+          let offset = 0;
+          let total = 1;
+          while (offset < total) {
+            const page = await api.getBacktestBars(runId, offset, pageSize);
+            total = page.total;
+            allBars.push(...page.bars);
+            if (page.bars.length === 0) break;
+            offset += page.bars.length;
+          }
+          setBars(allBars);
         }
       } catch (err) {
         setError(String(err));
@@ -42,7 +53,7 @@ export function ReportView({ runId, isDark }: Props) {
     if (!container || bars.length === 0 || !detail?.result) return;
 
     const chart = createChart(container, {
-      height: 360,
+      height: 380,
       layout: {
         background: { color: isDark ? '#161b22' : '#ffffff' },
         textColor: isDark ? '#e6edf3' : '#161c24',
@@ -53,7 +64,10 @@ export function ReportView({ runId, isDark }: Props) {
       },
       timeScale: { timeVisible: true, secondsVisible: false },
     });
+    chartApiRef.current = chart;
+
     const series = chart.addCandlestickSeries();
+    series.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.22 } });
     series.setData(
       bars.map((b) => ({
         time: b.time as Time,
@@ -63,6 +77,20 @@ export function ReportView({ runId, isDark }: Props) {
         close: b.close,
       })),
     );
+
+    const volSeries = chart.addHistogramSeries({
+      priceFormat: { type: 'volume' },
+      priceScaleId: '',
+    });
+    volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+    volSeries.setData(
+      bars.map((b) => ({
+        time: b.time as Time,
+        value: b.volume,
+        color: b.close >= b.open ? 'rgba(22, 163, 74, 0.35)' : 'rgba(220, 38, 38, 0.35)',
+      })),
+    );
+
     const markers: SeriesMarker<Time>[] = detail.result.executions.map((ex) => ({
       time: Math.floor(new Date(ex.timestamp).getTime() / 1000) as Time,
       position: ex.side === 'BUY' ? 'belowBar' : 'aboveBar',
@@ -73,7 +101,10 @@ export function ReportView({ runId, isDark }: Props) {
     series.setMarkers(markers);
     chart.timeScale().fitContent();
 
-    return () => chart.remove();
+    return () => {
+      chartApiRef.current = null;
+      chart.remove();
+    };
   }, [bars, detail, isDark]);
 
   useEffect(() => {
@@ -112,6 +143,18 @@ export function ReportView({ runId, isDark }: Props) {
     };
   }, [detail, isDark]);
 
+  function focusChartAt(startIso: string, endIso?: string) {
+    if (!chartApiRef.current || bars.length === 0) return;
+    const tStart = Math.floor(new Date(startIso).getTime() / 1000);
+    const tEnd = endIso ? Math.floor(new Date(endIso).getTime() / 1000) : tStart;
+    const pad = Math.max(3600 * 12, Math.floor((tEnd - tStart) * 0.5));
+    chartApiRef.current.timeScale().setVisibleRange({
+      from: (tStart - pad) as Time,
+      to: (tEnd + pad) as Time,
+    });
+    klineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
   function exportCsv(filename: string, headers: string[], rows: Array<Array<string | number>>) {
     const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -143,16 +186,28 @@ export function ReportView({ runId, isDark }: Props) {
   }
 
   const m = detail.result.metrics;
+  const marginRejectCount = (detail.logs.match(/Order Margin/g) ?? []).length;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div className="card" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
         <div>
           <strong>{detail.strategy_name}</strong> · {detail.instrument} ({detail.contract_mode}
-          {detail.contract ? `:${detail.contract}` : ''}) · {detail.timeframe}
+          {detail.contract ? `:${detail.contract}` : ''}) · {detail.timeframe} · {bars.length} 根 K 线
         </div>
         <span className="badge">计价币种: {m.currency}</span>
       </div>
+
+      {marginRejectCount > 0 && (
+        <div className="card" style={{ borderColor: 'var(--neg)' }}>
+          <strong className="neg">
+            注意：回测期间共有 {marginRejectCount} 次信号因可用保证金不足被拒单（Order Margin）
+          </strong>
+          <span style={{ marginLeft: 8, color: 'var(--muted)' }}>
+            可在工作台调整初始资金或改用「固定金额/手」保证金，或在下方「运行日志」查看具体时间点。
+          </span>
+        </div>
+      )}
 
       <div className="kpi-grid">
         <div className="kpi-card">
@@ -171,12 +226,21 @@ export function ReportView({ runId, isDark }: Props) {
         </div>
         <div className="kpi-card">
           <div className="kpi-label">夏普比率</div>
-          <div className="kpi-value">{m.sharpe_ratio !== null && m.sharpe_ratio !== undefined ? m.sharpe_ratio.toFixed(2) : '--'}</div>
+          <div className="kpi-value">
+            {m.sharpe_ratio !== null && m.sharpe_ratio !== undefined ? m.sharpe_ratio.toFixed(2) : '--'}
+          </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">完整交易数 / 胜率</div>
           <div className="kpi-value">
             {m.total_trades} / {m.win_rate_pct.toFixed(1)}%
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">盈亏比 / 手续费</div>
+          <div className="kpi-value">
+            {m.profit_factor !== null && m.profit_factor !== undefined ? m.profit_factor.toFixed(2) : '--'} /{' '}
+            {m.total_commission.toFixed(1)}
           </div>
         </div>
         <div className="kpi-card">
@@ -186,7 +250,16 @@ export function ReportView({ runId, isDark }: Props) {
       </div>
 
       <div className="card">
-        <strong style={{ display: 'block', marginBottom: 8 }}>K 线与买卖点标记</strong>
+        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+          <strong>K 线、成交量与买卖点标记（点击下方交易或成交行可定位）</strong>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => chartApiRef.current?.timeScale().fitContent()}
+          >
+            重置缩放
+          </button>
+        </div>
         <div ref={klineRef} style={{ width: '100%' }} />
       </div>
 
@@ -197,12 +270,15 @@ export function ReportView({ runId, isDark }: Props) {
 
       <div className="card">
         <div className="tablist" role="tablist" aria-label="回测明细视图">
-          {([
-            ['trades', `完整交易 (${detail.result.trades.length})`],
-            ['executions', `成交明细 (${detail.result.executions.length})`],
-            ['rollovers', `主力换月 (${detail.result.rollovers.length})`],
-            ['snapshot', '策略快照 (Strategy Snapshot)'],
-          ] as const).map(([key, label]) => (
+          {(
+            [
+              ['trades', `完整交易 (${detail.result.trades.length})`],
+              ['executions', `成交明细 (${detail.result.executions.length})`],
+              ['rollovers', `主力换月 (${detail.result.rollovers.length})`],
+              ['logs', '运行日志'],
+              ['snapshot', '策略快照 (Strategy Snapshot)'],
+            ] as const
+          ).map(([key, label]) => (
             <button
               key={key}
               type="button"
@@ -257,7 +333,11 @@ export function ReportView({ runId, isDark }: Props) {
                 </thead>
                 <tbody>
                   {detail.result.trades.map((t, idx) => (
-                    <tr key={idx}>
+                    <tr
+                      key={idx}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => focusChartAt(t.entry_time, t.exit_time)}
+                    >
                       <td>{t.direction}</td>
                       <td>{t.size}</td>
                       <td>{t.entry_time.slice(0, 19).replace('T', ' ')}</td>
@@ -288,7 +368,11 @@ export function ReportView({ runId, isDark }: Props) {
               </thead>
               <tbody>
                 {detail.result.executions.map((ex, idx) => (
-                  <tr key={idx}>
+                  <tr
+                    key={idx}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => focusChartAt(ex.timestamp)}
+                  >
                     <td>{ex.timestamp.slice(0, 19).replace('T', ' ')}</td>
                     <td>{ex.side}</td>
                     <td>{ex.price.toFixed(2)}</td>
@@ -325,6 +409,14 @@ export function ReportView({ runId, isDark }: Props) {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {activeTab === 'logs' && (
+          <div>
+            <pre className="log-box" style={{ maxHeight: 360 }}>
+              {detail.logs || '暂无日志'}
+            </pre>
           </div>
         )}
 
