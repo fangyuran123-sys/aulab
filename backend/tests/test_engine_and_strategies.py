@@ -120,6 +120,8 @@ def test_discover_builtin_strategies_and_gc_session_close() -> None:
         "builtin_dual_ma_split_exit",
         "builtin_bollinger_reversion",
         "builtin_intraday_breakout",
+        "builtin_intraday_breakout_atr",
+        "builtin_intraday_orb",
     } <= set(discovered)
     assert discovered["builtin_dual_ma_chandelier"].category == "趋势跟踪"
     assert discovered["builtin_dual_ma_split_exit"].category == "趋势跟踪"
