@@ -8,6 +8,7 @@ from aulab.sdk import BaseGoldStrategy, ParamSpec
 class IntradayBreakoutStrategy(BaseGoldStrategy):
     strategy_id = "builtin_intraday_breakout"
     strategy_name = "黄金日内时段突破"
+    category = "日内突破"
     description = "在有效交易时段内跟踪 N 根 K 线高低点突破，并于交易日收盘前自动强平不过夜。"
     default_timeframe = "5m"
     param_specs = (

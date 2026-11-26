@@ -39,6 +39,7 @@ export interface ParamSpec {
 export interface StrategySummary {
   id: string;
   name: string;
+  category: string;
   description: string;
   source_type: 'builtin' | 'web';
   readonly: boolean;

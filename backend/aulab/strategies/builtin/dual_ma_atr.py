@@ -8,6 +8,7 @@ from aulab.sdk import BaseGoldStrategy, ParamSpec
 class DualMaAtrStrategy(BaseGoldStrategy):
     strategy_id = "builtin_dual_ma_atr"
     strategy_name = "双均线趋势 + ATR 止损"
+    category = "趋势跟踪"
     description = "快慢均线金叉做多、死叉做空，并配合 ATR 动态止损控制单笔回撤。"
     default_timeframe = "15m"
     param_specs = (

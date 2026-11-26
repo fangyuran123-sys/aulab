@@ -68,6 +68,7 @@ def _builtin_to_summary(strategy_id: str) -> StrategySummary:
     return StrategySummary(
         id=cls.strategy_id,
         name=cls.strategy_name,
+        category=cls.category,
         description=cls.description,
         source_type="builtin",
         readonly=True,
@@ -80,14 +81,17 @@ def _builtin_to_summary(strategy_id: str) -> StrategySummary:
 
 def _draft_to_summary(row: StrategyDraftRow) -> StrategySummary:
     params: list[ParamSpec] = []
+    category = "自定义"
     try:
         meta = extract_strategy_meta(row.code)
         params = [ParamSpec(**p) for p in meta["params"]]
+        category = str(meta.get("category", "自定义"))
     except Exception:
         pass
     return StrategySummary(
         id=row.id,
         name=row.name,
+        category=category,
         description=row.description,
         source_type="web",
         readonly=False,

@@ -31,6 +31,7 @@ class BaseGoldStrategy(bt.Strategy):
 
     strategy_id: str = "custom_strategy"
     strategy_name: str = "Custom Strategy"
+    category: str = "自定义"
     description: str = ""
     supported_instruments: tuple[InstrumentCode, ...] = ("AU", "GC", "XAU")
     default_timeframe: str = "15m"

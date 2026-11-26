@@ -29,6 +29,7 @@ from aulab.sdk import BaseGoldStrategy, ParamSpec
 class CustomGoldStrategy(BaseGoldStrategy):
     strategy_id = "custom_gold"
     strategy_name = "自定义黄金策略"
+    category = "自定义"
     description = "基于 BaseGoldStrategy 编写的示例策略。"
     default_timeframe = "1h"
     param_specs = (
@@ -295,22 +296,38 @@ export function WorkbenchView({
             + 新建
           </button>
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {strategies.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              onClick={() => setSelectedId(s.id)}
-              className="btn"
-              style={{
-                justifyContent: 'space-between',
-                borderColor: s.id === selectedStrategy?.id ? 'var(--accent)' : undefined,
-                textAlign: 'left',
-              }}
-            >
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.name}</span>
-              <span className="badge">{s.readonly ? '内置' : '自编'}</span>
-            </button>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {Array.from(
+            strategies.reduce<Map<string, StrategySummary[]>>((groups, item) => {
+              const cat = item.category || '自定义';
+              const list = groups.get(cat) ?? [];
+              list.push(item);
+              groups.set(cat, list);
+              return groups;
+            }, new Map()),
+          ).map(([category, items]) => (
+            <div key={category} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)', paddingTop: 4 }}>
+                <strong>{category}</strong>
+                <span>{items.length}</span>
+              </div>
+              {items.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setSelectedId(s.id)}
+                  className="btn"
+                  style={{
+                    justifyContent: 'space-between',
+                    borderColor: s.id === selectedStrategy?.id ? 'var(--accent)' : undefined,
+                    textAlign: 'left',
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.name}</span>
+                  <span className="badge">{s.readonly ? '内置' : '自编'}</span>
+                </button>
+              ))}
+            </div>
           ))}
         </div>
       </aside>
@@ -321,6 +338,7 @@ export function WorkbenchView({
             {selectedStrategy?.readonly ? (
               <>
                 <strong>{selectedStrategy.name}</strong>
+                <span className="badge">{selectedStrategy.category}</span>
                 <span className="badge">内置只读源码</span>
                 <button
                   type="button"

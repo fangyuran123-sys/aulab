@@ -89,6 +89,7 @@ def extract_strategy_meta(code: str) -> dict[str, Any]:
     return {
         "strategy_id": getattr(cls, "strategy_id", "custom_strategy"),
         "name": getattr(cls, "strategy_name", cls.__name__),
+        "category": getattr(cls, "category", "自定义"),
         "description": getattr(cls, "description", ""),
         "supported_instruments": list(getattr(cls, "supported_instruments", ("AU", "GC", "XAU"))),
         "default_timeframe": getattr(cls, "default_timeframe", "15m"),

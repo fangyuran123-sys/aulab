@@ -8,6 +8,7 @@ from aulab.sdk import BaseGoldStrategy, ParamSpec
 class BollingerReversionStrategy(BaseGoldStrategy):
     strategy_id = "builtin_bollinger_reversion"
     strategy_name = "布林带均值回归"
+    category = "均值回归"
     description = "价格跌破下轨做多、突破上轨做空，回归中轨或触发固定止盈止损时平仓。"
     default_timeframe = "15m"
     param_specs = (

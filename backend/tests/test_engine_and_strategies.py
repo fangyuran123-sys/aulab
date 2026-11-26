@@ -112,9 +112,18 @@ def test_ast_validation_blocks_disallowed_imports_and_calls() -> None:
 
 def test_discover_builtin_strategies_and_gc_session_close() -> None:
     discovered = discover_builtin_strategies()
-    assert {"builtin_dual_ma_atr", "builtin_bollinger_reversion", "builtin_intraday_breakout"} <= set(
-        discovered
-    )
+    assert {
+        "builtin_dual_ma_atr",
+        "builtin_dual_ma_chandelier",
+        "builtin_dual_ma_chandelier_reentry",
+        "builtin_dual_ma_split_exit",
+        "builtin_bollinger_reversion",
+        "builtin_intraday_breakout",
+    } <= set(discovered)
+    assert discovered["builtin_dual_ma_chandelier"].category == "趋势跟踪"
+    assert discovered["builtin_dual_ma_split_exit"].category == "趋势跟踪"
+    assert discovered["builtin_bollinger_reversion"].category == "均值回归"
+    assert discovered["builtin_intraday_breakout"].category == "日内突破"
 
     class CloseProbeStrategy(BaseGoldStrategy):
         def __init__(self) -> None:
