@@ -1,0 +1,306 @@
+"""Unified BaseGoldStrategy contract built on Backtrader."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+import backtrader as bt
+
+from aulab.domain import (
+    INSTRUMENT_PRESETS,
+    ExecutionRecord,
+    InstrumentCode,
+    ParamSpec,
+    TradeRecord,
+)
+
+
+def _bt_dt_utc(num: float) -> datetime:
+    dt = bt.num2date(num)
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+class BaseGoldStrategy(bt.Strategy):
+    """Base class for all AuLab strategies (builtin and web-edited).
+
+    Subclasses declare metadata (`strategy_id`, `strategy_name`, `description`,
+    `param_specs`), initialize indicators in `on_init()`, and implement trading
+    signals in `on_bar()`. Orders submitted on bar close execute at next-bar open.
+    """
+
+    strategy_id: str = "custom_strategy"
+    strategy_name: str = "Custom Strategy"
+    description: str = ""
+    supported_instruments: tuple[InstrumentCode, ...] = ("AU", "GC", "XAU")
+    default_timeframe: str = "15m"
+    param_specs: tuple[ParamSpec, ...] = ()
+
+    params = (
+        ("instrument", "AU"),
+        ("contract_size", 1000.0),
+        ("margin_rate", 0.12),
+        ("user_params", {}),
+    )
+
+    def __init__(self) -> None:
+        self._instrument: InstrumentCode = self.p.instrument
+        self._contract_size: float = float(self.p.contract_size)
+        self._margin_rate: float = float(self.p.margin_rate)
+        self._user_params: dict[str, Any] = dict(self.p.user_params or {})
+
+        self._risk_rules: dict[str, float | None] = {
+            "stop_loss_pct": None,
+            "take_profit_pct": None,
+            "trailing_stop_pct": None,
+            "atr_stop_mult": None,
+        }
+        self._atr_indicator: bt.Indicator | None = None
+        self._entry_price: float | None = None
+        self._peak_favorable_price: float | None = None
+        self._active_order_ref: int | None = None
+
+        self.logs: list[str] = []
+        self.executions: list[ExecutionRecord] = []
+        self.trades: list[TradeRecord] = []
+        self.equity_points: list[tuple[datetime, float, float]] = []
+        self._open_trade_sizes: dict[int, float] = {}
+
+        self.on_init()
+
+    # --- Lifecycle hooks for subclasses ------------------------------------
+
+    def on_init(self) -> None:
+        """Override to create Backtrader indicators (`bt.indicators.*`)."""
+
+    def on_bar(self) -> None:
+        """Override to evaluate signals on each closed bar."""
+        raise NotImplementedError("Strategy must implement on_bar()")
+
+    # --- Parameter & state accessors ---------------------------------------
+
+    def param(self, name: str) -> Any:
+        """Read a declared strategy parameter value (user override or ParamSpec default)."""
+        if name in self._user_params:
+            return self._user_params[name]
+        for spec in self.param_specs:
+            if spec.name == name:
+                return spec.default
+        raise KeyError(f"Unknown parameter: {name}")
+
+    def get_position(self) -> float:
+        """Signed position size (>0 long, <0 short, 0 flat)."""
+        return float(self.position.size)
+
+    def get_equity(self) -> float:
+        """Current total portfolio value in the Instrument's native currency."""
+        return float(self.broker.getvalue())
+
+    def bar_datetime(self) -> datetime:
+        """Current bar timestamp in UTC."""
+        return _bt_dt_utc(self.data.datetime[0])
+
+    def log(self, message: str) -> None:
+        ts = self.bar_datetime().strftime("%Y-%m-%d %H:%M:%S")
+        self.logs.append(f"[{ts}] {message}")
+
+    # --- Session primitives ------------------------------------------------
+
+    def in_session(self) -> bool:
+        """Return True if current bar lies inside any Trading Session window."""
+        from zoneinfo import ZoneInfo
+
+        spec = INSTRUMENT_PRESETS[self._instrument].session
+        local_t = self.bar_datetime().astimezone(ZoneInfo(spec.timezone)).time()
+        for win in spec.windows:
+            if win.start == win.end:
+                return True
+            if win.overnight or win.start > win.end:
+                if local_t >= win.start or local_t <= win.end:
+                    return True
+            elif win.start <= local_t <= win.end:
+                return True
+        return False
+
+    def is_session_close_bar(self, minutes_before: int = 15) -> bool:
+        """Return True when current bar is within `minutes_before` of day close."""
+        from datetime import datetime as dt
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        spec = INSTRUMENT_PRESETS[self._instrument].session
+        local_dt = self.bar_datetime().astimezone(ZoneInfo(spec.timezone))
+        # Day session close is the last non-overnight window end (or day_roll_time for 24h markets).
+        non_overnight = [w.end for w in spec.windows if not w.overnight]
+        close_time = max(non_overnight) if non_overnight else spec.day_roll_time
+        close_dt = dt.combine(local_dt.date(), close_time, tzinfo=local_dt.tzinfo)
+        delta = close_dt - local_dt
+        return timedelta(0) <= delta <= timedelta(minutes=minutes_before)
+
+    # --- Order & risk primitives -------------------------------------------
+
+    def _resolve_size(self, size: float | None, pct: float | None) -> int:
+        if size is not None:
+            return max(1, int(round(size)))
+        if pct is not None:
+            price = float(self.data.close[0])
+            margin_per_lot = max(1e-9, price * self._contract_size * self._margin_rate)
+            budget = self.get_equity() * pct
+            return max(1, int(budget // margin_per_lot))
+        return 1
+
+    def open_long(self, size: float | None = None, pct: float | None = None) -> bt.Order | None:
+        if self._active_order_ref is not None:
+            return None
+        lots = self._resolve_size(size, pct)
+        order = self.order_target_size(target=lots) if self.position.size < 0 else self.buy(size=lots)
+        if order is not None:
+            self._active_order_ref = order.ref
+        return order
+
+    def open_short(self, size: float | None = None, pct: float | None = None) -> bt.Order | None:
+        if self._active_order_ref is not None:
+            return None
+        lots = self._resolve_size(size, pct)
+        order = self.order_target_size(target=-lots) if self.position.size > 0 else self.sell(size=lots)
+        if order is not None:
+            self._active_order_ref = order.ref
+        return order
+
+    def close_position(self, reason: str | None = None) -> bt.Order | None:
+        if self._active_order_ref is not None or self.position.size == 0:
+            return None
+        if reason:
+            self.log(f"Close position: {reason}")
+        order = self.close()
+        if order is not None:
+            self._active_order_ref = order.ref
+        return order
+
+    def set_risk_rules(
+        self,
+        stop_loss_pct: float | None = None,
+        take_profit_pct: float | None = None,
+        trailing_stop_pct: float | None = None,
+        atr_stop_mult: float | None = None,
+        atr_period: int = 14,
+    ) -> None:
+        """Configure managed stop-loss / take-profit rules checked on each bar close."""
+        self._risk_rules["stop_loss_pct"] = stop_loss_pct
+        self._risk_rules["take_profit_pct"] = take_profit_pct
+        self._risk_rules["trailing_stop_pct"] = trailing_stop_pct
+        self._risk_rules["atr_stop_mult"] = atr_stop_mult
+        if atr_stop_mult is not None and self._atr_indicator is None:
+            self._atr_indicator = bt.indicators.ATR(self.data, period=atr_period)
+
+    # --- Internal Backtrader integration -----------------------------------
+
+    def _apply_risk_rules(self) -> bool:
+        pos_size = self.position.size
+        if pos_size == 0 or self._entry_price is None or self._active_order_ref is not None:
+            return False
+
+        price = float(self.data.close[0])
+        is_long = pos_size > 0
+        if self._peak_favorable_price is None:
+            self._peak_favorable_price = price
+        elif is_long:
+            self._peak_favorable_price = max(self._peak_favorable_price, price)
+        else:
+            self._peak_favorable_price = min(self._peak_favorable_price, price)
+
+        pnl_pct = (price - self._entry_price) / self._entry_price if is_long else (self._entry_price - price) / self._entry_price
+
+        sl = self._risk_rules["stop_loss_pct"]
+        if sl is not None and pnl_pct <= -sl:
+            self.close_position(f"stop_loss ({pnl_pct:.2%})")
+            return True
+
+        tp = self._risk_rules["take_profit_pct"]
+        if tp is not None and pnl_pct >= tp:
+            self.close_position(f"take_profit ({pnl_pct:.2%})")
+            return True
+
+        tsl = self._risk_rules["trailing_stop_pct"]
+        if tsl is not None and self._peak_favorable_price:
+            drawback = (
+                (self._peak_favorable_price - price) / self._peak_favorable_price
+                if is_long
+                else (price - self._peak_favorable_price) / self._peak_favorable_price
+            )
+            if drawback >= tsl:
+                self.close_position(f"trailing_stop ({drawback:.2%})")
+                return True
+
+        atr_mult = self._risk_rules["atr_stop_mult"]
+        if atr_mult is not None and self._atr_indicator is not None and len(self._atr_indicator) > 0:
+            atr_val = float(self._atr_indicator[0])
+            stop_dist = atr_val * atr_mult
+            if (is_long and price <= self._entry_price - stop_dist) or (
+                not is_long and price >= self._entry_price + stop_dist
+            ):
+                self.close_position(f"atr_stop (dist={stop_dist:.2f})")
+                return True
+
+        return False
+
+    def next(self) -> None:
+        self.equity_points.append((self.bar_datetime(), self.get_equity(), float(self.broker.getcash())))
+        if not self._apply_risk_rules():
+            self.on_bar()
+
+    def notify_order(self, order: bt.Order) -> None:
+        if order.status in (order.Submitted, order.Accepted):
+            return
+        if order.ref == self._active_order_ref:
+            self._active_order_ref = None
+
+        if order.status == order.Completed:
+            exec_dt = _bt_dt_utc(order.executed.dt)
+            side = "BUY" if order.isbuy() else "SELL"
+            self.executions.append(
+                ExecutionRecord(
+                    timestamp=exec_dt,
+                    side=side,
+                    price=float(order.executed.price),
+                    size=abs(float(order.executed.size)),
+                    commission=float(order.executed.comm),
+                    value=abs(float(order.executed.value)),
+                )
+            )
+            if self.position.size == 0:
+                self._entry_price = None
+                self._peak_favorable_price = None
+            else:
+                self._entry_price = float(self.position.price)
+                self._peak_favorable_price = float(order.executed.price)
+        elif order.status in (order.Margin, order.Rejected, order.Canceled):
+            self.log(f"Order {order.getstatusname()}: size={order.created.size}")
+
+    def notify_trade(self, trade: bt.Trade) -> None:
+        if trade.justopened:
+            self._open_trade_sizes[trade.ref] = abs(float(trade.size))
+            return
+        if not trade.isclosed:
+            return
+        open_dt = _bt_dt_utc(trade.dtopen)
+        close_dt = _bt_dt_utc(trade.dtclose)
+        size = self._open_trade_sizes.pop(trade.ref, abs(float(trade.size)))
+        direction = "LONG" if trade.long else "SHORT"
+        entry_px = float(trade.price)
+        pnl_per_unit = float(trade.pnl) / max(1e-9, size * self._contract_size)
+        exit_px = entry_px + pnl_per_unit if direction == "LONG" else entry_px - pnl_per_unit
+        self.trades.append(
+            TradeRecord(
+                entry_time=open_dt,
+                exit_time=close_dt,
+                direction=direction,
+                size=size,
+                entry_price=entry_px,
+                exit_price=exit_px,
+                gross_pnl=float(trade.pnl),
+                net_pnl=float(trade.pnlcomm),
+                commission=float(trade.commission),
+                bars_held=int(trade.barlen),
+            )
+        )

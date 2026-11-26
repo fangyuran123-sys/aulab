@@ -1,0 +1,92 @@
+"""Deterministic tests for Trading Session assignment, resampling, and Continuous Series stitching."""
+
+from datetime import UTC, date, datetime, timedelta
+
+import pandas as pd
+
+from aulab.data.continuous import build_continuous_series
+from aulab.data.session import (
+    assign_trading_day,
+    cny_gram_to_usd_oz,
+    resample_bars,
+    usd_oz_to_cny_gram,
+)
+
+
+def test_au_night_session_belongs_to_next_trading_day() -> None:
+    # 2026-10-12 21:30 Asia/Shanghai == 2026-10-12 13:30 UTC -> belongs to 2026-10-13
+    ts_night = datetime(2026, 10, 12, 13, 30, tzinfo=UTC)
+    assert assign_trading_day(ts_night, "AU") == date(2026, 10, 13)
+
+    # 2026-10-13 01:00 Asia/Shanghai == 2026-10-12 17:00 UTC -> already Tuesday 2026-10-13
+    ts_after_midnight = datetime(2026, 10, 12, 17, 0, tzinfo=UTC)
+    assert assign_trading_day(ts_after_midnight, "AU") == date(2026, 10, 13)
+
+    # Friday night 21:30 Shanghai (2026-10-16 13:30 UTC) -> Monday 2026-10-19
+    ts_friday_night = datetime(2026, 10, 16, 13, 30, tzinfo=UTC)
+    assert assign_trading_day(ts_friday_night, "AU") == date(2026, 10, 19)
+
+
+def test_au_daily_resample_groups_night_and_day_into_same_trading_bar() -> None:
+    bars = pd.DataFrame(
+        [
+            # Monday 21:00 Shanghai -> Tuesday trading day
+            {"timestamp": datetime(2026, 10, 12, 13, 0, tzinfo=UTC), "open": 600.0, "high": 605.0, "low": 598.0, "close": 603.0, "volume": 100.0, "contract": "au2612.SHFE"},
+            # Tuesday 10:00 Shanghai -> Tuesday trading day
+            {"timestamp": datetime(2026, 10, 13, 2, 0, tzinfo=UTC), "open": 603.0, "high": 610.0, "low": 601.0, "close": 608.0, "volume": 250.0, "contract": "au2612.SHFE"},
+        ]
+    )
+    daily = resample_bars(bars, "AU", "1d")
+    assert len(daily) == 1
+    assert daily.iloc[0]["open"] == 600.0
+    assert daily.iloc[0]["high"] == 610.0
+    assert daily.iloc[0]["low"] == 598.0
+    assert daily.iloc[0]["close"] == 608.0
+    assert daily.iloc[0]["volume"] == 350.0
+
+
+def test_continuous_series_monotonic_and_backward_adjusted() -> None:
+    # Three days (10:00 Shanghai = 02:00 UTC), two contracts: au2612 and au2702.
+    # Day 1: au2612 has higher OI (selected).
+    # Day 2: au2702 overtakes OI (used for Day 3 decision, no look-ahead on Day 2).
+    # Day 3: switches to au2702, and even if au2612 spiked back on Day 3 it must NOT roll backwards.
+    d1 = datetime(2026, 10, 12, 2, 0, tzinfo=UTC)
+    d2 = d1 + timedelta(days=1)
+    d3 = d1 + timedelta(days=2)
+    rows = [
+        {"timestamp": d1, "contract": "au2612.SHFE", "open": 600.0, "high": 601.0, "low": 599.0, "close": 600.0, "volume": 1000.0, "open_interest": 5000.0},
+        {"timestamp": d1, "contract": "au2702.SHFE", "open": 610.0, "high": 611.0, "low": 609.0, "close": 610.0, "volume": 400.0, "open_interest": 3000.0},
+        {"timestamp": d2, "contract": "au2612.SHFE", "open": 602.0, "high": 603.0, "low": 601.0, "close": 602.0, "volume": 800.0, "open_interest": 4000.0},
+        {"timestamp": d2, "contract": "au2702.SHFE", "open": 614.0, "high": 615.0, "low": 613.0, "close": 614.0, "volume": 1200.0, "open_interest": 6000.0},
+        {"timestamp": d3, "contract": "au2612.SHFE", "open": 605.0, "high": 606.0, "low": 604.0, "close": 605.0, "volume": 9000.0, "open_interest": 9000.0},
+        {"timestamp": d3, "contract": "au2702.SHFE", "open": 615.0, "high": 616.0, "low": 614.0, "close": 615.0, "volume": 1500.0, "open_interest": 6500.0},
+    ]
+    stitched, rollovers = build_continuous_series(pd.DataFrame(rows), "AU", adjust_method="backward_additive")
+    assert list(stitched["contract"]) == ["au2612.SHFE", "au2612.SHFE", "au2702.SHFE"]
+    assert len(rollovers) == 1
+    assert rollovers[0].from_contract == "au2612.SHFE"
+    assert rollovers[0].to_contract == "au2702.SHFE"
+    # Day 2 gap between au2702 (614) and au2612 (602) is +12, added backward to Day 1 & Day 2.
+    assert stitched.iloc[0]["close"] == 612.0
+    assert stitched.iloc[1]["close"] == 614.0
+    assert stitched.iloc[2]["close"] == 615.0
+
+
+def test_continuous_series_falls_back_to_volume_when_oi_missing() -> None:
+    d1 = datetime(2026, 10, 12, 2, 0, tzinfo=UTC)
+    d2 = d1 + timedelta(days=1)
+    rows = [
+        {"timestamp": d1, "contract": "GC2612.COMEX", "open": 2600.0, "high": 2605.0, "low": 2595.0, "close": 2600.0, "volume": 5000.0, "open_interest": float("nan")},
+        {"timestamp": d1, "contract": "GC2702.COMEX", "open": 2620.0, "high": 2625.0, "low": 2615.0, "close": 2620.0, "volume": 8000.0, "open_interest": float("nan")},
+        {"timestamp": d2, "contract": "GC2612.COMEX", "open": 2605.0, "high": 2610.0, "low": 2600.0, "close": 2605.0, "volume": 2000.0, "open_interest": float("nan")},
+        {"timestamp": d2, "contract": "GC2702.COMEX", "open": 2625.0, "high": 2630.0, "low": 2620.0, "close": 2625.0, "volume": 9000.0, "open_interest": float("nan")},
+    ]
+    stitched, rollovers = build_continuous_series(pd.DataFrame(rows), "GC", adjust_method="raw")
+    assert list(stitched["contract"]) == ["GC2702.COMEX", "GC2702.COMEX"]
+    assert rollovers == []
+
+
+def test_gold_unit_conversion_roundtrip() -> None:
+    cny_g = usd_oz_to_cny_gram(2700.0, 7.10)
+    back = cny_gram_to_usd_oz(cny_g, 7.10)
+    assert abs(back - 2700.0) < 1e-6

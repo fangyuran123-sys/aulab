@@ -1,0 +1,76 @@
+import type {
+  BacktestRunDetail,
+  BacktestRunSummary,
+  BacktestSubmitPayload,
+  DataSourceMapping,
+  DataSourcePreview,
+  InstrumentSpec,
+  OhlcvBar,
+  StrategySummary,
+} from './types';
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(body || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  health: () => apiFetch<{ status: string; state_backend: string }>('/api/health'),
+  listInstruments: () => apiFetch<InstrumentSpec[]>('/api/instruments'),
+
+  listDatasources: () => apiFetch<DataSourceMapping[]>('/api/datasources'),
+  createDatasource: (payload: DataSourceMapping) =>
+    apiFetch<DataSourceMapping>('/api/datasources', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteDatasource: (id: string) =>
+    apiFetch<{ deleted: string }>(`/api/datasources/${id}`, { method: 'DELETE' }),
+  inspectPg: (body: { dsn?: string; schema_name: string; table_name?: string }) =>
+    apiFetch<{ tables: string[]; columns: Array<{ name: string; type: string }> }>(
+      '/api/datasources/inspect',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  previewDatasource: (id: string) =>
+    apiFetch<DataSourcePreview>(`/api/datasources/${id}/preview`, { method: 'POST' }),
+
+  listStrategies: () => apiFetch<StrategySummary[]>('/api/strategies'),
+  validateStrategy: (code: string) =>
+    apiFetch<{ valid: boolean; error?: string }>('/api/strategies/validate', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  createStrategy: (body: { name: string; description: string; code: string }) =>
+    apiFetch<StrategySummary>('/api/strategies', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateStrategy: (id: string, body: { name: string; description: string; code: string }) =>
+    apiFetch<StrategySummary>(`/api/strategies/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteStrategy: (id: string) =>
+    apiFetch<{ deleted: string }>(`/api/strategies/${id}`, { method: 'DELETE' }),
+
+  submitBacktest: (payload: BacktestSubmitPayload) =>
+    apiFetch<{ run_id: string; status: string }>('/api/backtests', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listBacktests: () => apiFetch<BacktestRunSummary[]>('/api/backtests'),
+  getBacktest: (id: string) => apiFetch<BacktestRunDetail>(`/api/backtests/${id}`),
+  getBacktestBars: (id: string, offset: number, limit: number) =>
+    apiFetch<{ total: number; offset: number; bars: OhlcvBar[] }>(
+      `/api/backtests/${id}/bars?offset=${offset}&limit=${limit}`,
+    ),
+  cancelBacktest: (id: string) =>
+    apiFetch<{ id: string; status: string }>(`/api/backtests/${id}/cancel`, { method: 'POST' }),
+};
