@@ -61,6 +61,7 @@ def execute_worker_job(job: dict[str, Any]) -> dict[str, Any]:
         cost=cost,
         user_params=job.get("params", {}),
         rollovers=rollovers,
+        close_on_end=bool(job.get("close_on_end", False)),
     )
     return {
         "result": result.model_dump(mode="json"),

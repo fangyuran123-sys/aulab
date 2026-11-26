@@ -220,6 +220,8 @@ def _compute_metrics(
     profit_factor = round(gross_win / gross_loss, 4) if gross_loss > 1e-9 else None
     avg_bars = (sum(t.bars_held for t in trades) / total_trades) if total_trades > 0 else 0.0
     total_comm = sum(ex.commission for ex in executions)
+    realized_pnl = sum(t.net_pnl for t in trades)
+    unrealized_pnl = (final_eq - initial_capital) - realized_pnl
 
     metrics = PerformanceMetrics(
         currency=currency,
@@ -238,6 +240,8 @@ def _compute_metrics(
         profit_factor=profit_factor,
         avg_bars_held=round(avg_bars, 2),
         total_commission=round(total_comm, 4),
+        realized_pnl=round(realized_pnl, 2),
+        unrealized_pnl=round(unrealized_pnl, 2),
     )
     return metrics, curve
 
@@ -250,6 +254,7 @@ def run_backtest_from_df(
     cost: TradingCostModel,
     user_params: dict[str, Any] | None = None,
     rollovers: list[RolloverEvent] | None = None,
+    close_on_end: bool = False,
 ) -> tuple[BacktestResult, list[dict[str, float | int]], list[str]]:
     """Run a Backtrader simulation on prepared UTC bars (Next-Bar Open execution)."""
     if bars_df.empty:
@@ -296,6 +301,8 @@ def run_backtest_from_df(
         margin_mode=cost.margin_mode,
         margin_rate=cost.margin_rate,
         fixed_margin=cost.fixed_margin,
+        close_on_end=close_on_end,
+        total_bars=len(bt_df),
         user_params=user_params or {},
     )
 

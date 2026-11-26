@@ -83,6 +83,7 @@ export function WorkbenchView({
   const [contract, setContract] = useState<string>('');
   const [contractInfos, setContractInfos] = useState<DataSourcePreview['contracts']>([]);
   const [rollAdjust, setRollAdjust] = useState<RollAdjustMethod>('backward_additive');
+  const [closeOnEnd, setCloseOnEnd] = useState<boolean>(false);
   const [timeframe, setTimeframe] = useState<BacktestSubmitPayload['timeframe']>('1h');
   const [startDate, setStartDate] = useState('2026-09-02');
   const [endDate, setEndDate] = useState('2026-11-26');
@@ -269,6 +270,7 @@ export function WorkbenchView({
         end_time: `${endDate}T23:59:59Z`,
         params: paramValues,
         cost_override: costModel,
+        close_on_end: closeOnEnd,
       };
       setLogs('正在提交回测任务...\n');
       const res = await api.submitBacktest(payload);
@@ -636,6 +638,16 @@ export function WorkbenchView({
             </div>
           </div>
         )}
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={closeOnEnd}
+            onChange={(e) => setCloseOnEnd(e.target.checked)}
+            style={{ width: 'auto' }}
+          />
+          <span>回测结束前自动清仓（不留未平仓浮盈）</span>
+        </label>
 
         <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
           <button

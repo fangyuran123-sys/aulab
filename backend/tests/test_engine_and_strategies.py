@@ -94,12 +94,12 @@ def test_margin_rejection_when_capital_insufficient() -> None:
 
 
 def test_all_builtin_strategies_run_cleanly() -> None:
-    bars = _synthetic_bars(150, start_px=620.0)
+    bars = _synthetic_bars(240, start_px=620.0)
     cost = INSTRUMENT_PRESETS["AU"].default_cost
     for strategy_id, cls in BUILTIN_STRATEGIES.items():
         result, compact_bars, _ = run_backtest_from_df(bars, cls, "AU", "15m", cost)
         assert result.metrics.currency == "CNY", strategy_id
-        assert len(compact_bars) == 150
+        assert len(compact_bars) == 240
 
 
 def test_ast_validation_blocks_disallowed_imports_and_calls() -> None:
@@ -116,6 +116,7 @@ def test_discover_builtin_strategies_and_gc_session_close() -> None:
         "builtin_dual_ma_atr",
         "builtin_dual_ma_chandelier",
         "builtin_dual_ma_chandelier_reentry",
+        "builtin_dual_ma_ema200",
         "builtin_dual_ma_split_exit",
         "builtin_bollinger_reversion",
         "builtin_intraday_breakout",
@@ -165,3 +166,23 @@ def test_fixed_margin_per_lot_mode() -> None:
     assert len(result.executions) == 2
     assert not any("Margin" in line for line in logs)
     assert abs(result.executions[0].value - 20_000.0) < 1e-4
+
+
+def test_close_on_end_forces_final_settlement() -> None:
+    bars = _synthetic_bars(8, start_px=600.0)
+
+    class HoldUntilEndStrategy(BaseGoldStrategy):
+        def on_bar(self) -> None:
+            if len(self.data) == 1:
+                self.open_long(size=1)
+
+    cost = INSTRUMENT_PRESETS["AU"].default_cost
+    res_open, _, _ = run_backtest_from_df(bars, HoldUntilEndStrategy, "AU", "15m", cost, close_on_end=False)
+    assert len(res_open.trades) == 0
+    assert res_open.metrics.realized_pnl == 0.0
+    assert res_open.metrics.unrealized_pnl != 0.0
+
+    res_closed, _, _ = run_backtest_from_df(bars, HoldUntilEndStrategy, "AU", "15m", cost, close_on_end=True)
+    assert len(res_closed.trades) == 1
+    assert abs(res_closed.metrics.unrealized_pnl) < 1e-4
+    assert abs(res_closed.metrics.realized_pnl - (res_closed.metrics.final_equity - cost.initial_capital)) < 0.05

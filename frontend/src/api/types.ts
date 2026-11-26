@@ -143,6 +143,8 @@ export interface PerformanceMetrics {
   profit_factor?: number | null;
   avg_bars_held: number;
   total_commission: number;
+  realized_pnl?: number;
+  unrealized_pnl?: number;
 }
 
 export interface BacktestResult {
@@ -203,4 +205,5 @@ export interface BacktestSubmitPayload {
   end_time: string;
   params: Record<string, number | boolean | string>;
   cost_override?: TradingCostModel | null;
+  close_on_end?: boolean;
 }

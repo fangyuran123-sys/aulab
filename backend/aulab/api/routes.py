@@ -410,6 +410,7 @@ def submit_backtest(
         "end_time": payload.end_time.isoformat(),
         "code": summary.code,
         "params": payload.params,
+        "close_on_end": payload.close_on_end,
     }
     background_tasks.add_task(
         _execute_backtest_task, run_id, job_payload, store, settings.backtest_timeout_sec

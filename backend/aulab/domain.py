@@ -261,6 +261,8 @@ class PerformanceMetrics(BaseModel):
     profit_factor: float | None = None
     avg_bars_held: float
     total_commission: float
+    realized_pnl: float = 0.0
+    unrealized_pnl: float = 0.0
 
 
 class BacktestRequest(BaseModel):
@@ -277,6 +279,7 @@ class BacktestRequest(BaseModel):
     end_time: datetime
     params: dict[str, Any] = Field(default_factory=dict)
     cost_override: TradingCostModel | None = None
+    close_on_end: bool = False
 
 
 class BacktestResult(BaseModel):

@@ -247,6 +247,18 @@ export function ReportView({ runId, isDark }: Props) {
           <div className="kpi-label">期末权益 ({m.currency})</div>
           <div className="kpi-value">{m.final_equity.toLocaleString()}</div>
         </div>
+        <div className="kpi-card">
+          <div className="kpi-label">已平仓净盈亏 ({m.currency})</div>
+          <div className={`kpi-value ${(m.realized_pnl ?? 0) >= 0 ? 'pos' : 'neg'}`}>
+            {(m.realized_pnl ?? 0).toLocaleString()}
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">期末未平浮盈 ({m.currency})</div>
+          <div className={`kpi-value ${(m.unrealized_pnl ?? 0) >= 0 ? 'pos' : 'neg'}`}>
+            {(m.unrealized_pnl ?? 0).toLocaleString()}
+          </div>
+        </div>
       </div>
 
       <div className="card">

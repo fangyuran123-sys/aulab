@@ -43,6 +43,8 @@ class BaseGoldStrategy(bt.Strategy):
         ("margin_mode", "rate"),
         ("margin_rate", 0.12),
         ("fixed_margin", 0.0),
+        ("close_on_end", False),
+        ("total_bars", 0),
         ("user_params", {}),
     )
 
@@ -52,6 +54,8 @@ class BaseGoldStrategy(bt.Strategy):
         self._margin_mode: str = str(self.p.margin_mode)
         self._margin_rate: float = float(self.p.margin_rate)
         self._fixed_margin: float = float(self.p.fixed_margin)
+        self._close_on_end: bool = bool(self.p.close_on_end)
+        self._total_bars: int = int(self.p.total_bars)
         self._user_params: dict[str, Any] = dict(self.p.user_params or {})
 
         self._risk_rules: dict[str, float | None] = {
@@ -254,6 +258,10 @@ class BaseGoldStrategy(bt.Strategy):
 
     def next(self) -> None:
         self.equity_points.append((self.bar_datetime(), self.get_equity(), float(self.broker.getcash())))
+        if self._close_on_end and self._total_bars >= 2 and len(self.data) >= self._total_bars - 1:
+            if len(self.data) == self._total_bars - 1 and self.position.size != 0:
+                self.close_position("end_of_backtest_close")
+            return
         if not self._apply_risk_rules():
             self.on_bar()
 
