@@ -112,7 +112,7 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  testTelegramPush: (body: { bot_token?: string | null; chat_id?: string | null }) =>
+  testTelegramPush: (body: { bot_token?: string | null; chat_id?: string | null; label?: string | null }) =>
     apiFetch<{ ok: boolean }>('/api/telegram/test', {
       method: 'POST',
       body: JSON.stringify(body),

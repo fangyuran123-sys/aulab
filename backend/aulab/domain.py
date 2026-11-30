@@ -2,6 +2,7 @@
 
 from datetime import datetime, time
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -471,6 +472,10 @@ class LiveSignalEvent(BaseModel):
     action: Literal["BUY", "SELL", "CLOSE"]
     price: float
     sl_price: float | None = None
+    order_type: str = ""
+    entry_low: float | None = None
+    entry_high: float | None = None
+    valid_until: datetime | None = None
     reason: str = ""
     is_latest_bar: bool = False
 
@@ -507,8 +512,16 @@ class LiveChartResponse(BaseModel):
 class TelegramWatchTarget(BaseModel):
     """One strategy + timeframe combination monitored for Telegram signal alerts."""
 
+    id: str = Field(default_factory=lambda: uuid4().hex[:8])
+    name: str = ""
+    enabled: bool = True
     strategy_id: str
+    datasource_id: str = "xau-market-1m"
+    contract: str = "XAUUSD.OTC"
     timeframe: Literal["1m", "5m", "15m", "1h"] = "15m"
+    chat_id: str = ""
+    manual_lots: float = Field(default=0.04, gt=0.0, le=50.0)
+    lot_oz: float = Field(default=100.0, gt=0.0, le=1000.0)
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -517,6 +530,7 @@ class TelegramConfigUpdate(BaseModel):
 
     enabled: bool = False
     bot_token: str | None = None
+    clear_bot_token: bool = False
     chat_id: str = ""
     datasource_id: str = "xau-market-1m"
     contract: str = "XAUUSD.OTC"
@@ -549,3 +563,4 @@ class TelegramTestRequest(BaseModel):
 
     bot_token: str | None = None
     chat_id: str | None = None
+    label: str | None = None

@@ -278,6 +278,14 @@ def build_live_chart_snapshot(
 
     signals: list[LiveSignalEvent] = []
     pos_state = "FLAT"
+    reversion_ids = {
+        "builtin_rsi_bb_reversion",
+        "builtin_bollinger_reversion",
+        "builtin_safe_martingale",
+    }
+    is_reversion = strategy_cls.strategy_id in reversion_ids
+    valid_window_min = max(2, bar_minutes * (2 if timeframe in ("1m", "5m") else 1))
+
     for ev in raw_signals:
         ev_ts = ensure_utc(ev["timestamp"])
         ev_unix = int(ev_ts.timestamp())
@@ -285,15 +293,32 @@ def build_live_chart_snapshot(
         px = float(ev["price"])
         bar_atr = atr_by_unix.get(ev_unix, float(atr_series.iloc[-1]))
         sl_dist = bar_atr * sl_mult
+        confirmed_at = ev_ts + timedelta(minutes=bar_minutes)
+        chase_mult = 0.15 if is_reversion else 0.35
+
         if action == "BUY":
             pos_state = "LONG"
             sl_px: float | None = round(px - sl_dist, 2)
+            order_type = "限价买单 (Buy Limit)" if is_reversion else "市价买单 (Buy Market)"
+            low_bound = min(px, max(sl_px + 0.4 * bar_atr, px - 0.5 * bar_atr))
+            entry_low: float | None = round(low_bound, 2)
+            entry_high: float | None = round(px + chase_mult * bar_atr, 2)
+            valid_until: datetime | None = confirmed_at + timedelta(minutes=valid_window_min)
         elif action == "SELL":
             pos_state = "SHORT"
             sl_px = round(px + sl_dist, 2)
+            order_type = "限价卖单 (Sell Limit)" if is_reversion else "市价卖单 (Sell Market)"
+            high_bound = max(px, min(sl_px - 0.4 * bar_atr, px + 0.5 * bar_atr))
+            entry_low = round(px - chase_mult * bar_atr, 2)
+            entry_high = round(high_bound, 2)
+            valid_until = confirmed_at + timedelta(minutes=valid_window_min)
         else:
             pos_state = "FLAT"
             sl_px = None
+            order_type = "市价平仓 (Close Market)"
+            entry_low = None
+            entry_high = None
+            valid_until = confirmed_at + timedelta(minutes=min(15, valid_window_min))
 
         signals.append(
             LiveSignalEvent(
@@ -303,6 +328,10 @@ def build_live_chart_snapshot(
                 action=action,  # type: ignore[arg-type]
                 price=round(px, 2),
                 sl_price=sl_px,
+                order_type=order_type,
+                entry_low=entry_low,
+                entry_high=entry_high,
+                valid_until=valid_until,
                 reason=str(ev.get("reason", "")),
                 is_latest_bar=(ev_unix == last_closed_unix),
             )

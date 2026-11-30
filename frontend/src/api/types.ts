@@ -372,6 +372,10 @@ export interface LiveSignalEvent {
   action: 'BUY' | 'SELL' | 'CLOSE';
   price: number;
   sl_price?: number | null;
+  order_type?: string;
+  entry_low?: number | null;
+  entry_high?: number | null;
+  valid_until?: string | null;
   reason: string;
   is_latest_bar: boolean;
 }
@@ -404,14 +408,23 @@ export interface LiveChartResponse {
 }
 
 export interface TelegramWatchTarget {
+  id: string;
+  name: string;
+  enabled: boolean;
   strategy_id: string;
+  datasource_id: string;
+  contract: string;
   timeframe: '1m' | '5m' | '15m' | '1h';
+  chat_id: string;
+  manual_lots: number;
+  lot_oz: number;
   params: Record<string, number | boolean | string>;
 }
 
 export interface TelegramConfigUpdatePayload {
   enabled: boolean;
   bot_token?: string | null;
+  clear_bot_token?: boolean;
   chat_id: string;
   datasource_id: string;
   contract: string;

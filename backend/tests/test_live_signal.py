@@ -182,10 +182,44 @@ def test_telegram_config_api_masking_and_monitor_dedup(
                 "poll_interval_sec": 15,
                 "watches": [
                     {
+                        "id": "rule_a",
+                        "name": "Rule A",
+                        "enabled": True,
                         "strategy_id": "builtin_intraday_breakout_atr",
+                        "datasource_id": "xau-market-1m",
+                        "contract": "XAUUSD.OTC",
                         "timeframe": "15m",
+                        "chat_id": "-100111222",
+                        "manual_lots": 0.04,
+                        "lot_oz": 100.0,
                         "params": {"lookback": 12, "atr_stop_mult": 2.5},
-                    }
+                    },
+                    {
+                        "id": "rule_b_disabled",
+                        "name": "Disabled Rule",
+                        "enabled": False,
+                        "strategy_id": "builtin_intraday_breakout_atr",
+                        "datasource_id": "xau-market-1m",
+                        "contract": "XAUUSD.OTC",
+                        "timeframe": "15m",
+                        "chat_id": "-100999999",
+                        "manual_lots": 0.04,
+                        "lot_oz": 100.0,
+                        "params": {"lookback": 12, "atr_stop_mult": 2.5},
+                    },
+                    {
+                        "id": "rule_c_fallback",
+                        "name": "Fallback Rule",
+                        "enabled": True,
+                        "strategy_id": "builtin_intraday_breakout_atr",
+                        "datasource_id": "xau-market-1m",
+                        "contract": "XAUUSD.OTC",
+                        "timeframe": "15m",
+                        "chat_id": "",
+                        "manual_lots": 0.08,
+                        "lot_oz": 100.0,
+                        "params": {"lookback": 12, "atr_stop_mult": 2.5},
+                    },
                 ],
             },
         )
@@ -212,11 +246,11 @@ def test_telegram_config_api_masking_and_monitor_dedup(
         assert keep_resp.status_code == 200
         assert keep_resp.json()["has_bot_token"] is True
 
-        test_resp = client.post("/api/telegram/test", json={})
+        test_resp = client.post("/api/telegram/test", json={"chat_id": "-100111222", "label": "Rule A"})
         assert test_resp.status_code == 200
         assert len(sent_messages) == 1
         assert sent_messages[0][0] == "99887766:ABCDEF_SECRET_TOKEN"
-        assert sent_messages[0][1] == "987654321"
+        assert sent_messages[0][1] == "-100111222"
 
     store = init_state_store(settings)
     t_base = base_df.iloc[-1]["timestamp"].to_pydatetime() + timedelta(minutes=20)
@@ -224,11 +258,17 @@ def test_telegram_config_api_masking_and_monitor_dedup(
     assert check_and_notify_once(store, settings, now_utc=t_base) == 0
     assert len(sent_messages) == 1
 
-    # New closed breakout bar arrives -> sends exactly 1 Telegram alert and deduplicates on repeat check.
+    # New closed breakout bar arrives -> routes Rule A to -100111222 and Rule C to default 987654321.
     current_df["df"] = spiked_df
     t_spike_closed = spiked_df.iloc[-1]["timestamp"].to_pydatetime() + timedelta(minutes=16)
-    assert check_and_notify_once(store, settings, now_utc=t_spike_closed) == 1
-    assert len(sent_messages) == 2
-    assert "0.04" in sent_messages[-1][2]
+    assert check_and_notify_once(store, settings, now_utc=t_spike_closed) == 2
+    assert len(sent_messages) == 3
+    assert sent_messages[1][1] == "-100111222"
+    assert "0.04" in sent_messages[1][2]
+    assert "市价买单" in sent_messages[1][2]
+    assert "可入场区间" in sent_messages[1][2]
+    assert "建议有效期" in sent_messages[1][2]
+    assert sent_messages[2][1] == "987654321"
+    assert "0.08" in sent_messages[2][2]
     assert check_and_notify_once(store, settings, now_utc=t_spike_closed) == 0
-    assert len(sent_messages) == 2
+    assert len(sent_messages) == 3

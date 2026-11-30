@@ -14,14 +14,13 @@ import type {
   LiveChartResponse,
   LiveSignalEvent,
   StrategySummary,
-  TelegramConfigView,
-  TelegramWatchTarget,
 } from '../api/types';
 
 interface Props {
   datasources: DataSourceMapping[];
   strategies: StrategySummary[];
   isDark: boolean;
+  onOpenTelegram?: () => void;
 }
 
 type AudioWindow = Window & { webkitAudioContext?: typeof AudioContext };
@@ -33,7 +32,7 @@ const QUICK_PRESETS: Array<{
   params: Record<string, number | boolean | string>;
 }> = [
   {
-    label: 'RoseIntraday (15m 通道)',
+    label: '日内突破通道 (15m)',
     strategyId: 'builtin_intraday_breakout_atr',
     timeframe: '15m',
     params: {
@@ -48,7 +47,7 @@ const QUICK_PRESETS: Array<{
     },
   },
   {
-    label: 'Rose5Trend (1h 趋势)',
+    label: 'EMA200 宏观趋势 (1h)',
     strategyId: 'builtin_dual_ma_ema200',
     timeframe: '1h',
     params: {
@@ -136,7 +135,7 @@ function formatCountdown(msRemaining: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function LiveChartView({ datasources, strategies, isDark }: Props) {
+export function LiveChartView({ datasources, strategies, isDark, onOpenTelegram }: Props) {
   const xauSources = useMemo(() => datasources.filter((d) => d.instrument === 'XAU'), [datasources]);
   const defaultDsId = useMemo(
     () => (xauSources.find((d) => d.source_timeframe === '1m') ?? xauSources[0])?.id ?? '',
@@ -165,14 +164,7 @@ export function LiveChartView({ datasources, strategies, isDark }: Props) {
   const [unreadAlert, setUnreadAlert] = useState<LiveSignalEvent | null>(null);
   const [countdownText, setCountdownText] = useState<string>('--:--');
   const [copiedLabel, setCopiedLabel] = useState<string>('');
-
-  const [tgView, setTgView] = useState<TelegramConfigView | null>(null);
-  const [tgEnabled, setTgEnabled] = useState<boolean>(false);
-  const [tgTokenInput, setTgTokenInput] = useState<string>('');
-  const [tgChatId, setTgChatId] = useState<string>('');
-  const [tgWatches, setTgWatches] = useState<TelegramWatchTarget[]>([]);
-  const [tgStatusMsg, setTgStatusMsg] = useState<string>('');
-  const [tgBusy, setTgBusy] = useState<boolean>(false);
+  const [tgSummary, setTgSummary] = useState<{ enabled: boolean; count: number } | null>(null);
 
   const chartWrapRef = useRef<HTMLDivElement | null>(null);
   const chartApiRef = useRef<IChartApi | null>(null);
@@ -212,72 +204,15 @@ export function LiveChartView({ datasources, strategies, isDark }: Props) {
     void (async () => {
       try {
         const cfg = await api.getTelegramConfig();
-        setTgView(cfg);
-        setTgEnabled(cfg.enabled);
-        setTgChatId(cfg.chat_id);
-        setTgWatches(cfg.watches);
+        setTgSummary({
+          enabled: cfg.enabled,
+          count: cfg.watches.filter((w) => w.enabled).length,
+        });
       } catch {
         // Ignore initial load error if backend isn't ready yet.
       }
     })();
   }, []);
-
-  async function handleSaveTelegram() {
-    setTgBusy(true);
-    setTgStatusMsg('');
-    try {
-      const saved = await api.updateTelegramConfig({
-        enabled: tgEnabled,
-        bot_token: tgTokenInput.trim() ? tgTokenInput.trim() : null,
-        chat_id: tgChatId.trim(),
-        datasource_id: datasourceId || 'xau-market-1m',
-        contract: 'XAUUSD.OTC',
-        manual_lots: manualLots,
-        lot_oz: 100,
-        poll_interval_sec: 20,
-        watches: tgWatches,
-      });
-      setTgView(saved);
-      setTgTokenInput('');
-      setTgStatusMsg(saved.enabled ? '已保存并启用后台 TG 推送' : '已保存（推送当前关闭）');
-    } catch (err) {
-      setTgStatusMsg(`保存失败: ${String(err)}`);
-    } finally {
-      setTgBusy(false);
-    }
-  }
-
-  async function handleTestTelegram() {
-    setTgBusy(true);
-    setTgStatusMsg('');
-    try {
-      await api.testTelegramPush({
-        bot_token: tgTokenInput.trim() ? tgTokenInput.trim() : null,
-        chat_id: tgChatId.trim() ? tgChatId.trim() : null,
-      });
-      setTgStatusMsg('测试消息已发送，请检查 Telegram');
-    } catch (err) {
-      setTgStatusMsg(`测试失败: ${String(err)}`);
-    } finally {
-      setTgBusy(false);
-    }
-  }
-
-  function togglePresetWatch(preset: (typeof QUICK_PRESETS)[number]) {
-    const exists = tgWatches.some(
-      (w) => w.strategy_id === preset.strategyId && w.timeframe === preset.timeframe,
-    );
-    if (exists) {
-      setTgWatches((prev) =>
-        prev.filter((w) => !(w.strategy_id === preset.strategyId && w.timeframe === preset.timeframe)),
-      );
-    } else {
-      setTgWatches((prev) => [
-        ...prev,
-        { strategy_id: preset.strategyId, timeframe: preset.timeframe, params: preset.params },
-      ]);
-    }
-  }
 
   useEffect(() => {
     if (!unreadAlert) {
@@ -768,7 +703,8 @@ export function LiveChartView({ datasources, strategies, isDark }: Props) {
                   <tr>
                     <th>K线时间 (北京时间)</th>
                     <th>信号</th>
-                    <th>触发收盘价</th>
+                    <th>下单类型</th>
+                    <th>可入场区间</th>
                     <th>参考止损 SL</th>
                     <th>说明</th>
                   </tr>
@@ -786,14 +722,19 @@ export function LiveChartView({ datasources, strategies, isDark }: Props) {
                           <strong>{sig.action}</strong>
                           {sig.is_latest_bar ? ' (最新)' : ''}
                         </td>
-                        <td>{sig.price.toFixed(2)}</td>
+                        <td>{sig.order_type || '--'}</td>
+                        <td>
+                          {sig.entry_low != null && sig.entry_high != null
+                            ? `${sig.entry_low.toFixed(2)} ~ ${sig.entry_high.toFixed(2)}`
+                            : sig.price.toFixed(2)}
+                        </td>
                         <td>{sig.sl_price ? sig.sl_price.toFixed(2) : '--'}</td>
                         <td>{sig.reason || '--'}</td>
                       </tr>
                     ))
                   ) : (
                     <tr>
-                      <td colSpan={5} style={{ color: 'var(--muted)' }}>
+                      <td colSpan={6} style={{ color: 'var(--muted)' }}>
                         近 {timeframe === '1h' ? 20 : 12} 天内暂无信号记录
                       </td>
                     </tr>
@@ -849,14 +790,32 @@ export function LiveChartView({ datasources, strategies, isDark }: Props) {
                       ? '▼ 可以考虑做空 (刚收盘确认)'
                       : '✕ 触发平仓 / 止损信号'}
                 </div>
-                <div style={{ fontSize: 13 }}>
-                  触发价 <strong>{snapshot.latest_signal.price.toFixed(2)}</strong>
-                  {snapshot.latest_signal.sl_price
-                    ? ` · 参考SL ${snapshot.latest_signal.sl_price.toFixed(2)}`
-                    : ''}
-                  {snapshot.latest_signal.action !== 'CLOSE'
-                    ? ` · ${manualLots}手风险 $${snapshot.estimated_risk_usd.toFixed(2)}`
-                    : ''}
+                <div style={{ fontSize: 13, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div>
+                    <strong>{snapshot.latest_signal.order_type}</strong> · 触发价{' '}
+                    <strong>{snapshot.latest_signal.price.toFixed(2)}</strong>
+                  </div>
+                  {snapshot.latest_signal.entry_low != null &&
+                    snapshot.latest_signal.entry_high != null && (
+                      <div>
+                        可入场区间:{' '}
+                        <strong>
+                          {snapshot.latest_signal.entry_low.toFixed(2)} ~{' '}
+                          {snapshot.latest_signal.entry_high.toFixed(2)}
+                        </strong>
+                      </div>
+                    )}
+                  <div>
+                    {snapshot.latest_signal.sl_price
+                      ? `参考SL ${snapshot.latest_signal.sl_price.toFixed(2)}`
+                      : ''}
+                    {snapshot.latest_signal.action !== 'CLOSE'
+                      ? ` · ${manualLots}手风险 $${snapshot.estimated_risk_usd.toFixed(2)}`
+                      : ''}
+                    {snapshot.latest_signal.valid_until
+                      ? ` · 有效期至 ${formatBeijingTime(snapshot.latest_signal.valid_until).slice(-5)}`
+                      : ''}
+                  </div>
                 </div>
               </div>
             ) : snapshot?.forming_hint ? (
@@ -1012,115 +971,17 @@ export function LiveChartView({ datasources, strategies, isDark }: Props) {
             )}
           </section>
 
-          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong>Telegram 后台信号推送</strong>
-              <span className="badge">{tgView?.enabled ? '监控运行中' : '未启用'}</span>
-            </div>
-
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={tgEnabled}
-                onChange={(e) => setTgEnabled(e.target.checked)}
-                style={{ width: 'auto' }}
-              />
-              <span>启用后台自动推送（关闭网页也会继续推）</span>
-            </label>
-
-            <label>
-              <span>Bot Token（来自 @BotFather）</span>
-              <input
-                type="password"
-                placeholder={
-                  tgView?.has_bot_token
-                    ? `已保存 (${tgView.bot_token_masked})，留空保留原Token`
-                    : '输入 123456:ABC-DEF...'
-                }
-                value={tgTokenInput}
-                onChange={(e) => setTgTokenInput(e.target.value)}
-              />
-            </label>
-
-            <label>
-              <span>Chat ID（来自 @userinfobot）</span>
-              <input
-                type="text"
-                placeholder="例如 123456789"
-                value={tgChatId}
-                onChange={(e) => setTgChatId(e.target.value)}
-              />
-            </label>
-
-            <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span style={{ color: 'var(--muted)' }}>推送监控策略：</span>
-              {QUICK_PRESETS.map((p) => {
-                const checked = tgWatches.some(
-                  (w) => w.strategy_id === p.strategyId && w.timeframe === p.timeframe,
-                );
-                return (
-                  <label
-                    key={`${p.strategyId}:${p.timeframe}`}
-                    style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => togglePresetWatch(p)}
-                      style={{ width: 'auto' }}
-                    />
-                    <span>{p.label}</span>
-                  </label>
-                );
-              })}
-              <button
-                type="button"
-                className="btn"
-                style={{ marginTop: 4 }}
-                onClick={() =>
-                  setTgWatches([
-                    { strategy_id: strategyId, timeframe, params: { ...params } },
-                  ])
-                }
-              >
-                设为仅监控当前图上策略 ({timeframe})
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                style={{ flex: 1 }}
-                disabled={tgBusy}
-                onClick={() => void handleSaveTelegram()}
-              >
-                保存配置
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={tgBusy}
-                onClick={() => void handleTestTelegram()}
-              >
-                发送测试消息
-              </button>
-            </div>
-
-            {tgStatusMsg && (
-              <div className="badge" style={{ whiteSpace: 'normal' }}>
-                {tgStatusMsg}
-              </div>
-            )}
-            {tgView?.last_sent_at && (
+          <section className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <div>
+              <strong>Telegram 推送</strong>
               <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                最近推送: {tgView.last_sent_at.slice(0, 19).replace('T', ' ')} UTC
+                {tgSummary?.enabled ? `已启用 · 监控 ${tgSummary.count} 条策略` : '当前未启用'}
               </div>
-            )}
-            {tgView?.last_error && (
-              <div className="neg" style={{ fontSize: 12 }}>
-                推送异常: {tgView.last_error}
-              </div>
+            </div>
+            {onOpenTelegram && (
+              <button type="button" className="btn" onClick={onOpenTelegram}>
+                管理推送规则 →
+              </button>
             )}
           </section>
         </aside>

@@ -80,29 +80,82 @@ def send_telegram_message(
         raise RuntimeError(f"Telegram API rejected message: {payload.get('description', payload)}")
 
 
-def format_telegram_signal(snapshot: LiveChartResponse, signal: LiveSignalEvent) -> str:
+def _humanize_reason(reason: str) -> str:
+    """Translate internal strategy exit codes into concise Chinese labels."""
+    text = reason.strip()
+    if not text:
+        return ""
+    replacements = (
+        ("session close flat", "临近收盘强平不过夜"),
+        ("atr_long_exit", "多单触发 ATR 止损/追踪离场"),
+        ("atr_short_exit", "空单触发 ATR 止损/追踪离场"),
+        ("long_stop", "多单触发硬止损"),
+        ("short_stop", "空单触发硬止损"),
+        ("long_tp", "多单到达目标止盈"),
+        ("short_tp", "空单到达目标止盈"),
+        ("chandelier", "触发吊灯移动止盈"),
+        ("martingale_equity_stop", "触发整组净值熔断平仓"),
+        ("martingale_long_tp", "多单网格均价止盈全平"),
+        ("martingale_short_tp", "空单网格均价止盈全平"),
+        ("reverted to mid", "回归布林中轨止盈"),
+        ("end_of_backtest_close", "周期结束清仓"),
+    )
+    for eng, zh in replacements:
+        if eng in text:
+            return text.replace(eng, zh)
+    return text
+
+
+def format_telegram_signal(
+    snapshot: LiveChartResponse,
+    signal: LiveSignalEvent,
+    rule_name: str = "",
+) -> str:
     """Format a newly closed bar signal into a concise mobile-friendly Telegram alert."""
     action_map = {
-        "BUY": "🟢 做多信号 (BUY)",
-        "SELL": "🔴 做空信号 (SELL)",
-        "CLOSE": "🟡 平仓/止损提醒 (CLOSE)",
+        "BUY": "🟢📈 【开多信号】",
+        "SELL": "🔴📉 【开空信号】",
+        "CLOSE": "🟡🔔 【平仓提醒】",
     }
     ts_bj = signal.timestamp.astimezone(_SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M")
+    strat_title = snapshot.strategy_name
+    clean_note = rule_name.strip()
+    if clean_note and clean_note != strat_title:
+        strat_display = f"{strat_title}（{clean_note}）"
+    else:
+        strat_display = strat_title
+
     lines = [
-        f"<b>{action_map.get(signal.action, signal.action)} · {html.escape(snapshot.contract)} ({html.escape(snapshot.timeframe)})</b>",
-        f"策略: {html.escape(snapshot.strategy_name)}",
-        f"收盘确认价: <b>{signal.price:.2f}</b>",
+        f"<b>{action_map.get(signal.action, signal.action)}黄金 {html.escape(snapshot.contract)} · {html.escape(snapshot.timeframe)}</b>",
+        "",
+        f"📌 <b>策略</b>：{html.escape(strat_display)}",
     ]
-    if signal.sl_price is not None:
+
+    if signal.action == "CLOSE":
+        lines.append(f"🏷 <b>操作类型</b>：{html.escape(signal.order_type or '市价平仓 (Close Market)')}")
+        lines.append(f"💵 <b>收盘参考价</b>：<code>{signal.price:.2f}</code>")
+    else:
+        lines.append(f"🏷 <b>建议下单</b>：{html.escape(signal.order_type or signal.action)}")
+        lines.append(f"💰 <b>收盘确认价</b>：<code>{signal.price:.2f}</code>")
+        if signal.entry_low is not None and signal.entry_high is not None:
+            lines.append(
+                f"🎯 <b>可入场区间</b>：<code>{signal.entry_low:.2f}</code> ~ <code>{signal.entry_high:.2f}</code>（点差正常且未超上限均可进）"
+            )
+        if signal.sl_price is not None:
+            lines.append(
+                f"🛡 <b>参考止损 SL</b>：<code>{signal.sl_price:.2f}</code>（距 ${snapshot.suggested_sl_distance:.2f}）"
+            )
         lines.append(
-            f"参考止损 SL: <b>{signal.sl_price:.2f}</b> (距离 ${snapshot.suggested_sl_distance:.2f})"
+            f"⚖️ <b>手数与风险</b>：<code>{snapshot.manual_lots:.2f}</code> 手 · 预计最大亏 <b>${snapshot.estimated_risk_usd:.2f}</b>"
         )
-    lines.append(
-        f"手工 {snapshot.manual_lots:.2f} 手预计风险: <b>${snapshot.estimated_risk_usd:.2f}</b>"
-    )
-    if signal.reason:
-        lines.append(f"说明: {html.escape(signal.reason)}")
-    lines.append(f"K线时间: {ts_bj} (UTC+8)")
+        if signal.valid_until is not None:
+            valid_bj = signal.valid_until.astimezone(_SHANGHAI_TZ).strftime("%H:%M")
+            lines.append(f"⏳ <b>建议有效期</b>：北京时间 <b>{valid_bj}</b> 前（过期观望或等回踩）")
+
+    reason_zh = _humanize_reason(signal.reason)
+    if reason_zh:
+        lines.append(f"📝 <b>说明</b>：{html.escape(reason_zh)}")
+    lines.append(f"🕒 <b>K线时间</b>：{ts_bj}（北京时间）")
     return "\n".join(lines)
 
 
@@ -149,37 +202,71 @@ def check_and_notify_once(
     now = now_utc or datetime.now(UTC)
     with store.session() as db:
         cfg = db.get(TelegramAlertConfigRow, "default")
-        if cfg is None or not cfg.enabled or not cfg.bot_token.strip() or not cfg.chat_id.strip():
+        if cfg is None or not cfg.enabled or not cfg.bot_token.strip():
             return 0
         raw_watches = json.loads(cfg.watches_json or "[]")
         watches = [TelegramWatchTarget(**w) for w in raw_watches]
-        if not watches:
+        active_watches = [w for w in watches if w.enabled]
+        if not active_watches:
             return 0
-        ds_row = db.get(DataSourceConfigRow, cfg.datasource_id)
-        if ds_row is None:
-            return 0
-        ds_mapping = _row_to_mapping(ds_row)
-        bot_token = cfg.bot_token
-        chat_id = cfg.chat_id
-        contract = cfg.contract or ds_mapping.symbol_pattern
-        manual_lots = float(cfg.manual_lots)
-        lot_oz = float(cfg.lot_oz)
+
+        bot_token = cfg.bot_token.strip()
+        default_chat_id = cfg.chat_id.strip()
+        default_ds_id = cfg.datasource_id
+        default_contract = cfg.contract
         is_bootstrap = cfg.last_checked_at is None
         seen_ids: list[str] = json.loads(cfg.sent_signal_ids_json or "[]")
 
+        ds_cache: dict[str, DataSourceMapping] = {}
+        for w in active_watches:
+            ds_id = w.datasource_id or default_ds_id
+            if ds_id not in ds_cache:
+                ds_row = db.get(DataSourceConfigRow, ds_id)
+                if ds_row is not None:
+                    ds_cache[ds_id] = _row_to_mapping(ds_row)
+
     seen_set = set(seen_ids)
-    max_days = max(18 if w.timeframe == "1h" else (6 if w.timeframe == "5m" else 10) for w in watches)
-    raw_df: pd.DataFrame = load_bars_df(
-        mapping=ds_mapping,
-        default_dsn=settings.market_pg_dsn,
-        start_time=now - timedelta(days=max_days),
-        end_time=now + timedelta(minutes=2),
-        contract=contract,
-    )
+    # Group bar fetches by (datasource_id, contract) using the max lookback window required.
+    fetch_days_by_key: dict[tuple[str, str], int] = {}
+    for w in active_watches:
+        ds_id = w.datasource_id or default_ds_id
+        ds_mapping = ds_cache.get(ds_id)
+        if ds_mapping is None:
+            continue
+        contract = (w.contract or default_contract or ds_mapping.symbol_pattern).strip()
+        need_days = 18 if w.timeframe == "1h" else (6 if w.timeframe == "5m" else 10)
+        key = (ds_id, contract)
+        fetch_days_by_key[key] = max(fetch_days_by_key.get(key, 0), need_days)
+
+    bars_cache: dict[tuple[str, str], pd.DataFrame] = {}
+    errors: list[str] = []
+    for (ds_id, contract), days in fetch_days_by_key.items():
+        try:
+            bars_cache[(ds_id, contract)] = load_bars_df(
+                mapping=ds_cache[ds_id],
+                default_dsn=settings.market_pg_dsn,
+                start_time=now - timedelta(days=days),
+                end_time=now + timedelta(minutes=2),
+                contract=contract,
+            )
+        except Exception as exc:
+            errors.append(f"{ds_id}/{contract}: {exc}")
 
     sent_count = 0
-    errors: list[str] = []
-    for watch in watches:
+    for watch in active_watches:
+        target_chat = watch.chat_id.strip() or default_chat_id
+        if not target_chat:
+            errors.append(f"{watch.strategy_id}: 缺少目标 Chat ID")
+            continue
+        ds_id = watch.datasource_id or default_ds_id
+        ds_mapping = ds_cache.get(ds_id)
+        if ds_mapping is None:
+            errors.append(f"{watch.strategy_id}: 数据源 {ds_id} 不存在")
+            continue
+        contract = (watch.contract or default_contract or ds_mapping.symbol_pattern).strip()
+        raw_df = bars_cache.get((ds_id, contract))
+        if raw_df is None or raw_df.empty:
+            continue
         code = _load_strategy_code(watch.strategy_id, store)
         if not code:
             continue
@@ -192,8 +279,8 @@ def check_and_notify_once(
                 timeframe=watch.timeframe,
                 source_timeframe=ds_mapping.source_timeframe,
                 user_params=watch.params,
-                manual_lots=manual_lots,
-                lot_oz=lot_oz,
+                manual_lots=float(watch.manual_lots),
+                lot_oz=float(watch.lot_oz),
                 now_utc=now,
             )
         except Exception as exc:
@@ -201,34 +288,42 @@ def check_and_notify_once(
             continue
 
         sig = snap.latest_signal
-        if sig is None or sig.id in seen_set:
+        if sig is None:
+            continue
+
+        dedup_key = f"{watch.id}:{sig.id}"
+        if dedup_key in seen_set:
             continue
 
         # Bootstrap poll records existing signals without re-sending historical notifications.
         if is_bootstrap:
-            seen_set.add(sig.id)
-            seen_ids.append(sig.id)
+            seen_set.add(dedup_key)
+            seen_ids.append(dedup_key)
             continue
 
         freshness = timedelta(minutes=TIMEFRAME_MINUTES.get(watch.timeframe, 15) * 2 + 5)
         if (now - sig.timestamp) > freshness:
-            seen_set.add(sig.id)
-            seen_ids.append(sig.id)
+            seen_set.add(dedup_key)
+            seen_ids.append(dedup_key)
             continue
 
         try:
-            send_telegram_message(bot_token, chat_id, format_telegram_signal(snap, sig))
-            seen_set.add(sig.id)
-            seen_ids.append(sig.id)
+            send_telegram_message(
+                bot_token,
+                target_chat,
+                format_telegram_signal(snap, sig, rule_name=watch.name),
+            )
+            seen_set.add(dedup_key)
+            seen_ids.append(dedup_key)
             sent_count += 1
         except Exception as exc:
-            errors.append(str(exc))
+            errors.append(f"{watch.name or watch.strategy_id}: {exc}")
 
     with store.session() as db:
         cfg = db.get(TelegramAlertConfigRow, "default")
         if cfg is not None:
             cfg.last_checked_at = now
-            cfg.sent_signal_ids_json = json.dumps(seen_ids[-200:])
+            cfg.sent_signal_ids_json = json.dumps(seen_ids[-300:])
             if sent_count > 0:
                 cfg.last_sent_at = now
             cfg.last_error = "; ".join(errors)[:500] if errors else None
@@ -243,7 +338,7 @@ async def telegram_monitor_loop(store: StateStore, settings: Settings) -> None:
         try:
             with store.session() as db:
                 cfg = db.get(TelegramAlertConfigRow, "default")
-                enabled = bool(cfg and cfg.enabled and cfg.bot_token.strip() and cfg.chat_id.strip())
+                enabled = bool(cfg and cfg.enabled and cfg.bot_token.strip())
                 if cfg:
                     interval = max(10, int(cfg.poll_interval_sec))
             if enabled:

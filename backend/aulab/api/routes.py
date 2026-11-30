@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import inspect
 import json
 from datetime import UTC, datetime, timedelta
@@ -924,8 +925,16 @@ def _tg_row_to_view(row: TelegramAlertConfigRow | None) -> TelegramConfigView:
             poll_interval_sec=20,
             watches=[
                 TelegramWatchTarget(
+                    id="default_intraday",
+                    name="日内突破主力",
+                    enabled=True,
                     strategy_id="builtin_intraday_breakout_atr",
+                    datasource_id="xau-market-1m",
+                    contract="XAUUSD.OTC",
                     timeframe="15m",
+                    chat_id="",
+                    manual_lots=0.04,
+                    lot_oz=100.0,
                     params={
                         "lookback": 12,
                         "max_trades_per_day": 1,
@@ -968,12 +977,17 @@ def get_telegram_config(request: Request) -> TelegramConfigView:
 @router.put("/telegram", response_model=TelegramConfigView)
 def update_telegram_config(body: TelegramConfigUpdate, request: Request) -> TelegramConfigView:
     """Save Telegram credentials and watched strategy list in the state database."""
-    with _store(request).session() as db:
+    store = _store(request)
+    with store.session() as db:
+        for w in body.watches:
+            _resolve_strategy_and_ds(w.strategy_id, w.datasource_id, w.timeframe, store)
         row = db.get(TelegramAlertConfigRow, "default")
         if row is None:
             row = TelegramAlertConfigRow(id="default")
             db.add(row)
-        if body.bot_token is not None and body.bot_token.strip():
+        if body.clear_bot_token:
+            row.bot_token = ""
+        elif body.bot_token is not None and body.bot_token.strip():
             row.bot_token = body.bot_token.strip()
         row.enabled = body.enabled
         row.chat_id = body.chat_id.strip()
@@ -1002,12 +1016,14 @@ async def test_telegram_push(body: TelegramTestRequest, request: Request) -> dic
     token = (body.bot_token or "").strip() or saved_token.strip()
     chat_id = (body.chat_id or "").strip() or saved_chat.strip()
     if not token or not chat_id:
-        raise HTTPException(status_code=422, detail="请先填写 Bot Token 和 Chat ID")
+        raise HTTPException(status_code=422, detail="请先保存/填写 Bot Token 和目标 Chat ID")
 
+    target_label = html.escape((body.label or "黄金 XAUUSD.OTC 全局默认").strip())
     msg = (
-        "<b>AuLab Telegram 信号推送连通测试成功</b>\n"
-        "监控标的: XAUUSD.OTC\n"
-        "当启用自动推送后，K线收盘确认信号将实时发送到此对话。"
+        "✅ <b>AuLab Telegram 信号推送连通测试成功</b>\n\n"
+        f"📌 <b>监控规则</b>：{target_label}\n"
+        f"💬 <b>目标 Chat</b>：<code>{html.escape(chat_id)}</code>\n"
+        "⏰ 开启后台推送后，K线收盘确认信号将实时发送到此对话。"
     )
     try:
         await asyncio.to_thread(send_telegram_message, token, chat_id, msg)

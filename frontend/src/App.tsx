@@ -5,9 +5,10 @@ import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
 import { LiveChartView } from './views/LiveChartView';
 import { ReportView } from './views/ReportView';
 import { SweepView, type WorkbenchPreset } from './views/SweepView';
+import { TelegramAlertsView } from './views/TelegramAlertsView';
 import { WorkbenchView } from './views/WorkbenchView';
 
-type ActiveView = 'live' | 'workbench' | 'sweep' | 'report' | 'history';
+type ActiveView = 'live' | 'telegram' | 'workbench' | 'sweep' | 'report' | 'history';
 
 export function App() {
   const [view, setView] = useState<ActiveView>('workbench');
@@ -17,6 +18,7 @@ export function App() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [workbenchPreset, setWorkbenchPreset] = useState<WorkbenchPreset | null>(null);
   const [backendState, setBackendState] = useState<string>('connecting...');
+  const [tgActive, setTgActive] = useState<boolean>(false);
   const [isDark, setIsDark] = useState<boolean>(
     () => window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
@@ -39,21 +41,30 @@ export function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [h, inst, ds, strats] = await Promise.all([
+        const [h, inst, ds, strats, tg] = await Promise.all([
           api.health(),
           api.listInstruments(),
           api.listDatasources(),
           api.listStrategies(),
+          api.getTelegramConfig().catch(() => null),
         ]);
         setBackendState(h.state_backend);
         setInstruments(inst);
         setDatasources(ds);
         setStrategies(strats);
+        if (tg) setTgActive(tg.enabled);
       } catch (err) {
         setBackendState(`error: ${String(err)}`);
       }
     })();
   }, []);
+
+  useEffect(() => {
+    void api
+      .getTelegramConfig()
+      .then((tg) => setTgActive(tg.enabled))
+      .catch(() => null);
+  }, [view]);
 
   function openReport(runId: string) {
     setSelectedRunId(runId);
@@ -87,9 +98,13 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <span>AuLab</span>
-          <small>黄金策略回测平台 (AU · GC · XAU) · 存储: {backendState}</small>
+          <span className="brand-mark">Au</span>
+          <div>
+            <div className="brand-title">AuLab</div>
+            <div className="brand-sub">黄金量化工作台</div>
+          </div>
         </div>
+
         <nav className="nav-links" aria-label="主导航">
           <button
             type="button"
@@ -99,6 +114,18 @@ export function App() {
           >
             实时看盘
           </button>
+          <button
+            type="button"
+            className="nav-btn"
+            aria-current={view === 'telegram' ? 'page' : undefined}
+            onClick={() => setView('telegram')}
+          >
+            {tgActive && <span className="status-dot" title="后台推送运行中" />}
+            TG 信号推送
+          </button>
+
+          <span className="nav-divider" aria-hidden="true" />
+
           <button
             type="button"
             className="nav-btn"
@@ -132,11 +159,31 @@ export function App() {
             历史与数据源
           </button>
         </nav>
+
+        <div className="topbar-meta">
+          <span className="badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <span
+              className="status-dot"
+              style={{
+                background: backendState.startsWith('error') ? 'var(--neg)' : 'var(--pos)',
+              }}
+            />
+            {backendState}
+          </span>
+        </div>
       </header>
 
       <main className="main-area">
         {view === 'live' && (
-          <LiveChartView datasources={datasources} strategies={strategies} isDark={isDark} />
+          <LiveChartView
+            datasources={datasources}
+            strategies={strategies}
+            isDark={isDark}
+            onOpenTelegram={() => setView('telegram')}
+          />
+        )}
+        {view === 'telegram' && (
+          <TelegramAlertsView datasources={datasources} strategies={strategies} />
         )}
         {view === 'workbench' && (
           <WorkbenchView
