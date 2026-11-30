@@ -6,7 +6,17 @@ import logging
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import DateTime, Integer, MetaData, String, Text, create_engine, text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    Integer,
+    MetaData,
+    String,
+    Text,
+    create_engine,
+    text,
+)
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -106,6 +116,28 @@ class SweepRunRow(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TelegramAlertConfigRow(Base):
+    __tablename__ = "telegram_alert_config"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    bot_token: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    chat_id: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    datasource_id: Mapped[str] = mapped_column(String(64), nullable=False, default="xau-market-1m")
+    contract: Mapped[str] = mapped_column(String(64), nullable=False, default="XAUUSD.OTC")
+    manual_lots: Mapped[float] = mapped_column(Float, nullable=False, default=0.04)
+    lot_oz: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
+    poll_interval_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
+    watches_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    sent_signal_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC)
+    )
 
 
 class StateStore:

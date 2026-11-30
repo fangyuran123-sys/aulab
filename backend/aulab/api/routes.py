@@ -22,6 +22,7 @@ from aulab.db.state import (
     StateStore,
     StrategyDraftRow,
     SweepRunRow,
+    TelegramAlertConfigRow,
 )
 from aulab.domain import (
     INSTRUMENT_PRESETS,
@@ -33,10 +34,15 @@ from aulab.domain import (
     ParamSpec,
     StrategySummary,
     SweepRequest,
+    TelegramConfigUpdate,
+    TelegramConfigView,
+    TelegramTestRequest,
+    TelegramWatchTarget,
 )
 from aulab.engine.live_signal import build_live_chart_snapshot
 from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
 from aulab.engine.sweep import expand_param_combinations
+from aulab.engine.telegram_notifier import mask_bot_token, send_telegram_message
 from aulab.engine.worker import cancel_run_subprocess, run_job_in_subprocess
 from aulab.strategies.builtin import BUILTIN_STRATEGIES
 
@@ -899,3 +905,112 @@ async def get_live_chart(payload: LiveChartRequest, request: Request) -> LiveCha
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Live chart computation failed: {exc}") from exc
+
+
+# --- Telegram Signal Push Configuration -------------------------------------
+
+
+def _tg_row_to_view(row: TelegramAlertConfigRow | None) -> TelegramConfigView:
+    if row is None:
+        return TelegramConfigView(
+            enabled=False,
+            has_bot_token=False,
+            bot_token_masked="",
+            chat_id="",
+            datasource_id="xau-market-1m",
+            contract="XAUUSD.OTC",
+            manual_lots=0.04,
+            lot_oz=100.0,
+            poll_interval_sec=20,
+            watches=[
+                TelegramWatchTarget(
+                    strategy_id="builtin_intraday_breakout_atr",
+                    timeframe="15m",
+                    params={
+                        "lookback": 12,
+                        "max_trades_per_day": 1,
+                        "close_before_min": 15,
+                        "atr_period": 14,
+                        "atr_stop_mult": 2.5,
+                        "breakeven_atr": 0.0,
+                        "trail_atr": 0.0,
+                        "lots": 1,
+                    },
+                )
+            ],
+        )
+    raw_watches = json.loads(row.watches_json or "[]")
+    return TelegramConfigView(
+        enabled=bool(row.enabled),
+        has_bot_token=bool(row.bot_token.strip()),
+        bot_token_masked=mask_bot_token(row.bot_token),
+        chat_id=row.chat_id,
+        datasource_id=row.datasource_id,
+        contract=row.contract,
+        manual_lots=float(row.manual_lots),
+        lot_oz=float(row.lot_oz),
+        poll_interval_sec=int(row.poll_interval_sec),
+        watches=[TelegramWatchTarget(**w) for w in raw_watches],
+        last_checked_at=row.last_checked_at,
+        last_sent_at=row.last_sent_at,
+        last_error=row.last_error,
+    )
+
+
+@router.get("/telegram", response_model=TelegramConfigView)
+def get_telegram_config(request: Request) -> TelegramConfigView:
+    """Read current Telegram alert settings with Bot Token masked."""
+    with _store(request).session() as db:
+        row = db.get(TelegramAlertConfigRow, "default")
+        return _tg_row_to_view(row)
+
+
+@router.put("/telegram", response_model=TelegramConfigView)
+def update_telegram_config(body: TelegramConfigUpdate, request: Request) -> TelegramConfigView:
+    """Save Telegram credentials and watched strategy list in the state database."""
+    with _store(request).session() as db:
+        row = db.get(TelegramAlertConfigRow, "default")
+        if row is None:
+            row = TelegramAlertConfigRow(id="default")
+            db.add(row)
+        if body.bot_token is not None and body.bot_token.strip():
+            row.bot_token = body.bot_token.strip()
+        row.enabled = body.enabled
+        row.chat_id = body.chat_id.strip()
+        row.datasource_id = body.datasource_id
+        row.contract = body.contract.strip() or "XAUUSD.OTC"
+        row.manual_lots = float(body.manual_lots)
+        row.lot_oz = float(body.lot_oz)
+        row.poll_interval_sec = int(body.poll_interval_sec)
+        row.watches_json = json.dumps([w.model_dump(mode="json") for w in body.watches])
+        # Reset bootstrap timestamp so newly added watches seed without historical alert spam.
+        row.last_checked_at = None
+        row.last_error = None
+        db.commit()
+        db.refresh(row)
+        return _tg_row_to_view(row)
+
+
+@router.post("/telegram/test")
+async def test_telegram_push(body: TelegramTestRequest, request: Request) -> dict[str, Any]:
+    """Send a test notification to verify Bot Token and Chat ID connectivity."""
+    with _store(request).session() as db:
+        row = db.get(TelegramAlertConfigRow, "default")
+        saved_token = row.bot_token if row else ""
+        saved_chat = row.chat_id if row else ""
+
+    token = (body.bot_token or "").strip() or saved_token.strip()
+    chat_id = (body.chat_id or "").strip() or saved_chat.strip()
+    if not token or not chat_id:
+        raise HTTPException(status_code=422, detail="请先填写 Bot Token 和 Chat ID")
+
+    msg = (
+        "<b>AuLab Telegram 信号推送连通测试成功</b>\n"
+        "监控标的: XAUUSD.OTC\n"
+        "当启用自动推送后，K线收盘确认信号将实时发送到此对话。"
+    )
+    try:
+        await asyncio.to_thread(send_telegram_message, token, chat_id, msg)
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

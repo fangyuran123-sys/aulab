@@ -402,3 +402,37 @@ export interface LiveChartResponse {
   overlays: LiveOverlaySeries[];
   signals: LiveSignalEvent[];
 }
+
+export interface TelegramWatchTarget {
+  strategy_id: string;
+  timeframe: '1m' | '5m' | '15m' | '1h';
+  params: Record<string, number | boolean | string>;
+}
+
+export interface TelegramConfigUpdatePayload {
+  enabled: boolean;
+  bot_token?: string | null;
+  chat_id: string;
+  datasource_id: string;
+  contract: string;
+  manual_lots: number;
+  lot_oz: number;
+  poll_interval_sec: number;
+  watches: TelegramWatchTarget[];
+}
+
+export interface TelegramConfigView {
+  enabled: boolean;
+  has_bot_token: boolean;
+  bot_token_masked: string;
+  chat_id: string;
+  datasource_id: string;
+  contract: string;
+  manual_lots: number;
+  lot_oz: number;
+  poll_interval_sec: number;
+  watches: TelegramWatchTarget[];
+  last_checked_at?: string | null;
+  last_sent_at?: string | null;
+  last_error?: string | null;
+}

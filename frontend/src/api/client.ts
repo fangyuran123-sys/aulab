@@ -13,6 +13,8 @@ import type {
   SweepRequestPayload,
   SweepRunDetail,
   SweepRunSummary,
+  TelegramConfigUpdatePayload,
+  TelegramConfigView,
 } from './types';
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -102,5 +104,17 @@ export const api = {
     apiFetch<LiveChartResponse>('/api/live-chart', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  getTelegramConfig: () => apiFetch<TelegramConfigView>('/api/telegram'),
+  updateTelegramConfig: (payload: TelegramConfigUpdatePayload) =>
+    apiFetch<TelegramConfigView>('/api/telegram', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testTelegramPush: (body: { bot_token?: string | null; chat_id?: string | null }) =>
+    apiFetch<{ ok: boolean }>('/api/telegram/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 };

@@ -502,3 +502,50 @@ class LiveChartResponse(BaseModel):
     bars: list[dict[str, float | int]] = Field(default_factory=list)
     overlays: list[LiveOverlaySeries] = Field(default_factory=list)
     signals: list[LiveSignalEvent] = Field(default_factory=list)
+
+
+class TelegramWatchTarget(BaseModel):
+    """One strategy + timeframe combination monitored for Telegram signal alerts."""
+
+    strategy_id: str
+    timeframe: Literal["1m", "5m", "15m", "1h"] = "15m"
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class TelegramConfigUpdate(BaseModel):
+    """UI payload to save Telegram alert credentials and watched strategies."""
+
+    enabled: bool = False
+    bot_token: str | None = None
+    chat_id: str = ""
+    datasource_id: str = "xau-market-1m"
+    contract: str = "XAUUSD.OTC"
+    manual_lots: float = Field(default=0.04, gt=0.0, le=50.0)
+    lot_oz: float = Field(default=100.0, gt=0.0, le=1000.0)
+    poll_interval_sec: int = Field(default=20, ge=10, le=300)
+    watches: list[TelegramWatchTarget] = Field(default_factory=list)
+
+
+class TelegramConfigView(BaseModel):
+    """Safe API representation of Telegram alert configuration (masking bot token)."""
+
+    enabled: bool
+    has_bot_token: bool
+    bot_token_masked: str
+    chat_id: str
+    datasource_id: str
+    contract: str
+    manual_lots: float
+    lot_oz: float
+    poll_interval_sec: int
+    watches: list[TelegramWatchTarget]
+    last_checked_at: datetime | None = None
+    last_sent_at: datetime | None = None
+    last_error: str | None = None
+
+
+class TelegramTestRequest(BaseModel):
+    """Optional overrides when sending a test message before saving."""
+
+    bot_token: str | None = None
+    chat_id: str | None = None

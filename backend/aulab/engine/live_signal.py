@@ -218,7 +218,7 @@ def build_live_chart_snapshot(
 
     ordered = df.sort_values("timestamp").reset_index(drop=True)
     ts_series = pd.to_datetime(ordered["timestamp"], utc=True)
-    ts_unix = (ts_series.astype("int64") // 10**9).astype(int)
+    ts_unix = pd.Series([int(ts.timestamp()) for ts in ts_series], index=ordered.index)
 
     bar_minutes = TIMEFRAME_MINUTES.get(timeframe, 15)
     latest_bar_time = ts_series.iloc[-1].to_pydatetime()
@@ -226,7 +226,8 @@ def build_live_chart_snapshot(
     is_forming_bar = now < bar_close_time
 
     closed_df = ordered.iloc[:-1].reset_index(drop=True) if (is_forming_bar and len(ordered) >= 2) else ordered
-    last_closed_unix = int(pd.to_datetime(closed_df["timestamp"], utc=True).astype("int64").iloc[-1] // 10**9)
+    last_closed_ts = pd.to_datetime(closed_df["timestamp"], utc=True).iloc[-1]
+    last_closed_unix = int(last_closed_ts.timestamp())
 
     strategy_cls = load_strategy_class(strategy_code)
     eff_params: dict[str, Any] = {spec.name: spec.default for spec in strategy_cls.param_specs}
@@ -238,7 +239,7 @@ def build_live_chart_snapshot(
     atr_by_unix = {int(t): float(v) for t, v in zip(ts_unix, atr_series, strict=True) if pd.notna(v)}
 
     display_slice = ordered.iloc[-max_display_bars:].reset_index(drop=True)
-    min_display_unix = int(pd.to_datetime(display_slice["timestamp"], utc=True).astype("int64").iloc[0] // 10**9)
+    min_display_unix = int(pd.to_datetime(display_slice["timestamp"], utc=True).iloc[0].timestamp())
 
     overlays, sl_mult, forming_hint, hint_details = _extract_overlays_and_hints(
         strategy_id=strategy_cls.strategy_id,

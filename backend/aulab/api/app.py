@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from aulab.api.routes import router
 from aulab.config import Settings, get_settings
 from aulab.db.state import init_state_store
+from aulab.engine.telegram_notifier import telegram_monitor_loop
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -20,7 +22,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = cfg
         app.state.store = init_state_store(cfg)
         app.state.tasks = {}
-        yield
+        monitor_task = asyncio.create_task(telegram_monitor_loop(app.state.store, cfg))
+        try:
+            yield
+        finally:
+            monitor_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor_task
 
     app = FastAPI(title="AuLab API", version="0.1.0", lifespan=lifespan)
     app.add_middleware(

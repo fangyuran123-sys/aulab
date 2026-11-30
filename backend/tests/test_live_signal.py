@@ -11,7 +11,9 @@ from fastapi.testclient import TestClient
 from aulab.api.app import create_app
 from aulab.api.routes import _builtin_to_summary
 from aulab.config import Settings
+from aulab.db.state import init_state_store
 from aulab.engine.live_signal import build_live_chart_snapshot
+from aulab.engine.telegram_notifier import check_and_notify_once
 
 
 def _synthetic_xau_15m_df(n: int = 260, spike_last_bar: bool = False) -> pd.DataFrame:
@@ -116,3 +118,117 @@ def test_api_live_chart_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         assert data["manual_lots"] == 0.04
         assert len(data["bars"]) == 240
         assert len(data["overlays"]) == 2
+
+
+def test_telegram_config_api_masking_and_monitor_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent_messages: list[tuple[str, str, str]] = []
+
+    def _fake_send(token: str, chat_id: str, text: str, timeout: float = 10.0) -> None:
+        sent_messages.append((token, chat_id, text))
+
+    monkeypatch.setattr("aulab.api.routes.send_telegram_message", _fake_send)
+    monkeypatch.setattr("aulab.engine.telegram_notifier.send_telegram_message", _fake_send)
+
+    # Flat range before bar 120 keeps position flat; bar 120 breaks out cleanly and closes -> BUY.
+    rows = [
+        {
+            "timestamp": datetime(2026, 11, 10, 0, 0, tzinfo=UTC) + timedelta(minutes=15 * i),
+            "contract": "XAUUSD.OTC",
+            "open": 4000.0 + (i % 3) * 0.4,
+            "high": 4002.0,
+            "low": 3998.0,
+            "close": 4000.0 + (i % 3) * 0.4,
+            "volume": 200.0,
+            "open_interest": float("nan"),
+        }
+        for i in range(120)
+    ]
+    base_df = pd.DataFrame(rows)
+    spiked_df = pd.DataFrame(
+        rows
+        + [
+            {
+                "timestamp": datetime(2026, 11, 10, 0, 0, tzinfo=UTC) + timedelta(minutes=15 * 120),
+                "contract": "XAUUSD.OTC",
+                "open": 4001.0,
+                "high": 4035.0,
+                "low": 4000.0,
+                "close": 4032.0,
+                "volume": 200.0,
+                "open_interest": float("nan"),
+            }
+        ]
+    )
+    current_df = {"df": base_df}
+    monkeypatch.setattr("aulab.engine.telegram_notifier.load_bars_df", lambda **kwargs: current_df["df"])
+
+    settings = Settings(
+        use_sqlite_state=True,
+        sqlite_path=str(tmp_path / "tg_test.db"),
+    )
+    with TestClient(create_app(settings)) as client:
+        put_resp = client.put(
+            "/api/telegram",
+            json={
+                "enabled": True,
+                "bot_token": "99887766:ABCDEF_SECRET_TOKEN",
+                "chat_id": "123456789",
+                "datasource_id": "xau-market-1m",
+                "contract": "XAUUSD.OTC",
+                "manual_lots": 0.04,
+                "lot_oz": 100.0,
+                "poll_interval_sec": 15,
+                "watches": [
+                    {
+                        "strategy_id": "builtin_intraday_breakout_atr",
+                        "timeframe": "15m",
+                        "params": {"lookback": 12, "atr_stop_mult": 2.5},
+                    }
+                ],
+            },
+        )
+        assert put_resp.status_code == 200, put_resp.text
+        view = put_resp.json()
+        assert view["has_bot_token"] is True
+        assert "SECRET" not in view["bot_token_masked"]
+        assert view["bot_token_masked"].startswith("998877")
+
+        # Updating chat_id without bot_token keeps the existing token intact.
+        keep_resp = client.put(
+            "/api/telegram",
+            json={
+                "enabled": True,
+                "chat_id": "987654321",
+                "datasource_id": "xau-market-1m",
+                "contract": "XAUUSD.OTC",
+                "manual_lots": 0.04,
+                "lot_oz": 100.0,
+                "poll_interval_sec": 15,
+                "watches": view["watches"],
+            },
+        )
+        assert keep_resp.status_code == 200
+        assert keep_resp.json()["has_bot_token"] is True
+
+        test_resp = client.post("/api/telegram/test", json={})
+        assert test_resp.status_code == 200
+        assert len(sent_messages) == 1
+        assert sent_messages[0][0] == "99887766:ABCDEF_SECRET_TOKEN"
+        assert sent_messages[0][1] == "987654321"
+
+    store = init_state_store(settings)
+    t_base = base_df.iloc[-1]["timestamp"].to_pydatetime() + timedelta(minutes=20)
+    # Bootstrap pass records baseline without spamming historical alerts.
+    assert check_and_notify_once(store, settings, now_utc=t_base) == 0
+    assert len(sent_messages) == 1
+
+    # New closed breakout bar arrives -> sends exactly 1 Telegram alert and deduplicates on repeat check.
+    current_df["df"] = spiked_df
+    t_spike_closed = spiked_df.iloc[-1]["timestamp"].to_pydatetime() + timedelta(minutes=16)
+    assert check_and_notify_once(store, settings, now_utc=t_spike_closed) == 1
+    assert len(sent_messages) == 2
+    assert "0.04" in sent_messages[-1][2]
+    assert check_and_notify_once(store, settings, now_utc=t_spike_closed) == 0
+    assert len(sent_messages) == 2
