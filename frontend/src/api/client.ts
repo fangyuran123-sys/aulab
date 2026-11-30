@@ -5,6 +5,9 @@ import type {
   DataSourceMapping,
   DataSourcePreview,
   InstrumentSpec,
+  LiveChartRequestPayload,
+  LiveChartResponse,
+  MultiStartReport,
   OhlcvBar,
   StrategySummary,
   SweepRequestPayload,
@@ -76,6 +79,14 @@ export const api = {
     ),
   cancelBacktest: (id: string) =>
     apiFetch<{ id: string; status: string }>(`/api/backtests/${id}/cancel`, { method: 'POST' }),
+  runBacktestMultiStart: (
+    id: string,
+    body: { start_count: number; warmup_bars: number; close_on_end: boolean },
+  ) =>
+    apiFetch<MultiStartReport>(`/api/backtests/${id}/multi-start`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   submitSweep: (payload: SweepRequestPayload) =>
     apiFetch<{ sweep_id: string; status: string; total_trials: number }>('/api/sweeps', {
@@ -86,4 +97,10 @@ export const api = {
   getSweep: (id: string) => apiFetch<SweepRunDetail>(`/api/sweeps/${id}`),
   cancelSweep: (id: string) =>
     apiFetch<{ id: string; status: string }>(`/api/sweeps/${id}/cancel`, { method: 'POST' }),
+
+  fetchLiveChart: (payload: LiveChartRequestPayload) =>
+    apiFetch<LiveChartResponse>('/api/live-chart', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

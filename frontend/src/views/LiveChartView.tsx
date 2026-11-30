@@ -1,0 +1,797 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createChart,
+  LineStyle,
+  type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
+  type SeriesMarker,
+  type Time,
+} from 'lightweight-charts';
+import { api } from '../api/client';
+import type {
+  DataSourceMapping,
+  LiveChartResponse,
+  LiveSignalEvent,
+  StrategySummary,
+} from '../api/types';
+
+interface Props {
+  datasources: DataSourceMapping[];
+  strategies: StrategySummary[];
+  isDark: boolean;
+}
+
+type AudioWindow = Window & { webkitAudioContext?: typeof AudioContext };
+
+const QUICK_PRESETS: Array<{
+  label: string;
+  strategyId: string;
+  timeframe: '1m' | '5m' | '15m' | '1h';
+  params: Record<string, number | boolean | string>;
+}> = [
+  {
+    label: 'RoseIntraday (15m 通道)',
+    strategyId: 'builtin_intraday_breakout_atr',
+    timeframe: '15m',
+    params: {
+      lookback: 12,
+      max_trades_per_day: 1,
+      close_before_min: 15,
+      atr_period: 14,
+      atr_stop_mult: 2.5,
+      breakeven_atr: 0.0,
+      trail_atr: 0.0,
+      lots: 1,
+    },
+  },
+  {
+    label: 'Rose5Trend (1h 趋势)',
+    strategyId: 'builtin_dual_ma_ema200',
+    timeframe: '1h',
+    params: {
+      fast_period: 10,
+      slow_period: 40,
+      ema_filter_period: 200,
+      reentry_lookback: 10,
+      cooldown_bars: 2,
+      atr_period: 14,
+      chandelier_mult: 3.5,
+      breakeven_atr: 1.5,
+      lots: 1,
+    },
+  },
+  {
+    label: '高胜率 RSI+布林回归 (15m)',
+    strategyId: 'builtin_rsi_bb_reversion',
+    timeframe: '15m',
+    params: {
+      bb_period: 20,
+      bb_dev: 1.5,
+      rsi_period: 14,
+      rsi_oversold: 40,
+      rsi_overbought: 60,
+      trend_ema_period: 120,
+      atr_period: 14,
+      tp_atr_mult: 1.2,
+      stop_atr_mult: 2.0,
+      lots: 1,
+    },
+  },
+];
+
+function playSignalChime(action: 'BUY' | 'SELL' | 'CLOSE'): void {
+  const Ctor = window.AudioContext ?? (window as AudioWindow).webkitAudioContext;
+  if (!Ctor) return;
+  try {
+    const ctx = new Ctor();
+    const notes =
+      action === 'BUY' ? [523.25, 659.25, 783.99] : action === 'SELL' ? [783.99, 659.25, 523.25] : [659.25, 587.33];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const startAt = ctx.currentTime + idx * 0.14;
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, startAt);
+      gain.gain.setValueAtTime(0.001, startAt);
+      gain.gain.exponentialRampToValueAtTime(0.18, startAt + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.13);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(startAt);
+      osc.stop(startAt + 0.14);
+    });
+    window.setTimeout(() => void ctx.close(), 800);
+  } catch {
+    // Ignore autoplay errors before user gesture.
+  }
+}
+
+function formatCountdown(msRemaining: number): string {
+  if (msRemaining <= 0) return '等待新K线收盘/同步...';
+  const totalSec = Math.floor(msRemaining / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function LiveChartView({ datasources, strategies, isDark }: Props) {
+  const xauSources = useMemo(() => datasources.filter((d) => d.instrument === 'XAU'), [datasources]);
+  const defaultDsId = useMemo(
+    () => (xauSources.find((d) => d.source_timeframe === '1m') ?? xauSources[0])?.id ?? '',
+    [xauSources],
+  );
+
+  const [datasourceId, setDatasourceId] = useState<string>('');
+  const [strategyId, setStrategyId] = useState<string>('builtin_intraday_breakout_atr');
+  const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '1h'>('15m');
+  const [params, setParams] = useState<Record<string, number | boolean | string>>(
+    QUICK_PRESETS[0].params,
+  );
+  const [manualLots, setManualLots] = useState<number>(0.04);
+  const [pollSec, setPollSec] = useState<number>(15);
+  const [showSlLines, setShowSlLines] = useState<boolean>(true);
+
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(false);
+  const [notifyPerm, setNotifyPerm] = useState<string>(() =>
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
+  );
+
+  const [snapshot, setSnapshot] = useState<LiveChartResponse | null>(null);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string>('');
+  const [unreadAlert, setUnreadAlert] = useState<LiveSignalEvent | null>(null);
+  const [countdownText, setCountdownText] = useState<string>('--:--');
+  const [copiedLabel, setCopiedLabel] = useState<string>('');
+
+  const chartWrapRef = useRef<HTMLDivElement | null>(null);
+  const chartApiRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const volSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const overlaySeriesRef = useRef<Array<ISeriesApi<'Line'>>>([]);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
+  const structureKeyRef = useRef<string>('');
+  const needsFitRef = useRef<boolean>(true);
+
+  const seenContextKeyRef = useRef<string>('');
+  const seenSignalIdsRef = useRef<Set<string>>(new Set());
+  const clockOffsetRef = useRef<number>(0);
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+  const desktopNotifyRef = useRef<boolean>(desktopNotifyEnabled);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    desktopNotifyRef.current = desktopNotifyEnabled;
+  }, [desktopNotifyEnabled]);
+
+  const selectedStrategy = useMemo(
+    () => strategies.find((s) => s.id === strategyId) ?? strategies[0],
+    [strategies, strategyId],
+  );
+
+  useEffect(() => {
+    if (!datasourceId && defaultDsId) {
+      setDatasourceId(defaultDsId);
+    }
+  }, [datasourceId, defaultDsId]);
+
+  useEffect(() => {
+    if (!unreadAlert) {
+      document.title = 'AuLab · 黄金策略回测工作台';
+      return;
+    }
+    const label =
+      unreadAlert.action === 'BUY' ? '做多信号' : unreadAlert.action === 'SELL' ? '做空信号' : '平仓信号';
+    let flip = false;
+    const timer = window.setInterval(() => {
+      flip = !flip;
+      document.title = flip ? `【${label}】XAUUSD @ ${unreadAlert.price}` : 'AuLab · 实时盯盘';
+    }, 900);
+    return () => {
+      window.clearInterval(timer);
+      document.title = 'AuLab · 黄金策略回测工作台';
+    };
+  }, [unreadAlert]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    const closeMs = new Date(snapshot.bar_close_time).getTime();
+    const tick = () => {
+      const serverNowApprox = Date.now() + clockOffsetRef.current;
+      setCountdownText(formatCountdown(closeMs - serverNowApprox));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [snapshot]);
+
+  async function refreshChart() {
+    if (!datasourceId || !strategyId) return;
+    setLoading(true);
+    setError('');
+    try {
+      const data = await api.fetchLiveChart({
+        datasource_id: datasourceId,
+        instrument: 'XAU',
+        contract: 'XAUUSD.OTC',
+        timeframe,
+        strategy_id: strategyId,
+        params,
+        lookback_days: timeframe === '1h' ? 20 : 12,
+        manual_lots: manualLots,
+        lot_oz: 100,
+      });
+      clockOffsetRef.current = new Date(data.server_time).getTime() - Date.now();
+      setSnapshot(data);
+
+      const ctxKey = `${data.strategy_id}:${data.timeframe}`;
+      if (seenContextKeyRef.current !== ctxKey) {
+        seenContextKeyRef.current = ctxKey;
+        seenSignalIdsRef.current = new Set(data.signals.map((s) => s.id));
+        setUnreadAlert(null);
+      } else if (data.latest_signal && !seenSignalIdsRef.current.has(data.latest_signal.id)) {
+        seenSignalIdsRef.current.add(data.latest_signal.id);
+        setUnreadAlert(data.latest_signal);
+        if (soundEnabledRef.current) {
+          playSignalChime(data.latest_signal.action);
+        }
+        if (
+          desktopNotifyRef.current &&
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted'
+        ) {
+          const sig = data.latest_signal;
+          const actLabel = sig.action === 'BUY' ? '做多信号' : sig.action === 'SELL' ? '做空信号' : '平仓提醒';
+          const slNote = sig.sl_price ? ` | 参考SL: ${sig.sl_price}` : '';
+          new Notification(`XAUUSD ${actLabel} (${data.timeframe})`, {
+            body: `价格: ${sig.price}${slNote} | ${manualLots}手预计风险 $${data.estimated_risk_usd}`,
+          });
+        }
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!datasourceId || !strategyId) return;
+    void refreshChart();
+    if (pollSec <= 0) return;
+    const timer = window.setInterval(() => {
+      void refreshChart();
+    }, pollSec * 1000);
+    return () => window.clearInterval(timer);
+  }, [datasourceId, strategyId, timeframe, params, manualLots, pollSec]);
+
+  useEffect(() => {
+    const container = chartWrapRef.current;
+    if (!container || !snapshot || snapshot.bars.length === 0) return;
+
+    const overlaySignature = snapshot.overlays.map((o) => o.name).join('|');
+    const nextKey = `${snapshot.strategy_id}:${snapshot.timeframe}:${isDark ? 'dark' : 'light'}:${overlaySignature}`;
+
+    if (structureKeyRef.current !== nextKey || !chartApiRef.current) {
+      chartApiRef.current?.remove();
+      overlaySeriesRef.current = [];
+      priceLinesRef.current = [];
+
+      const chart = createChart(container, {
+        height: 520,
+        layout: {
+          background: { color: isDark ? '#161b22' : '#ffffff' },
+          textColor: isDark ? '#e6edf3' : '#161c24',
+        },
+        grid: {
+          vertLines: { color: isDark ? '#21262d' : '#eef1f5' },
+          horzLines: { color: isDark ? '#21262d' : '#eef1f5' },
+        },
+        crosshair: { mode: 0 },
+        timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 8 },
+      });
+      chartApiRef.current = chart;
+
+      const candleSeries = chart.addCandlestickSeries({
+        upColor: '#16a34a',
+        downColor: '#dc2626',
+        borderUpColor: '#16a34a',
+        borderDownColor: '#dc2626',
+        wickUpColor: '#16a34a',
+        wickDownColor: '#dc2626',
+      });
+      candleSeries.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.2 } });
+      candleSeriesRef.current = candleSeries;
+
+      const volSeries = chart.addHistogramSeries({
+        priceFormat: { type: 'volume' },
+        priceScaleId: '',
+      });
+      volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+      volSeriesRef.current = volSeries;
+
+      overlaySeriesRef.current = snapshot.overlays.map((ov) =>
+        chart.addLineSeries({
+          title: ov.name,
+          color: ov.color,
+          lineWidth: 2,
+          lineStyle: ov.line_style === 'dashed' ? LineStyle.Dashed : LineStyle.Solid,
+          priceLineVisible: false,
+          lastValueVisible: true,
+        }),
+      );
+      structureKeyRef.current = nextKey;
+      needsFitRef.current = true;
+    }
+
+    const candleSeries = candleSeriesRef.current;
+    const volSeries = volSeriesRef.current;
+    if (!candleSeries || !volSeries) return;
+
+    candleSeries.setData(
+      snapshot.bars.map((b) => ({
+        time: b.time as Time,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+      })),
+    );
+    volSeries.setData(
+      snapshot.bars.map((b) => ({
+        time: b.time as Time,
+        value: b.volume,
+        color: b.close >= b.open ? 'rgba(22, 163, 74, 0.35)' : 'rgba(220, 38, 38, 0.35)',
+      })),
+    );
+
+    snapshot.overlays.forEach((ov, idx) => {
+      const s = overlaySeriesRef.current[idx];
+      if (s) {
+        s.setData(ov.points.map((p) => ({ time: p.time as Time, value: p.value })));
+      }
+    });
+
+    const markers: SeriesMarker<Time>[] = snapshot.signals.map((sig) => ({
+      time: sig.bar_time as Time,
+      position: sig.action === 'BUY' ? 'belowBar' : 'aboveBar',
+      color: sig.action === 'BUY' ? '#16a34a' : sig.action === 'SELL' ? '#dc2626' : '#f59e0b',
+      shape: sig.action === 'BUY' ? 'arrowUp' : sig.action === 'SELL' ? 'arrowDown' : 'circle',
+      text: sig.action === 'CLOSE' ? '平' : sig.action,
+    }));
+    candleSeries.setMarkers(markers);
+
+    for (const pl of priceLinesRef.current) {
+      candleSeries.removePriceLine(pl);
+    }
+    priceLinesRef.current = [];
+    if (showSlLines) {
+      const activeEntry = [...snapshot.signals]
+        .reverse()
+        .find((s) => s.action === 'BUY' || s.action === 'SELL');
+      if (snapshot.position_state !== 'FLAT' && activeEntry) {
+        priceLinesRef.current.push(
+          candleSeries.createPriceLine({
+            price: activeEntry.price,
+            color: '#3b82f6',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `${snapshot.position_state === 'LONG' ? '多' : '空'}信号价`,
+          }),
+        );
+        if (activeEntry.sl_price) {
+          priceLinesRef.current.push(
+            candleSeries.createPriceLine({
+              price: activeEntry.sl_price,
+              color: '#dc2626',
+              lineWidth: 2,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: '信号参考SL',
+            }),
+          );
+        }
+      } else {
+        priceLinesRef.current.push(
+          candleSeries.createPriceLine({
+            price: snapshot.suggested_long_sl,
+            color: '#16a34a',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: '若做多参考SL',
+          }),
+          candleSeries.createPriceLine({
+            price: snapshot.suggested_short_sl,
+            color: '#dc2626',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: '若做空参考SL',
+          }),
+        );
+      }
+    }
+
+    if (needsFitRef.current) {
+      needsFitRef.current = false;
+      chartApiRef.current?.timeScale().fitContent();
+    }
+  }, [snapshot, isDark, showSlLines]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const container = chartWrapRef.current;
+      if (container && chartApiRef.current) {
+        chartApiRef.current.applyOptions({ width: container.clientWidth });
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      chartApiRef.current?.remove();
+      chartApiRef.current = null;
+    };
+  }, []);
+
+  function applyStrategyChoice(nextId: string) {
+    setStrategyId(nextId);
+    const preset = QUICK_PRESETS.find((p) => p.strategyId === nextId);
+    if (preset) {
+      setTimeframe(preset.timeframe);
+      setParams(preset.params);
+      return;
+    }
+    const found = strategies.find((s) => s.id === nextId);
+    if (found) {
+      const nextParams: Record<string, number | boolean | string> = {};
+      for (const p of found.params) {
+        nextParams[p.name] = p.default;
+      }
+      setParams(nextParams);
+    }
+  }
+
+  async function enableDesktopNotifications() {
+    if (typeof Notification === 'undefined') return;
+    const perm = await Notification.requestPermission();
+    setNotifyPerm(perm);
+    if (perm === 'granted') {
+      setDesktopNotifyEnabled(true);
+    }
+  }
+
+  function focusSignalBar(barUnix: number) {
+    if (!chartApiRef.current) return;
+    const pad = timeframe === '1h' ? 3600 * 36 : timeframe === '15m' ? 900 * 48 : 300 * 60;
+    chartApiRef.current.timeScale().setVisibleRange({
+      from: (barUnix - pad) as Time,
+      to: (barUnix + Math.floor(pad / 3)) as Time,
+    });
+  }
+
+  function copyValue(label: string, val: number) {
+    void navigator.clipboard?.writeText(val.toFixed(2));
+    setCopiedLabel(label);
+    window.setTimeout(() => setCopiedLabel(''), 1500);
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {unreadAlert && (
+        <div
+          className="card"
+          style={{
+            borderColor: unreadAlert.action === 'BUY' ? 'var(--pos)' : 'var(--neg)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12,
+          }}
+        >
+          <div>
+            <strong className={unreadAlert.action === 'BUY' ? 'pos' : 'neg'}>
+              新收盘确认信号：{unreadAlert.action === 'BUY' ? '做多 (BUY)' : unreadAlert.action === 'SELL' ? '做空 (SELL)' : '平仓 (CLOSE)'}
+            </strong>{' '}
+            · 触发价 <strong>{unreadAlert.price.toFixed(2)}</strong>
+            {unreadAlert.sl_price ? ` · 参考止损 ${unreadAlert.sl_price.toFixed(2)}` : ''} ·{' '}
+            <span>{unreadAlert.reason || snapshot?.strategy_name}</span>
+          </div>
+          <button type="button" className="btn btn-primary" onClick={() => setUnreadAlert(null)}>
+            已知晓
+          </button>
+        </div>
+      )}
+
+      <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <strong>XAUUSD.OTC 实时盯盘</strong>
+          {(['1m', '5m', '15m', '1h'] as const).map((tf) => (
+            <button
+              key={tf}
+              type="button"
+              className={timeframe === tf ? 'btn btn-primary' : 'btn'}
+              onClick={() => setTimeframe(tf)}
+            >
+              {tf}
+            </button>
+          ))}
+          <span style={{ color: 'var(--muted)', marginLeft: 6 }}>预设:</span>
+          {QUICK_PRESETS.map((p) => (
+            <button
+              key={p.strategyId}
+              type="button"
+              className={strategyId === p.strategyId ? 'btn btn-primary' : 'btn'}
+              onClick={() => {
+                setStrategyId(p.strategyId);
+                setTimeframe(p.timeframe);
+                setParams(p.params);
+              }}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <select value={pollSec} onChange={(e) => setPollSec(Number(e.target.value))} style={{ width: 110 }}>
+            <option value={10}>10秒刷新</option>
+            <option value={15}>15秒刷新</option>
+            <option value={30}>30秒刷新</option>
+            <option value={0}>手动刷新</option>
+          </select>
+          <button type="button" className="btn" onClick={() => void refreshChart()} disabled={loading}>
+            {loading ? '同步中...' : '立即同步'}
+          </button>
+          <button
+            type="button"
+            className={soundEnabled ? 'btn btn-primary' : 'btn'}
+            onClick={() => {
+              const next = !soundEnabled;
+              setSoundEnabled(next);
+              if (next) playSignalChime('BUY');
+            }}
+          >
+            声音提醒: {soundEnabled ? '开' : '关'}
+          </button>
+          <button type="button" className="btn" onClick={() => playSignalChime('BUY')}>
+            试听提示音
+          </button>
+          {notifyPerm === 'granted' ? (
+            <button
+              type="button"
+              className={desktopNotifyEnabled ? 'btn btn-primary' : 'btn'}
+              onClick={() => setDesktopNotifyEnabled((v) => !v)}
+            >
+              桌面弹窗: {desktopNotifyEnabled ? '开' : '关'}
+            </button>
+          ) : (
+            <button type="button" className="btn" onClick={() => void enableDesktopNotifications()}>
+              开启桌面弹窗
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && <div className="card neg">实时看盘拉取失败: {error}</div>}
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 370px', gap: 14, alignItems: 'start' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <section className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <strong>
+                  {snapshot?.contract ?? 'XAUUSD.OTC'} · {timeframe} · 最新价{' '}
+                  {snapshot ? snapshot.last_price.toFixed(2) : '--'}
+                </strong>
+                {snapshot?.overlays.map((ov) => (
+                  <span key={ov.name} className="badge" style={{ borderColor: ov.color, color: ov.color }}>
+                    {ov.name}
+                  </span>
+                ))}
+              </div>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={showSlLines}
+                    onChange={(e) => setShowSlLines(e.target.checked)}
+                    style={{ width: 'auto' }}
+                  />
+                  <span>参考止损线</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => chartApiRef.current?.timeScale().fitContent()}
+                >
+                  自适应全览
+                </button>
+              </div>
+            </div>
+            <div ref={chartWrapRef} style={{ width: '100%' }} />
+          </section>
+
+          <section className="card">
+            <strong style={{ display: 'block', marginBottom: 8 }}>
+              近期已闭合信号流水（点击行定位 K 线 · 仅收盘确认后触发提醒）
+            </strong>
+            <div tabIndex={0} role="region" aria-label="实时信号流水" className="table-wrapper" style={{ maxHeight: 240 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>K线时间 (UTC)</th>
+                    <th>信号</th>
+                    <th>触发收盘价</th>
+                    <th>参考止损 SL</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {snapshot && snapshot.signals.length > 0 ? (
+                    [...snapshot.signals].reverse().map((sig) => (
+                      <tr
+                        key={sig.id}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => focusSignalBar(sig.bar_time)}
+                      >
+                        <td>{sig.timestamp.slice(0, 16).replace('T', ' ')}</td>
+                        <td className={sig.action === 'BUY' ? 'pos' : sig.action === 'SELL' ? 'neg' : ''}>
+                          <strong>{sig.action}</strong>
+                          {sig.is_latest_bar ? ' (最新)' : ''}
+                        </td>
+                        <td>{sig.price.toFixed(2)}</td>
+                        <td>{sig.sl_price ? sig.sl_price.toFixed(2) : '--'}</td>
+                        <td>{sig.reason || '--'}</td>
+                      </tr>
+                    ))
+                  ) : (
+                    <tr>
+                      <td colSpan={5} style={{ color: 'var(--muted)' }}>
+                        近 {timeframe === '1h' ? 20 : 12} 天内暂无信号记录
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <aside style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong>手工下单辅助 ({manualLots} 手)</strong>
+              <span className="badge">
+                {snapshot?.is_forming_bar ? `收盘倒计时 ${countdownText}` : '等待新根'}
+              </span>
+            </div>
+
+            {snapshot?.forming_hint ? (
+              <div className="badge" style={{ borderColor: 'var(--accent)', color: 'var(--accent)', whiteSpace: 'normal' }}>
+                预备提醒：{snapshot.forming_hint}
+              </div>
+            ) : (
+              <div className="badge" style={{ whiteSpace: 'normal' }}>
+                策略持仓状态：{snapshot?.position_state ?? 'FLAT'} · 最新一根：
+                {snapshot?.latest_signal
+                  ? `${snapshot.latest_signal.action} @ ${snapshot.latest_signal.price}`
+                  : '无新收盘信号'}
+              </div>
+            )}
+
+            <div className="kpi-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+              <div className="kpi-card">
+                <div className="kpi-label">建议止损距离</div>
+                <div className="kpi-value">${snapshot ? snapshot.suggested_sl_distance.toFixed(2) : '--'}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">{manualLots} 手预计风险</div>
+                <div className="kpi-value neg">${snapshot ? snapshot.estimated_risk_usd.toFixed(2) : '--'}</div>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => snapshot && copyValue('多SL', snapshot.suggested_long_sl)}
+              >
+                多单SL: {snapshot ? snapshot.suggested_long_sl.toFixed(2) : '--'}
+                {copiedLabel === '多SL' ? ' ✓' : ''}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => snapshot && copyValue('空SL', snapshot.suggested_short_sl)}
+              >
+                空单SL: {snapshot ? snapshot.suggested_short_sl.toFixed(2) : '--'}
+                {copiedLabel === '空SL' ? ' ✓' : ''}
+              </button>
+            </div>
+
+            {snapshot && snapshot.hint_details.length > 0 && (
+              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8, fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {snapshot.hint_details.map((line, i) => (
+                  <div key={i} style={{ color: 'var(--muted)' }}>
+                    {line}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <strong>叠加策略与参数设置</strong>
+            <label>
+              <span>数据源</span>
+              <select value={datasourceId} onChange={(e) => setDatasourceId(e.target.value)}>
+                {xauSources.map((d) => (
+                  <option key={d.id ?? d.name} value={d.id ?? ''}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>加载策略</span>
+              <select value={strategyId} onChange={(e) => applyStrategyChoice(e.target.value)}>
+                {strategies.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    [{s.category}] {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>手工计划手数 (1标准手=100oz)</span>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                max="10"
+                value={manualLots}
+                onChange={(e) => setManualLots(Math.max(0.01, Number(e.target.value) || 0.04))}
+              />
+            </label>
+
+            {selectedStrategy && selectedStrategy.params.length > 0 && (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+                {selectedStrategy.params.map((spec) => (
+                  <label key={spec.name}>
+                    <span>{spec.label}</span>
+                    <input
+                      type={spec.type === 'int' || spec.type === 'float' ? 'number' : 'text'}
+                      step={spec.step ?? undefined}
+                      value={String(params[spec.name] ?? spec.default)}
+                      onChange={(e) =>
+                        setParams((prev) => ({
+                          ...prev,
+                          [spec.name]:
+                            spec.type === 'int'
+                              ? Number.parseInt(e.target.value, 10) || 0
+                              : spec.type === 'float'
+                                ? Number.parseFloat(e.target.value) || 0
+                                : e.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}

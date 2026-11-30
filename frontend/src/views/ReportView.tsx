@@ -2,24 +2,29 @@ import { useEffect, useRef, useState } from 'react';
 import { createChart, type IChartApi, type SeriesMarker, type Time } from 'lightweight-charts';
 import * as echarts from 'echarts';
 import { api } from '../api/client';
-import type { BacktestRunDetail, OhlcvBar } from '../api/types';
+import type { BacktestRunDetail, MultiStartReport, OhlcvBar } from '../api/types';
 
 interface Props {
   runId: string | null;
   isDark: boolean;
 }
 
-type DetailTab = 'trades' | 'executions' | 'rollovers' | 'logs' | 'snapshot';
+type DetailTab = 'trades' | 'executions' | 'multistart' | 'rollovers' | 'logs' | 'snapshot';
 
 export function ReportView({ runId, isDark }: Props) {
   const [detail, setDetail] = useState<BacktestRunDetail | null>(null);
   const [bars, setBars] = useState<OhlcvBar[]>([]);
   const [activeTab, setActiveTab] = useState<DetailTab>('trades');
   const [error, setError] = useState<string>('');
+  const [msStartCount, setMsStartCount] = useState<number>(8);
+  const [msWarmupBars, setMsWarmupBars] = useState<number>(250);
+  const [msLoading, setMsLoading] = useState<boolean>(false);
+  const [msError, setMsError] = useState<string>('');
 
   const klineRef = useRef<HTMLDivElement | null>(null);
   const chartApiRef = useRef<IChartApi | null>(null);
   const equityRef = useRef<HTMLDivElement | null>(null);
+  const msChartRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!runId) return;
@@ -142,6 +147,70 @@ export function ReportView({ runId, isDark }: Props) {
       chart.dispose();
     };
   }, [detail, isDark]);
+
+  useEffect(() => {
+    const container = msChartRef.current;
+    const ms: MultiStartReport | null | undefined = detail?.result?.multi_start;
+    if (activeTab !== 'multistart' || !container || !ms || ms.runs.length === 0) return;
+
+    const chart = echarts.init(container, isDark ? 'dark' : undefined);
+    chart.setOption({
+      backgroundColor: 'transparent',
+      tooltip: { trigger: 'axis' },
+      legend: { data: ['收益率 (%)', '最大回撤 (%)'] },
+      grid: { left: 55, right: 45, top: 36, bottom: 48 },
+      xAxis: {
+        type: 'category',
+        data: ms.runs.map((r) => r.start_time.slice(0, 10)),
+        axisLabel: { rotate: 20 },
+      },
+      yAxis: { type: 'value', name: '%' },
+      series: [
+        {
+          name: '收益率 (%)',
+          type: 'bar',
+          data: ms.runs.map((r) => ({
+            value: Number(r.total_return_pct.toFixed(2)),
+            itemStyle: { color: r.total_return_pct >= 0 ? '#16a34a' : '#dc2626' },
+          })),
+        },
+        {
+          name: '最大回撤 (%)',
+          type: 'line',
+          data: ms.runs.map((r) => -Number(r.max_drawdown_pct.toFixed(2))),
+          itemStyle: { color: '#f59e0b' },
+        },
+      ],
+    });
+    const onResize = () => chart.resize();
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      chart.dispose();
+    };
+  }, [activeTab, detail, isDark]);
+
+  async function handleRunMultiStart() {
+    if (!detail) return;
+    setMsLoading(true);
+    setMsError('');
+    try {
+      const report = await api.runBacktestMultiStart(detail.id, {
+        start_count: msStartCount,
+        warmup_bars: msWarmupBars,
+        close_on_end: true,
+      });
+      setDetail((prev) =>
+        prev?.result
+          ? { ...prev, result: { ...prev.result, multi_start: report } }
+          : prev,
+      );
+    } catch (err) {
+      setMsError(String(err));
+    } finally {
+      setMsLoading(false);
+    }
+  }
 
   function focusChartAt(startIso: string, endIso?: string) {
     if (!chartApiRef.current || bars.length === 0) return;
@@ -286,6 +355,12 @@ export function ReportView({ runId, isDark }: Props) {
             [
               ['trades', `完整交易 (${detail.result.trades.length})`],
               ['executions', `成交明细 (${detail.result.executions.length})`],
+              [
+                'multistart',
+                detail.result.multi_start
+                  ? `多起点检验 (${detail.result.multi_start.positive_count}/${detail.result.multi_start.start_count} 正收益)`
+                  : '多起点稳定性检验',
+              ],
               ['rollovers', `主力换月 (${detail.result.rollovers.length})`],
               ['logs', '运行日志'],
               ['snapshot', '策略快照 (Strategy Snapshot)'],
@@ -394,6 +469,118 @@ export function ReportView({ runId, isDark }: Props) {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {activeTab === 'multistart' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'flex-end' }}>
+              <label style={{ width: 150 }}>
+                <span>采样起点个数</span>
+                <select value={msStartCount} onChange={(e) => setMsStartCount(Number(e.target.value))}>
+                  <option value={5}>5 个不同起点</option>
+                  <option value={8}>8 个不同起点</option>
+                  <option value={12}>12 个不同起点</option>
+                  <option value={16}>16 个不同起点</option>
+                </select>
+              </label>
+              <label style={{ width: 170 }}>
+                <span>预热缓冲 K 线</span>
+                <select value={msWarmupBars} onChange={(e) => setMsWarmupBars(Number(e.target.value))}>
+                  <option value={0}>0（不预热，冷启动）</option>
+                  <option value={250}>250 根（推荐）</option>
+                  <option value={500}>500 根</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={msLoading}
+                onClick={() => void handleRunMultiStart()}
+              >
+                {msLoading ? '正在评估不同起点...' : '运行多起点检验'}
+              </button>
+            </div>
+            {msError && <div className="neg">{msError}</div>}
+
+            {detail.result.multi_start ? (
+              <>
+                <div className="kpi-grid">
+                  <div className="kpi-card">
+                    <div className="kpi-label">正收益起点占比</div>
+                    <div
+                      className={`kpi-value ${detail.result.multi_start.positive_rate_pct >= 70 ? 'pos' : 'neg'}`}
+                    >
+                      {detail.result.multi_start.positive_count} / {detail.result.multi_start.start_count} (
+                      {detail.result.multi_start.positive_rate_pct.toFixed(1)}%)
+                    </div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">平均 / 中位数收益</div>
+                    <div className="kpi-value">
+                      {detail.result.multi_start.mean_return_pct.toFixed(2)}% /{' '}
+                      {detail.result.multi_start.median_return_pct.toFixed(2)}%
+                    </div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">最差起点 / 最佳起点</div>
+                    <div className="kpi-value">
+                      <span className={detail.result.multi_start.min_return_pct >= 0 ? 'pos' : 'neg'}>
+                        {detail.result.multi_start.min_return_pct.toFixed(2)}%
+                      </span>{' '}
+                      /{' '}
+                      <span className="pos">{detail.result.multi_start.max_return_pct.toFixed(2)}%</span>
+                    </div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">最差回撤 / 收益标准差</div>
+                    <div className="kpi-value neg">
+                      {detail.result.multi_start.worst_drawdown_pct.toFixed(2)}% /{' '}
+                      {detail.result.multi_start.std_return_pct.toFixed(2)}%
+                    </div>
+                  </div>
+                </div>
+                <div ref={msChartRef} style={{ width: '100%', height: 260 }} />
+                <div tabIndex={0} role="region" aria-label="多起点检验明细表" className="table-wrapper">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>起点时间 (UTC)</th>
+                        <th>评估 K 线</th>
+                        <th>总收益率</th>
+                        <th>最大回撤</th>
+                        <th>夏普比率</th>
+                        <th>交易笔数 / 胜率</th>
+                        <th>已平仓盈亏</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {detail.result.multi_start.runs.map((r, idx) => (
+                        <tr key={idx}>
+                          <td>{r.start_time.slice(0, 16).replace('T', ' ')}</td>
+                          <td>{r.bars_count}</td>
+                          <td className={r.total_return_pct >= 0 ? 'pos' : 'neg'}>
+                            {r.total_return_pct.toFixed(2)}%
+                          </td>
+                          <td className="neg">{r.max_drawdown_pct.toFixed(2)}%</td>
+                          <td>{r.sharpe_ratio?.toFixed(2) ?? '--'}</td>
+                          <td>
+                            {r.total_trades} / {r.win_rate_pct.toFixed(1)}%
+                          </td>
+                          <td className={r.realized_pnl >= 0 ? 'pos' : 'neg'}>
+                            {r.realized_pnl.toFixed(2)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            ) : (
+              <div style={{ color: 'var(--muted)', fontSize: 13 }}>
+                点击上方“运行多起点检验”，将在同一时间区间内沿交易日切片出多个不同起点并保持指标预热，检查策略是否依赖单一幸运起点（Start-Date Bias）。
+              </div>
+            )}
           </div>
         )}
 

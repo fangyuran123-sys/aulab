@@ -48,6 +48,7 @@ class BaseGoldStrategy(bt.Strategy):
         ("fixed_margin", 0.0),
         ("close_on_end", False),
         ("total_bars", 0),
+        ("trade_start_ts", None),
         ("user_params", {}),
     )
 
@@ -60,6 +61,16 @@ class BaseGoldStrategy(bt.Strategy):
         self._fixed_margin: float = float(self.p.fixed_margin)
         self._close_on_end: bool = bool(self.p.close_on_end)
         self._total_bars: int = int(self.p.total_bars)
+        raw_start = self.p.trade_start_ts
+        if isinstance(raw_start, datetime):
+            self._trade_start_dt: datetime | None = (
+                raw_start.replace(tzinfo=UTC) if raw_start.tzinfo is None else raw_start.astimezone(UTC)
+            )
+        elif isinstance(raw_start, str) and raw_start:
+            dt = datetime.fromisoformat(raw_start)
+            self._trade_start_dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        else:
+            self._trade_start_dt = None
         self._user_params: dict[str, Any] = dict(self.p.user_params or {})
 
         self._risk_rules: dict[str, float | None] = {
@@ -77,6 +88,7 @@ class BaseGoldStrategy(bt.Strategy):
         self.executions: list[ExecutionRecord] = []
         self.trades: list[TradeRecord] = []
         self.equity_points: list[tuple[datetime, float, float]] = []
+        self.signal_events: list[dict[str, Any]] = []
         self._open_trade_sizes: dict[int, float] = {}
 
         self.on_init()
@@ -167,6 +179,17 @@ class BaseGoldStrategy(bt.Strategy):
             return max(1, int(budget // margin_per_lot))
         return 1
 
+    def _record_signal(self, action: str, reason: str = "") -> None:
+        if len(self.data) > 0:
+            self.signal_events.append(
+                {
+                    "timestamp": self.bar_datetime(),
+                    "action": action,
+                    "price": float(self.data.close[0]),
+                    "reason": reason,
+                }
+            )
+
     def open_long(self, size: float | None = None, pct: float | None = None) -> bt.Order | None:
         if self._active_order_ref is not None:
             return None
@@ -174,6 +197,7 @@ class BaseGoldStrategy(bt.Strategy):
         order = self.order_target_size(target=lots) if self.position.size < 0 else self.buy(size=lots)
         if order is not None:
             self._active_order_ref = order.ref
+            self._record_signal("BUY")
         return order
 
     def open_short(self, size: float | None = None, pct: float | None = None) -> bt.Order | None:
@@ -183,6 +207,7 @@ class BaseGoldStrategy(bt.Strategy):
         order = self.order_target_size(target=-lots) if self.position.size > 0 else self.sell(size=lots)
         if order is not None:
             self._active_order_ref = order.ref
+            self._record_signal("SELL")
         return order
 
     def close_position(self, reason: str | None = None) -> bt.Order | None:
@@ -193,6 +218,7 @@ class BaseGoldStrategy(bt.Strategy):
         order = self.close()
         if order is not None:
             self._active_order_ref = order.ref
+            self._record_signal("CLOSE", reason or "")
         return order
 
     def set_risk_rules(
@@ -263,6 +289,9 @@ class BaseGoldStrategy(bt.Strategy):
         return False
 
     def next(self) -> None:
+        # Allow indicators to burn in on pre-roll bars without trading or polluting metrics.
+        if self._trade_start_dt is not None and self.bar_datetime() < self._trade_start_dt:
+            return
         self.equity_points.append((self.bar_datetime(), self.get_equity(), float(self.broker.getcash())))
         if self._close_on_end and self._total_bars >= 2 and len(self.data) >= self._total_bars - 1:
             if len(self.data) == self._total_bars - 1 and self.position.size != 0:
@@ -304,6 +333,10 @@ class BaseGoldStrategy(bt.Strategy):
             self._open_trade_sizes[trade.ref] = abs(float(trade.size))
             return
         if not trade.isclosed:
+            # Keep peak position size when a trade scales in across multiple layers.
+            self._open_trade_sizes[trade.ref] = max(
+                self._open_trade_sizes.get(trade.ref, 0.0), abs(float(trade.size))
+            )
             return
         open_dt = _bt_dt_utc(trade.dtopen)
         close_dt = _bt_dt_utc(trade.dtclose)

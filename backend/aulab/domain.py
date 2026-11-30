@@ -280,6 +280,47 @@ class BacktestRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     cost_override: TradingCostModel | None = None
     close_on_end: bool = False
+    warmup_bars: int = Field(default=0, ge=0, le=1000)
+
+
+class MultiStartRunPoint(BaseModel):
+    """Backtest outcome evaluated from one distinct starting timestamp."""
+
+    start_time: datetime
+    end_time: datetime
+    bars_count: int
+    total_return_pct: float
+    max_drawdown_pct: float
+    sharpe_ratio: float | None = None
+    profit_factor: float | None = None
+    total_trades: int
+    win_rate_pct: float
+    realized_pnl: float = 0.0
+
+
+class MultiStartReport(BaseModel):
+    """Aggregated distribution across multiple starting points for robustness check."""
+
+    start_count: int
+    warmup_bars: int
+    positive_count: int
+    positive_rate_pct: float
+    mean_return_pct: float
+    median_return_pct: float
+    min_return_pct: float
+    max_return_pct: float
+    std_return_pct: float
+    worst_drawdown_pct: float
+    mean_sharpe: float | None = None
+    runs: list[MultiStartRunPoint] = Field(default_factory=list)
+
+
+class MultiStartRequest(BaseModel):
+    """Parameters for running Multi-Start robustness analysis on a saved backtest."""
+
+    start_count: int = Field(default=6, ge=2, le=20)
+    warmup_bars: int = Field(default=250, ge=0, le=1000)
+    close_on_end: bool = True
 
 
 class BacktestResult(BaseModel):
@@ -291,6 +332,7 @@ class BacktestResult(BaseModel):
     trades: list[TradeRecord]
     rollovers: list[RolloverEvent] = Field(default_factory=list)
     bars_count: int = 0
+    multi_start: MultiStartReport | None = None
 
 
 SweepMethod = Literal["grid", "random"]
@@ -334,8 +376,37 @@ class SweepRequest(BaseModel):
     min_trades: int = Field(default=10, ge=0)
     oos_ratio: float = Field(default=0.3, ge=0.0, le=0.5)
     top_oos_count: int = Field(default=5, ge=1, le=20)
+    multi_start_count: int = Field(default=0, ge=0, le=20)
+    warmup_bars: int = Field(default=250, ge=0, le=1000)
+    walk_forward_folds: int = Field(default=0, ge=0, le=6)
     cost_override: TradingCostModel | None = None
     close_on_end: bool = True
+
+
+class WalkForwardFoldResult(BaseModel):
+    """Out-of-sample result for one Walk-Forward fold."""
+
+    fold_index: int
+    is_start: datetime
+    is_end: datetime
+    oos_start: datetime
+    oos_end: datetime
+    is_bars: int
+    oos_bars: int
+    selected_params: dict[str, Any]
+    is_metrics: PerformanceMetrics
+    oos_metrics: PerformanceMetrics
+
+
+class WalkForwardSummary(BaseModel):
+    """Aggregated Walk-Forward robustness summary across rolling folds."""
+
+    fold_count: int
+    positive_folds: int
+    avg_oos_return_pct: float
+    compounded_oos_return_pct: float
+    worst_fold_drawdown_pct: float
+    folds: list[WalkForwardFoldResult] = Field(default_factory=list)
 
 
 class SweepTrialResult(BaseModel):
@@ -345,6 +416,7 @@ class SweepTrialResult(BaseModel):
     params: dict[str, Any]
     is_metrics: PerformanceMetrics
     oos_metrics: PerformanceMetrics | None = None
+    multi_start: MultiStartReport | None = None
     passed_min_trades: bool
     score: float
 
@@ -357,3 +429,76 @@ class SweepResult(BaseModel):
     oos_bars: int
     split_time: datetime | None = None
     trials: list[SweepTrialResult]
+    walk_forward: WalkForwardSummary | None = None
+
+
+class LiveChartRequest(BaseModel):
+    """Request payload for real-time chart bars, strategy overlays, and manual trade signals."""
+
+    datasource_id: str = "xau-market-1m"
+    instrument: InstrumentCode = "XAU"
+    contract: str | None = "XAUUSD.OTC"
+    timeframe: Literal["1m", "5m", "15m", "1h"] = "15m"
+    strategy_id: str = "builtin_intraday_breakout_atr"
+    params: dict[str, Any] = Field(default_factory=dict)
+    lookback_days: int = Field(default=14, ge=2, le=60)
+    manual_lots: float = Field(default=0.04, gt=0.0, le=50.0)
+    lot_oz: float = Field(default=100.0, gt=0.0, le=1000.0)
+
+
+class LiveOverlayPoint(BaseModel):
+    """One timestamped point on a TradingView line overlay."""
+
+    time: int
+    value: float
+
+
+class LiveOverlaySeries(BaseModel):
+    """Named strategy indicator line rendered over the candlestick chart."""
+
+    name: str
+    color: str
+    line_style: Literal["solid", "dashed"] = "solid"
+    points: list[LiveOverlayPoint] = Field(default_factory=list)
+
+
+class LiveSignalEvent(BaseModel):
+    """Strategy signal captured on a closed bar (without 1-bar fill lag)."""
+
+    id: str
+    timestamp: datetime
+    bar_time: int
+    action: Literal["BUY", "SELL", "CLOSE"]
+    price: float
+    sl_price: float | None = None
+    reason: str = ""
+    is_latest_bar: bool = False
+
+
+class LiveChartResponse(BaseModel):
+    """Live chart snapshot with overlays, bar countdown, signal feed, and manual risk sizing."""
+
+    instrument: InstrumentCode
+    contract: str
+    timeframe: str
+    strategy_id: str
+    strategy_name: str
+    server_time: datetime
+    latest_bar_time: datetime
+    bar_close_time: datetime
+    is_forming_bar: bool
+    last_price: float
+    atr_value: float
+    suggested_sl_distance: float
+    manual_lots: float
+    lot_oz: float
+    estimated_risk_usd: float
+    suggested_long_sl: float
+    suggested_short_sl: float
+    position_state: Literal["FLAT", "LONG", "SHORT"]
+    latest_signal: LiveSignalEvent | None = None
+    forming_hint: str | None = None
+    hint_details: list[str] = Field(default_factory=list)
+    bars: list[dict[str, float | int]] = Field(default_factory=list)
+    overlays: list[LiveOverlaySeries] = Field(default_factory=list)
+    signals: list[LiveSignalEvent] = Field(default_factory=list)

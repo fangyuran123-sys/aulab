@@ -147,6 +147,34 @@ export interface PerformanceMetrics {
   unrealized_pnl?: number;
 }
 
+export interface MultiStartRunPoint {
+  start_time: string;
+  end_time: string;
+  bars_count: number;
+  total_return_pct: number;
+  max_drawdown_pct: number;
+  sharpe_ratio?: number | null;
+  profit_factor?: number | null;
+  total_trades: number;
+  win_rate_pct: number;
+  realized_pnl: number;
+}
+
+export interface MultiStartReport {
+  start_count: number;
+  warmup_bars: number;
+  positive_count: number;
+  positive_rate_pct: number;
+  mean_return_pct: number;
+  median_return_pct: number;
+  min_return_pct: number;
+  max_return_pct: number;
+  std_return_pct: number;
+  worst_drawdown_pct: number;
+  mean_sharpe?: number | null;
+  runs: MultiStartRunPoint[];
+}
+
 export interface BacktestResult {
   metrics: PerformanceMetrics;
   equity_curve: EquityPoint[];
@@ -154,6 +182,7 @@ export interface BacktestResult {
   trades: TradeRecord[];
   rollovers: RolloverEvent[];
   bars_count: number;
+  multi_start?: MultiStartReport | null;
 }
 
 export interface BacktestRunSummary {
@@ -206,6 +235,7 @@ export interface BacktestSubmitPayload {
   params: Record<string, number | boolean | string>;
   cost_override?: TradingCostModel | null;
   close_on_end?: boolean;
+  warmup_bars?: number;
 }
 
 export type SweepMethod = 'grid' | 'random';
@@ -243,8 +273,33 @@ export interface SweepRequestPayload {
   min_trades: number;
   oos_ratio: number;
   top_oos_count: number;
+  multi_start_count?: number;
+  warmup_bars?: number;
+  walk_forward_folds?: number;
   cost_override?: TradingCostModel | null;
   close_on_end: boolean;
+}
+
+export interface WalkForwardFoldResult {
+  fold_index: number;
+  is_start: string;
+  is_end: string;
+  oos_start: string;
+  oos_end: string;
+  is_bars: number;
+  oos_bars: number;
+  selected_params: Record<string, number | boolean | string>;
+  is_metrics: PerformanceMetrics;
+  oos_metrics: PerformanceMetrics;
+}
+
+export interface WalkForwardSummary {
+  fold_count: number;
+  positive_folds: number;
+  avg_oos_return_pct: number;
+  compounded_oos_return_pct: number;
+  worst_fold_drawdown_pct: number;
+  folds: WalkForwardFoldResult[];
 }
 
 export interface SweepTrialResult {
@@ -252,6 +307,7 @@ export interface SweepTrialResult {
   params: Record<string, number | boolean | string>;
   is_metrics: PerformanceMetrics;
   oos_metrics?: PerformanceMetrics | null;
+  multi_start?: MultiStartReport | null;
   passed_min_trades: boolean;
   score: number;
 }
@@ -262,6 +318,7 @@ export interface SweepResult {
   oos_bars: number;
   split_time?: string | null;
   trials: SweepTrialResult[];
+  walk_forward?: WalkForwardSummary | null;
 }
 
 export interface SweepRunSummary {
@@ -282,4 +339,66 @@ export interface SweepRunDetail extends SweepRunSummary {
   datasource_id: string;
   config: SweepRequestPayload;
   result?: SweepResult | null;
+}
+
+export interface LiveChartRequestPayload {
+  datasource_id: string;
+  instrument: InstrumentCode;
+  contract?: string | null;
+  timeframe: '1m' | '5m' | '15m' | '1h';
+  strategy_id: string;
+  params: Record<string, number | boolean | string>;
+  lookback_days: number;
+  manual_lots: number;
+  lot_oz: number;
+}
+
+export interface LiveOverlayPoint {
+  time: number;
+  value: number;
+}
+
+export interface LiveOverlaySeries {
+  name: string;
+  color: string;
+  line_style: 'solid' | 'dashed';
+  points: LiveOverlayPoint[];
+}
+
+export interface LiveSignalEvent {
+  id: string;
+  timestamp: string;
+  bar_time: number;
+  action: 'BUY' | 'SELL' | 'CLOSE';
+  price: number;
+  sl_price?: number | null;
+  reason: string;
+  is_latest_bar: boolean;
+}
+
+export interface LiveChartResponse {
+  instrument: InstrumentCode;
+  contract: string;
+  timeframe: string;
+  strategy_id: string;
+  strategy_name: string;
+  server_time: string;
+  latest_bar_time: string;
+  bar_close_time: string;
+  is_forming_bar: boolean;
+  last_price: number;
+  atr_value: number;
+  suggested_sl_distance: number;
+  manual_lots: number;
+  lot_oz: number;
+  estimated_risk_usd: number;
+  suggested_long_sl: number;
+  suggested_short_sl: number;
+  position_state: 'FLAT' | 'LONG' | 'SHORT';
+  latest_signal?: LiveSignalEvent | null;
+  forming_hint?: string | null;
+  hint_details: string[];
+  bars: OhlcvBar[];
+  overlays: LiveOverlaySeries[];
+  signals: LiveSignalEvent[];
 }

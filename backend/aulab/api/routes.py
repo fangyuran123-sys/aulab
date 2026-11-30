@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from aulab.config import Settings
 from aulab.data.session import validate_timeframe_order
-from aulab.db.market_pg import inspect_columns, inspect_tables, preview_datasource
+from aulab.db.market_pg import inspect_columns, inspect_tables, load_bars_df, preview_datasource
 from aulab.db.state import (
     BacktestRunRow,
     DataSourceConfigRow,
@@ -27,10 +27,14 @@ from aulab.domain import (
     INSTRUMENT_PRESETS,
     BacktestRequest,
     DataSourceMapping,
+    LiveChartRequest,
+    LiveChartResponse,
+    MultiStartRequest,
     ParamSpec,
     StrategySummary,
     SweepRequest,
 )
+from aulab.engine.live_signal import build_live_chart_snapshot
 from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
 from aulab.engine.sweep import expand_param_combinations
 from aulab.engine.worker import cancel_run_subprocess, run_job_in_subprocess
@@ -419,6 +423,7 @@ def submit_backtest(
         "code": summary.code,
         "params": payload.params,
         "close_on_end": payload.close_on_end,
+        "warmup_bars": payload.warmup_bars,
     }
     background_tasks.add_task(
         _execute_backtest_task, run_id, job_payload, store, settings.backtest_timeout_sec
@@ -563,6 +568,62 @@ async def stream_backtest_status(run_id: str, request: Request) -> StreamingResp
     return StreamingResponse(event_gen(), media_type="text/event-stream")
 
 
+@router.post("/backtests/{run_id}/multi-start")
+async def run_backtest_multi_start(
+    run_id: str,
+    body: MultiStartRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Run Multi-Start robustness analysis on a completed Backtest Run and persist the summary."""
+    store = _store(request)
+    settings = _settings(request)
+    with store.session() as db:
+        r = db.get(BacktestRunRow, run_id)
+        if not r:
+            raise HTTPException(status_code=404, detail="Backtest run not found")
+        if r.status != "succeeded" or not r.result_json:
+            raise HTTPException(status_code=400, detail="Multi-Start requires a succeeded backtest run")
+        ds_row = db.get(DataSourceConfigRow, r.datasource_id)
+        if not ds_row:
+            raise HTTPException(status_code=404, detail="Datasource not found")
+        ds_mapping = _row_to_mapping(ds_row)
+        job_payload = {
+            "mode": "multi_start",
+            "default_pg_dsn": settings.market_pg_dsn,
+            "datasource": ds_mapping.model_dump(mode="json"),
+            "cost": json.loads(r.cost_json),
+            "instrument": r.instrument,
+            "contract_mode": r.contract_mode,
+            "contract": r.contract,
+            "roll_adjust": r.roll_adjust,
+            "timeframe": r.timeframe,
+            "start_time": r.start_time.isoformat(),
+            "end_time": r.end_time.isoformat(),
+            "code": r.strategy_code_snapshot,
+            "params": json.loads(r.params_json),
+            "start_count": body.start_count,
+            "warmup_bars": body.warmup_bars,
+            "close_on_end": body.close_on_end,
+        }
+
+    try:
+        output = await run_job_in_subprocess(
+            f"{run_id}_ms", job_payload, max(settings.backtest_timeout_sec, 180)
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Multi-Start failed: {exc}") from exc
+
+    multi_start = output["multi_start"]
+    with store.session() as db:
+        r = db.get(BacktestRunRow, run_id)
+        if r and r.result_json:
+            parsed = json.loads(r.result_json)
+            parsed["multi_start"] = multi_start
+            r.result_json = json.dumps(parsed)
+            db.commit()
+    return multi_start
+
+
 # --- Parameter Sweeps (Grid / Random + IS/OOS) ------------------------------
 
 
@@ -670,6 +731,15 @@ def submit_sweep(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    if payload.walk_forward_folds >= 2 and len(combos) * payload.walk_forward_folds > 750:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Walk-Forward budget ({len(combos)} combos × {payload.walk_forward_folds} folds = "
+                f"{len(combos) * payload.walk_forward_folds}) exceeds 750; narrow parameters or folds"
+            ),
+        )
+
     cost = payload.cost_override or INSTRUMENT_PRESETS[payload.instrument].default_cost
     sweep_id = uuid4().hex
     with store.session() as db:
@@ -707,6 +777,9 @@ def submit_sweep(
         "min_trades": payload.min_trades,
         "oos_ratio": payload.oos_ratio,
         "top_oos_count": payload.top_oos_count,
+        "multi_start_count": payload.multi_start_count,
+        "warmup_bars": payload.warmup_bars,
+        "walk_forward_folds": payload.walk_forward_folds,
         "close_on_end": payload.close_on_end,
     }
     background_tasks.add_task(
@@ -773,3 +846,56 @@ async def cancel_sweep(sweep_id: str, request: Request) -> dict[str, Any]:
             r.finished_at = datetime.now(UTC)
             db.commit()
         return {"id": r.id, "status": r.status, "terminated_process": killed}
+
+
+# --- Live Chart & Manual Signal Assistant -----------------------------------
+
+
+@router.post("/live-chart", response_model=LiveChartResponse)
+async def get_live_chart(payload: LiveChartRequest, request: Request) -> LiveChartResponse:
+    """Return latest OHLCV bars, strategy overlay lines, and closed-bar manual signals."""
+    store = _store(request)
+    settings = _settings(request)
+    summary, ds_mapping = _resolve_strategy_and_ds(
+        payload.strategy_id, payload.datasource_id, payload.timeframe, store
+    )
+    now_utc = datetime.now(UTC)
+    # Extra days ensure EMA(200) and multi-week channels are fully warmed up.
+    if payload.timeframe == "1m":
+        fetch_days = 3
+    elif payload.timeframe == "5m":
+        fetch_days = 6
+    elif payload.timeframe == "1h":
+        fetch_days = max(payload.lookback_days, 18)
+    else:
+        fetch_days = max(payload.lookback_days, 10)
+    start_utc = now_utc - timedelta(days=fetch_days)
+    end_utc = now_utc + timedelta(minutes=5)
+
+    def _compute() -> LiveChartResponse:
+        raw_df = load_bars_df(
+            mapping=ds_mapping,
+            default_dsn=settings.market_pg_dsn,
+            start_time=start_utc,
+            end_time=end_utc,
+            contract=payload.contract,
+        )
+        return build_live_chart_snapshot(
+            raw_df=raw_df,
+            strategy_code=summary.code,
+            instrument=payload.instrument,
+            contract=payload.contract or ds_mapping.symbol_pattern,
+            timeframe=payload.timeframe,
+            source_timeframe=ds_mapping.source_timeframe,
+            user_params=payload.params,
+            manual_lots=payload.manual_lots,
+            lot_oz=payload.lot_oz,
+            now_utc=now_utc,
+        )
+
+    try:
+        return await asyncio.to_thread(_compute)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Live chart computation failed: {exc}") from exc

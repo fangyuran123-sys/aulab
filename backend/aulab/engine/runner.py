@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import math
+from datetime import datetime
 from typing import Any
 
 import backtrader as bt
@@ -255,6 +256,8 @@ def run_backtest_from_df(
     user_params: dict[str, Any] | None = None,
     rollovers: list[RolloverEvent] | None = None,
     close_on_end: bool = False,
+    trade_start_time: datetime | None = None,
+    signal_events_out: list[dict[str, Any]] | None = None,
 ) -> tuple[BacktestResult, list[dict[str, float | int]], list[str]]:
     """Run a Backtrader simulation on prepared UTC bars (Next-Bar Open execution)."""
     if bars_df.empty:
@@ -304,10 +307,13 @@ def run_backtest_from_df(
         fixed_margin=cost.fixed_margin,
         close_on_end=close_on_end,
         total_bars=len(bt_df),
+        trade_start_ts=trade_start_time.isoformat() if trade_start_time is not None else None,
         user_params=user_params or {},
     )
 
     strat: BaseGoldStrategy = cerebro.run(runonce=False)[0]
+    if signal_events_out is not None:
+        signal_events_out.extend(strat.signal_events)
     metrics, curve = _compute_metrics(
         strat.equity_points,
         strat.trades,
@@ -316,6 +322,16 @@ def run_backtest_from_df(
         instrument,
         timeframe,
     )
+
+    if trade_start_time is not None:
+        ts_utc = pd.to_datetime(ordered["timestamp"], utc=True)
+        cutoff = pd.Timestamp(trade_start_time)
+        cutoff_utc = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+        bar_rows = ordered[ts_utc >= cutoff_utc]
+        if bar_rows.empty:
+            bar_rows = ordered
+    else:
+        bar_rows = ordered
 
     compact_bars = [
         {
@@ -327,12 +343,12 @@ def run_backtest_from_df(
             "volume": round(float(vol), 4),
         }
         for ts, open_px, high_px, low_px, close_px, vol in zip(
-            ordered["timestamp"],
-            ordered["open"],
-            ordered["high"],
-            ordered["low"],
-            ordered["close"],
-            ordered["volume"],
+            bar_rows["timestamp"],
+            bar_rows["open"],
+            bar_rows["high"],
+            bar_rows["low"],
+            bar_rows["close"],
+            bar_rows["volume"],
             strict=True,
         )
     ]

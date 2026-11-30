@@ -1,0 +1,363 @@
+"""Live chart preparation, Pine-style strategy overlays, and manual signal extraction."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pandas as pd
+
+from aulab.data.session import TIMEFRAME_MINUTES, ensure_utc, resample_bars
+from aulab.domain import (
+    INSTRUMENT_PRESETS,
+    InstrumentCode,
+    LiveChartResponse,
+    LiveOverlayPoint,
+    LiveOverlaySeries,
+    LiveSignalEvent,
+    TradingCostModel,
+)
+from aulab.engine.runner import load_strategy_class, run_backtest_from_df
+
+
+def _wilder_atr(df: pd.DataFrame, period: int) -> pd.Series:
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    prev_close = df["close"].astype(float).shift(1)
+    tr = pd.concat(
+        [
+            high - low,
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    return tr.ewm(alpha=1.0 / max(1, period), adjust=False).mean()
+
+
+def _wilder_rsi(close: pd.Series, period: int) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / max(1, period), adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / max(1, period), adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, float("nan"))
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return rsi.fillna(50.0)
+
+
+def _series_to_points(ts_unix: pd.Series, values: pd.Series, min_time: int) -> list[LiveOverlayPoint]:
+    pts: list[LiveOverlayPoint] = []
+    for t, v in zip(ts_unix, values, strict=True):
+        if int(t) >= min_time and pd.notna(v):
+            pts.append(LiveOverlayPoint(time=int(t), value=round(float(v), 4)))
+    return pts
+
+
+def _extract_overlays_and_hints(
+    strategy_id: str,
+    ordered: pd.DataFrame,
+    ts_unix: pd.Series,
+    min_time: int,
+    params: dict[str, Any],
+    atr_series: pd.Series,
+    is_forming_bar: bool,
+) -> tuple[list[LiveOverlaySeries], float, str | None, list[str]]:
+    close = ordered["close"].astype(float)
+    last_px = float(close.iloc[-1])
+    last_atr = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else 0.0
+    overlays: list[LiveOverlaySeries] = []
+    hints: list[str] = []
+    forming_hint: str | None = None
+    sl_mult = 2.5
+
+    if strategy_id == "builtin_intraday_breakout_atr":
+        lookback = int(params.get("lookback", 12))
+        sl_mult = float(params.get("atr_stop_mult", 2.5))
+        ch_high = ordered["high"].astype(float).shift(1).rolling(lookback).max()
+        ch_low = ordered["low"].astype(float).shift(1).rolling(lookback).min()
+        overlays.append(
+            LiveOverlaySeries(
+                name=f"通道上沿({lookback})",
+                color="#16a34a",
+                line_style="dashed",
+                points=_series_to_points(ts_unix, ch_high, min_time),
+            )
+        )
+        overlays.append(
+            LiveOverlaySeries(
+                name=f"通道下沿({lookback})",
+                color="#dc2626",
+                line_style="dashed",
+                points=_series_to_points(ts_unix, ch_low, min_time),
+            )
+        )
+        hi_v = float(ch_high.iloc[-1]) if pd.notna(ch_high.iloc[-1]) else None
+        lo_v = float(ch_low.iloc[-1]) if pd.notna(ch_low.iloc[-1]) else None
+        if hi_v is not None and lo_v is not None:
+            hints.append(f"上沿 {hi_v:.2f} (距 {hi_v - last_px:+.2f})")
+            hints.append(f"下沿 {lo_v:.2f} (距 {lo_v - last_px:+.2f})")
+            if is_forming_bar and last_px > hi_v:
+                forming_hint = f"盘中上破 {hi_v:.2f}，等待本根收盘确认做多"
+            elif is_forming_bar and last_px < lo_v:
+                forming_hint = f"盘中下破 {lo_v:.2f}，等待本根收盘确认做空"
+
+    elif strategy_id == "builtin_dual_ma_ema200":
+        fast_p = int(params.get("fast_period", 10))
+        slow_p = int(params.get("slow_period", 40))
+        macro_p = int(params.get("ema_filter_period", 200))
+        sl_mult = float(params.get("chandelier_mult", 3.5))
+        ema_fast = close.ewm(span=fast_p, adjust=False).mean()
+        ema_slow = close.ewm(span=slow_p, adjust=False).mean()
+        ema_macro = close.ewm(span=macro_p, adjust=False).mean()
+        overlays.extend(
+            [
+                LiveOverlaySeries(name=f"EMA({fast_p})", color="#3b82f6", points=_series_to_points(ts_unix, ema_fast, min_time)),
+                LiveOverlaySeries(name=f"EMA({slow_p})", color="#f59e0b", points=_series_to_points(ts_unix, ema_slow, min_time)),
+                LiveOverlaySeries(
+                    name=f"EMA({macro_p})",
+                    color="#a855f7",
+                    line_style="dashed",
+                    points=_series_to_points(ts_unix, ema_macro, min_time),
+                ),
+            ]
+        )
+        macro_v = float(ema_macro.iloc[-1])
+        fast_v = float(ema_fast.iloc[-1])
+        slow_v = float(ema_slow.iloc[-1])
+        regime = "多头区 (> EMA200)" if last_px >= macro_v else "空头区 (< EMA200)"
+        hints.append(f"宏观方向: {regime} @ {macro_v:.2f}")
+        hints.append(f"EMA({fast_p})={fast_v:.2f} / EMA({slow_p})={slow_v:.2f}")
+        if is_forming_bar and len(ema_fast) >= 2:
+            prev_f, prev_s = float(ema_fast.iloc[-2]), float(ema_slow.iloc[-2])
+            if prev_f <= prev_s and fast_v > slow_v and last_px > macro_v:
+                forming_hint = "盘中快线上穿慢线（顺大势多头），等待收盘确认"
+            elif prev_f >= prev_s and fast_v < slow_v and last_px < macro_v:
+                forming_hint = "盘中快线下穿慢线（顺大势空头），等待收盘确认"
+
+    elif strategy_id == "builtin_rsi_bb_reversion":
+        bb_p = int(params.get("bb_period", 20))
+        bb_dev = float(params.get("bb_dev", 1.5))
+        rsi_p = int(params.get("rsi_period", 14))
+        ema_p = int(params.get("trend_ema_period", 120))
+        rsi_os = int(params.get("rsi_oversold", 40))
+        rsi_ob = int(params.get("rsi_overbought", 60))
+        sl_mult = float(params.get("stop_atr_mult", 2.0))
+
+        mid = close.rolling(bb_p).mean()
+        std = close.rolling(bb_p).std(ddof=0)
+        top = mid + bb_dev * std
+        bot = mid - bb_dev * std
+        rsi = _wilder_rsi(close, rsi_p)
+
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="布林上轨", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, top, min_time)),
+                LiveOverlaySeries(name="布林中轨", color="#f59e0b", points=_series_to_points(ts_unix, mid, min_time)),
+                LiveOverlaySeries(name="布林下轨", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, bot, min_time)),
+            ]
+        )
+        allow_long, allow_short = True, True
+        if ema_p > 0:
+            trend_ema = close.ewm(span=ema_p, adjust=False).mean()
+            overlays.append(
+                LiveOverlaySeries(name=f"EMA({ema_p})", color="#a855f7", points=_series_to_points(ts_unix, trend_ema, min_time))
+            )
+            ema_v = float(trend_ema.iloc[-1])
+            allow_long = last_px >= ema_v
+            allow_short = last_px <= ema_v
+            hints.append(f"顺势过滤 EMA({ema_p}): {ema_v:.2f}")
+
+        top_v = float(top.iloc[-1]) if pd.notna(top.iloc[-1]) else None
+        bot_v = float(bot.iloc[-1]) if pd.notna(bot.iloc[-1]) else None
+        mid_v = float(mid.iloc[-1]) if pd.notna(mid.iloc[-1]) else None
+        rsi_v = float(rsi.iloc[-1])
+        hints.append(f"RSI({rsi_p}): {rsi_v:.1f} (触发阈值 ≤{rsi_os} / ≥{rsi_ob})")
+        if top_v is not None and bot_v is not None and mid_v is not None:
+            hints.append(f"上/中/下轨: {top_v:.2f} / {mid_v:.2f} / {bot_v:.2f}")
+            if is_forming_bar:
+                if allow_long and last_px <= bot_v and rsi_v <= rsi_os:
+                    forming_hint = "盘中触及布林下轨且 RSI 超卖，等待收盘确认做多"
+                elif allow_short and last_px >= top_v and rsi_v >= rsi_ob:
+                    forming_hint = "盘中触及布林上轨且 RSI 超买，等待收盘确认做空"
+
+    elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
+        macro_p = int(params["ema_filter_period"])
+        ema_macro = close.ewm(span=macro_p, adjust=False).mean()
+        overlays.append(
+            LiveOverlaySeries(name=f"EMA({macro_p})", color="#a855f7", line_style="dashed", points=_series_to_points(ts_unix, ema_macro, min_time))
+        )
+
+    hints.append(f"ATR({int(params.get('atr_period', 14))}): {last_atr:.2f}")
+    return overlays, sl_mult, forming_hint, hints
+
+
+def build_live_chart_snapshot(
+    raw_df: pd.DataFrame,
+    strategy_code: str,
+    instrument: InstrumentCode,
+    contract: str,
+    timeframe: str,
+    source_timeframe: str,
+    user_params: dict[str, Any] | None = None,
+    manual_lots: float = 0.04,
+    lot_oz: float = 100.0,
+    now_utc: datetime | None = None,
+    max_display_bars: int = 360,
+) -> LiveChartResponse:
+    """Resample recent bars, evaluate closed-bar signals, and build Pine-like overlays."""
+    if raw_df.empty:
+        raise ValueError("No recent bars available for live chart")
+
+    now = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+    df = raw_df.sort_values("timestamp").reset_index(drop=True)
+    if timeframe != source_timeframe:
+        df = resample_bars(df, instrument, timeframe)
+    if df.empty:
+        raise ValueError("No bars remain after resampling to target timeframe")
+
+    ordered = df.sort_values("timestamp").reset_index(drop=True)
+    ts_series = pd.to_datetime(ordered["timestamp"], utc=True)
+    ts_unix = (ts_series.astype("int64") // 10**9).astype(int)
+
+    bar_minutes = TIMEFRAME_MINUTES.get(timeframe, 15)
+    latest_bar_time = ts_series.iloc[-1].to_pydatetime()
+    bar_close_time = latest_bar_time + timedelta(minutes=bar_minutes)
+    is_forming_bar = now < bar_close_time
+
+    closed_df = ordered.iloc[:-1].reset_index(drop=True) if (is_forming_bar and len(ordered) >= 2) else ordered
+    last_closed_unix = int(pd.to_datetime(closed_df["timestamp"], utc=True).astype("int64").iloc[-1] // 10**9)
+
+    strategy_cls = load_strategy_class(strategy_code)
+    eff_params: dict[str, Any] = {spec.name: spec.default for spec in strategy_cls.param_specs}
+    if user_params:
+        eff_params.update(user_params)
+
+    atr_period = int(eff_params.get("atr_period", 14))
+    atr_series = _wilder_atr(ordered, atr_period)
+    atr_by_unix = {int(t): float(v) for t, v in zip(ts_unix, atr_series, strict=True) if pd.notna(v)}
+
+    display_slice = ordered.iloc[-max_display_bars:].reset_index(drop=True)
+    min_display_unix = int(pd.to_datetime(display_slice["timestamp"], utc=True).astype("int64").iloc[0] // 10**9)
+
+    overlays, sl_mult, forming_hint, hint_details = _extract_overlays_and_hints(
+        strategy_id=strategy_cls.strategy_id,
+        ordered=ordered,
+        ts_unix=ts_unix,
+        min_time=min_display_unix,
+        params=eff_params,
+        atr_series=atr_series,
+        is_forming_bar=is_forming_bar,
+    )
+
+    # Simulate signals strictly on closed bars with non-restrictive margin so signals are never dropped.
+    preset = INSTRUMENT_PRESETS[instrument]
+    signal_cost = TradingCostModel(
+        initial_capital=1_000_000.0,
+        margin_mode="rate",
+        margin_rate=0.01,
+        contract_size=1.0,
+        commission_mode=preset.default_cost.commission_mode,
+        commission_value=0.0,
+        slippage_mode="bps",
+        slippage_value=0.0,
+    )
+    raw_signals: list[dict[str, Any]] = []
+    if len(closed_df) >= 2:
+        run_backtest_from_df(
+            bars_df=closed_df,
+            strategy_cls=strategy_cls,
+            instrument=instrument,
+            timeframe=timeframe,
+            cost=signal_cost,
+            user_params=eff_params,
+            close_on_end=False,
+            signal_events_out=raw_signals,
+        )
+
+    signals: list[LiveSignalEvent] = []
+    pos_state = "FLAT"
+    for ev in raw_signals:
+        ev_ts = ensure_utc(ev["timestamp"])
+        ev_unix = int(ev_ts.timestamp())
+        action = str(ev["action"])
+        px = float(ev["price"])
+        bar_atr = atr_by_unix.get(ev_unix, float(atr_series.iloc[-1]))
+        sl_dist = bar_atr * sl_mult
+        if action == "BUY":
+            pos_state = "LONG"
+            sl_px: float | None = round(px - sl_dist, 2)
+        elif action == "SELL":
+            pos_state = "SHORT"
+            sl_px = round(px + sl_dist, 2)
+        else:
+            pos_state = "FLAT"
+            sl_px = None
+
+        signals.append(
+            LiveSignalEvent(
+                id=f"{strategy_cls.strategy_id}:{timeframe}:{ev_unix}:{action}",
+                timestamp=ev_ts,
+                bar_time=ev_unix,
+                action=action,  # type: ignore[arg-type]
+                price=round(px, 2),
+                sl_price=sl_px,
+                reason=str(ev.get("reason", "")),
+                is_latest_bar=(ev_unix == last_closed_unix),
+            )
+        )
+
+    display_signals = [s for s in signals if s.bar_time >= min_display_unix][-30:]
+    latest_signal = signals[-1] if (signals and signals[-1].is_latest_bar) else None
+
+    last_price = float(ordered.iloc[-1]["close"])
+    atr_value = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else 0.0
+    sl_distance = round(atr_value * sl_mult, 2)
+    est_risk_usd = round(sl_distance * manual_lots * lot_oz, 2)
+
+    compact_bars: list[dict[str, float | int]] = [
+        {
+            "time": int(pd.Timestamp(ts).tz_convert("UTC").timestamp()) if pd.Timestamp(ts).tzinfo else int(ts.timestamp()),
+            "open": round(float(o), 2),
+            "high": round(float(h), 2),
+            "low": round(float(low_px), 2),
+            "close": round(float(c), 2),
+            "volume": round(float(v), 2),
+        }
+        for ts, o, h, low_px, c, v in zip(
+            pd.to_datetime(display_slice["timestamp"], utc=True),
+            display_slice["open"],
+            display_slice["high"],
+            display_slice["low"],
+            display_slice["close"],
+            display_slice["volume"],
+            strict=True,
+        )
+    ]
+
+    return LiveChartResponse(
+        instrument=instrument,
+        contract=contract,
+        timeframe=timeframe,
+        strategy_id=strategy_cls.strategy_id,
+        strategy_name=strategy_cls.strategy_name,
+        server_time=now,
+        latest_bar_time=latest_bar_time,
+        bar_close_time=bar_close_time,
+        is_forming_bar=is_forming_bar,
+        last_price=round(last_price, 2),
+        atr_value=round(atr_value, 2),
+        suggested_sl_distance=sl_distance,
+        manual_lots=manual_lots,
+        lot_oz=lot_oz,
+        estimated_risk_usd=est_risk_usd,
+        suggested_long_sl=round(last_price - sl_distance, 2),
+        suggested_short_sl=round(last_price + sl_distance, 2),
+        position_state=pos_state,  # type: ignore[arg-type]
+        latest_signal=latest_signal,
+        forming_hint=forming_hint,
+        hint_details=hint_details,
+        bars=compact_bars,
+        overlays=overlays,
+        signals=display_signals,
+    )

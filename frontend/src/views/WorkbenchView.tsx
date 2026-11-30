@@ -84,6 +84,7 @@ export function WorkbenchView({
   const [contractInfos, setContractInfos] = useState<DataSourcePreview['contracts']>([]);
   const [rollAdjust, setRollAdjust] = useState<RollAdjustMethod>('backward_additive');
   const [closeOnEnd, setCloseOnEnd] = useState<boolean>(false);
+  const [warmupBars, setWarmupBars] = useState<number>(250);
   const [timeframe, setTimeframe] = useState<BacktestSubmitPayload['timeframe']>('1h');
   const [startDate, setStartDate] = useState('2026-09-02');
   const [endDate, setEndDate] = useState('2026-11-26');
@@ -271,6 +272,7 @@ export function WorkbenchView({
         params: paramValues,
         cost_override: costModel,
         close_on_end: closeOnEnd,
+        warmup_bars: warmupBars,
       };
       setLogs('正在提交回测任务...\n');
       const res = await api.submitBacktest(payload);
@@ -638,6 +640,19 @@ export function WorkbenchView({
             </div>
           </div>
         )}
+
+        <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 13 }}>
+          <span>指标预热 K 线 (防冷启动偏差)</span>
+          <select
+            value={warmupBars}
+            onChange={(e) => setWarmupBars(Number(e.target.value))}
+            style={{ width: 130 }}
+          >
+            <option value={0}>0（无预热）</option>
+            <option value={250}>250 根</option>
+            <option value={500}>500 根</option>
+          </select>
+        </label>
 
         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
           <input

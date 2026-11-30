@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react';
 import { api } from './api/client';
 import type { DataSourceMapping, InstrumentSpec, StrategySummary } from './api/types';
 import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
+import { LiveChartView } from './views/LiveChartView';
 import { ReportView } from './views/ReportView';
 import { SweepView, type WorkbenchPreset } from './views/SweepView';
 import { WorkbenchView } from './views/WorkbenchView';
 
-type ActiveView = 'workbench' | 'sweep' | 'report' | 'history';
+type ActiveView = 'live' | 'workbench' | 'sweep' | 'report' | 'history';
 
 export function App() {
   const [view, setView] = useState<ActiveView>('workbench');
@@ -93,6 +94,14 @@ export function App() {
           <button
             type="button"
             className="nav-btn"
+            aria-current={view === 'live' ? 'page' : undefined}
+            onClick={() => setView('live')}
+          >
+            实时看盘
+          </button>
+          <button
+            type="button"
+            className="nav-btn"
             aria-current={view === 'workbench' ? 'page' : undefined}
             onClick={() => setView('workbench')}
           >
@@ -126,6 +135,9 @@ export function App() {
       </header>
 
       <main className="main-area">
+        {view === 'live' && (
+          <LiveChartView datasources={datasources} strategies={strategies} isDark={isDark} />
+        )}
         {view === 'workbench' && (
           <WorkbenchView
             instruments={instruments}

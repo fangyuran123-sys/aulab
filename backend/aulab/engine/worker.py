@@ -7,24 +7,29 @@ import json
 import sys
 import tempfile
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from aulab.data.continuous import build_continuous_series
-from aulab.data.session import ensure_utc, resample_bars, validate_timeframe_order
+from aulab.data.session import (
+    TIMEFRAME_MINUTES,
+    ensure_utc,
+    resample_bars,
+    validate_timeframe_order,
+)
 from aulab.db.market_pg import load_bars_df
 from aulab.domain import DataSourceMapping, RolloverEvent, TradingCostModel
 from aulab.engine.runner import load_strategy_class, run_backtest_from_df
-from aulab.engine.sweep import run_sweep_on_df
+from aulab.engine.sweep import run_multi_start_on_df, run_sweep_on_df
 
 # Active subprocess handles keyed by run_id so API callers can cancel running jobs.
 _ACTIVE_PROCS: dict[str, asyncio.subprocess.Process] = {}
 
 
-def _load_prepared_bars(job: dict[str, Any]) -> tuple[pd.DataFrame, list[RolloverEvent]]:
+def _load_prepared_bars(job: dict[str, Any]) -> tuple[pd.DataFrame, list[RolloverEvent], datetime]:
     mapping = DataSourceMapping(**job["datasource"])
     start_time = ensure_utc(datetime.fromisoformat(job["start_time"]))
     end_time = ensure_utc(datetime.fromisoformat(job["end_time"]))
@@ -33,12 +38,18 @@ def _load_prepared_bars(job: dict[str, Any]) -> tuple[pd.DataFrame, list[Rollove
     contract = job.get("contract")
     roll_adjust = job.get("roll_adjust", "backward_additive")
     timeframe = job["timeframe"]
+    warmup_bars = int(job.get("warmup_bars", 0) or 0)
     validate_timeframe_order(mapping.source_timeframe, timeframe)
+
+    fetch_start = start_time
+    if warmup_bars > 0:
+        bar_minutes = TIMEFRAME_MINUTES.get(timeframe, 15)
+        fetch_start = start_time - timedelta(minutes=bar_minutes * warmup_bars * 3 + 5 * 1440)
 
     raw_df = load_bars_df(
         mapping=mapping,
         default_dsn=job["default_pg_dsn"],
-        start_time=start_time,
+        start_time=fetch_start,
         end_time=end_time,
         contract=contract if contract_mode == "single" else None,
     )
@@ -53,19 +64,20 @@ def _load_prepared_bars(job: dict[str, Any]) -> tuple[pd.DataFrame, list[Rollove
 
     if timeframe != mapping.source_timeframe:
         prepared_df = resample_bars(prepared_df, instrument, timeframe)
-    return prepared_df, rollovers
+    return prepared_df, rollovers, start_time
 
 
 def execute_worker_job(
     job: dict[str, Any],
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute one backtest or parameter sweep job inside the worker subprocess."""
-    prepared_df, rollovers = _load_prepared_bars(job)
+    """Execute one backtest, parameter sweep, or multi-start job inside the worker subprocess."""
+    prepared_df, rollovers, eval_start_time = _load_prepared_bars(job)
     cost = TradingCostModel(**job["cost"])
     instrument = job["instrument"]
     timeframe = job["timeframe"]
     close_on_end = bool(job.get("close_on_end", False))
+    warmup_bars = int(job.get("warmup_bars", 0) or 0)
 
     if job.get("mode") == "sweep":
         sweep_res = run_sweep_on_df(
@@ -80,11 +92,40 @@ def execute_worker_job(
             oos_ratio=float(job.get("oos_ratio", 0.3)),
             top_oos_count=int(job.get("top_oos_count", 5)),
             close_on_end=close_on_end,
+            multi_start_count=int(job.get("multi_start_count", 0)),
+            warmup_bars=int(job.get("warmup_bars", 250)),
+            walk_forward_folds=int(job.get("walk_forward_folds", 0)),
+            eval_start_time=eval_start_time,
             progress_cb=progress_cb,
         )
         return {"sweep": sweep_res.model_dump(mode="json")}
 
+    if job.get("mode") == "multi_start":
+        ms_res = run_multi_start_on_df(
+            prepared_df=prepared_df,
+            code=job["code"],
+            instrument=instrument,
+            timeframe=timeframe,
+            cost=cost,
+            params=job.get("params", {}),
+            start_count=int(job.get("start_count", 6)),
+            warmup_bars=int(job.get("warmup_bars", 250)),
+            close_on_end=close_on_end,
+            eval_start_time=eval_start_time,
+        )
+        return {"multi_start": ms_res.model_dump(mode="json")}
+
     strategy_cls = load_strategy_class(job["code"])
+    has_warmup_prefix = (
+        warmup_bars > 0
+        and (pd.to_datetime(prepared_df["timestamp"], utc=True) < pd.Timestamp(eval_start_time)).any()
+    )
+    trade_start = eval_start_time if has_warmup_prefix else None
+    active_rollovers = (
+        [r for r in rollovers if r.trading_day >= eval_start_time.date().isoformat()]
+        if has_warmup_prefix
+        else rollovers
+    )
     result, compact_bars, logs = run_backtest_from_df(
         bars_df=prepared_df,
         strategy_cls=strategy_cls,
@@ -92,8 +133,9 @@ def execute_worker_job(
         timeframe=timeframe,
         cost=cost,
         user_params=job.get("params", {}),
-        rollovers=rollovers,
+        rollovers=active_rollovers,
         close_on_end=close_on_end,
+        trade_start_time=trade_start,
     )
     return {
         "result": result.model_dump(mode="json"),

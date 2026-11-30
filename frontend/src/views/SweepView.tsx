@@ -91,7 +91,11 @@ export function SweepView({
   const [objective, setObjective] = useState<SweepObjective>('sharpe_ratio');
   const [minTrades, setMinTrades] = useState<number>(10);
   const [oosRatio, setOosRatio] = useState<number>(0.3);
+  const [multiStartCount, setMultiStartCount] = useState<number>(5);
+  const [warmupBars, setWarmupBars] = useState<number>(250);
+  const [walkForwardFolds, setWalkForwardFolds] = useState<number>(0);
   const [closeOnEnd, setCloseOnEnd] = useState<boolean>(true);
+  const [selectedTrialIdx, setSelectedTrialIdx] = useState<number | null>(null);
 
   const [activeSweepId, setActiveSweepId] = useState<string | null>(null);
   const [sweepDetail, setSweepDetail] = useState<SweepRunDetail | null>(null);
@@ -302,9 +306,13 @@ export function SweepView({
         min_trades: minTrades,
         oos_ratio: oosRatio,
         top_oos_count: 5,
+        multi_start_count: multiStartCount,
+        warmup_bars: warmupBars,
+        walk_forward_folds: walkForwardFolds,
         cost_override: costModel,
         close_on_end: closeOnEnd,
       };
+      setSelectedTrialIdx(null);
       const res = await api.submitSweep(payload);
       setActiveSweepId(res.sweep_id);
     } catch (err) {
@@ -568,6 +576,32 @@ export function SweepView({
                 <option value={0.3}>30%（70/30 切分）</option>
               </select>
             </label>
+            <label>
+              <span>Top 候选多起点检验</span>
+              <select value={multiStartCount} onChange={(e) => setMultiStartCount(Number(e.target.value))}>
+                <option value={0}>关闭</option>
+                <option value={5}>5 个不同起点</option>
+                <option value={8}>8 个不同起点</option>
+                <option value={12}>12 个不同起点</option>
+              </select>
+            </label>
+            <label>
+              <span>指标预热缓冲 (Warmup)</span>
+              <select value={warmupBars} onChange={(e) => setWarmupBars(Number(e.target.value))}>
+                <option value={0}>0（不预热）</option>
+                <option value={250}>250 根 K 线</option>
+                <option value={500}>500 根 K 线</option>
+              </select>
+            </label>
+            <label>
+              <span>滚动向前验证 (WFA)</span>
+              <select value={walkForwardFolds} onChange={(e) => setWalkForwardFolds(Number(e.target.value))}>
+                <option value={0}>关闭（单次切分）</option>
+                <option value={3}>3 折滚动向前</option>
+                <option value={4}>4 折滚动向前</option>
+                <option value={5}>5 折滚动向前</option>
+              </select>
+            </label>
             {costModel && (
               <label>
                 <span>滑点 (ticks/bps)</span>
@@ -672,12 +706,21 @@ export function SweepView({
                     <th>OOS 收益</th>
                     <th>OOS 回撤</th>
                     <th>OOS 笔数</th>
+                    <th>多起点胜率 / 均值 / 最差</th>
                     <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {sweepDetail.result.trials.slice(0, 50).map((t, rank) => (
-                    <tr key={t.trial_index}>
+                    <tr
+                      key={t.trial_index}
+                      style={{ cursor: t.multi_start ? 'pointer' : undefined }}
+                      onClick={() => {
+                        if (t.multi_start) {
+                          setSelectedTrialIdx((cur) => (cur === t.trial_index ? null : t.trial_index));
+                        }
+                      }}
+                    >
                       <td>{rank + 1}</td>
                       <td>
                         {Object.entries(t.params)
@@ -699,10 +742,27 @@ export function SweepView({
                       <td>{t.oos_metrics ? `${t.oos_metrics.max_drawdown_pct.toFixed(2)}%` : '--'}</td>
                       <td>{t.oos_metrics ? t.oos_metrics.total_trades : '--'}</td>
                       <td>
+                        {t.multi_start ? (
+                          <span>
+                            {t.multi_start.positive_count}/{t.multi_start.start_count} ·{' '}
+                            <span className={t.multi_start.mean_return_pct >= 0 ? 'pos' : 'neg'}>
+                              {t.multi_start.mean_return_pct.toFixed(1)}%
+                            </span>{' '}
+                            /{' '}
+                            <span className={t.multi_start.min_return_pct >= 0 ? 'pos' : 'neg'}>
+                              {t.multi_start.min_return_pct.toFixed(1)}%
+                            </span>
+                          </span>
+                        ) : (
+                          '--'
+                        )}
+                      </td>
+                      <td>
                         <button
                           type="button"
                           className="btn"
-                          onClick={() => {
+                          onClick={(e) => {
+                            e.stopPropagation();
                             const cfg = sweepDetail.config;
                             onApplyToWorkbench({
                               strategy_id: cfg.strategy_id,
@@ -727,7 +787,114 @@ export function SweepView({
                 </tbody>
               </table>
             </div>
+            {(() => {
+              const picked = sweepDetail.result.trials.find(
+                (t) => t.trial_index === selectedTrialIdx && t.multi_start,
+              );
+              if (!picked?.multi_start) return null;
+              const ms = picked.multi_start;
+              return (
+                <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <strong>
+                      多起点明细（{Object.entries(picked.params).map(([k, v]) => `${k}=${String(v)}`).join(', ')}）
+                    </strong>
+                    <span className="badge">
+                      正收益 {ms.positive_count}/{ms.start_count} · 均值 {ms.mean_return_pct.toFixed(2)}% · 最差{' '}
+                      {ms.min_return_pct.toFixed(2)}% · 最差回撤 {ms.worst_drawdown_pct.toFixed(2)}%
+                    </span>
+                  </div>
+                  <div tabIndex={0} role="region" aria-label="选中参数多起点明细" className="table-wrapper">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>起点时间 (UTC)</th>
+                          <th>评估 K 线</th>
+                          <th>收益率</th>
+                          <th>最大回撤</th>
+                          <th>夏普</th>
+                          <th>交易笔数 / 胜率</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {ms.runs.map((r, i) => (
+                          <tr key={i}>
+                            <td>{r.start_time.slice(0, 16).replace('T', ' ')}</td>
+                            <td>{r.bars_count}</td>
+                            <td className={r.total_return_pct >= 0 ? 'pos' : 'neg'}>
+                              {r.total_return_pct.toFixed(2)}%
+                            </td>
+                            <td className="neg">{r.max_drawdown_pct.toFixed(2)}%</td>
+                            <td>{r.sharpe_ratio?.toFixed(2) ?? '--'}</td>
+                            <td>
+                              {r.total_trades} / {r.win_rate_pct.toFixed(1)}%
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
           </section>
+
+          {sweepDetail.result.walk_forward && (
+            <section className="card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <strong>滚动向前验证 (Walk-Forward, {sweepDetail.result.walk_forward.fold_count} 折)</strong>
+                <span className="badge">
+                  正收益折数 {sweepDetail.result.walk_forward.positive_folds}/
+                  {sweepDetail.result.walk_forward.fold_count} · 平均 OOS 收益{' '}
+                  {sweepDetail.result.walk_forward.avg_oos_return_pct.toFixed(2)}% · 复合 OOS 收益{' '}
+                  {sweepDetail.result.walk_forward.compounded_oos_return_pct.toFixed(2)}% · 最差折回撤{' '}
+                  {sweepDetail.result.walk_forward.worst_fold_drawdown_pct.toFixed(2)}%
+                </span>
+              </div>
+              <div tabIndex={0} role="region" aria-label="Walk-Forward 折叠明细" className="table-wrapper">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>折</th>
+                      <th>训练区间 (IS)</th>
+                      <th>测试区间 (OOS)</th>
+                      <th>IS 选出最优参数</th>
+                      <th>IS 收益</th>
+                      <th>OOS 收益</th>
+                      <th>OOS 回撤</th>
+                      <th>OOS 笔数</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sweepDetail.result.walk_forward.folds.map((f) => (
+                      <tr key={f.fold_index}>
+                        <td>#{f.fold_index}</td>
+                        <td>
+                          {f.is_start.slice(0, 10)} ~ {f.is_end.slice(0, 10)} ({f.is_bars})
+                        </td>
+                        <td>
+                          {f.oos_start.slice(0, 10)} ~ {f.oos_end.slice(0, 10)} ({f.oos_bars})
+                        </td>
+                        <td>
+                          {Object.entries(f.selected_params)
+                            .map(([k, v]) => `${k}=${String(v)}`)
+                            .join(', ')}
+                        </td>
+                        <td className={f.is_metrics.total_return_pct >= 0 ? 'pos' : 'neg'}>
+                          {f.is_metrics.total_return_pct.toFixed(2)}%
+                        </td>
+                        <td className={f.oos_metrics.total_return_pct >= 0 ? 'pos' : 'neg'}>
+                          {f.oos_metrics.total_return_pct.toFixed(2)}%
+                        </td>
+                        <td className="neg">{f.oos_metrics.max_drawdown_pct.toFixed(2)}%</td>
+                        <td>{f.oos_metrics.total_trades}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
         </>
       )}
 

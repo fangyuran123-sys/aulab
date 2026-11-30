@@ -5,16 +5,21 @@ from __future__ import annotations
 import itertools
 import os
 import random
+import statistics
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from datetime import datetime
 from decimal import Decimal
 from functools import lru_cache
 from typing import Any
 
 import pandas as pd
 
+from aulab.data.session import assign_trading_day
 from aulab.domain import (
     InstrumentCode,
+    MultiStartReport,
+    MultiStartRunPoint,
     ParamAxisSpec,
     ParamSpec,
     PerformanceMetrics,
@@ -23,6 +28,8 @@ from aulab.domain import (
     SweepResult,
     SweepTrialResult,
     TradingCostModel,
+    WalkForwardFoldResult,
+    WalkForwardSummary,
 )
 from aulab.engine.runner import load_strategy_class, run_backtest_from_df
 
@@ -131,8 +138,22 @@ def _cached_strategy_cls(code: str):
     return load_strategy_class(code)
 
 
-def _run_trial_task(args: tuple[int, pd.DataFrame, str, InstrumentCode, str, TradingCostModel, dict[str, Any], bool, SweepObjective, int]) -> SweepTrialResult:
-    idx, df, code, instrument, timeframe, cost, params, close_on_end, objective, min_trades = args
+def _run_trial_task(
+    args: tuple[
+        int,
+        pd.DataFrame,
+        str,
+        InstrumentCode,
+        str,
+        TradingCostModel,
+        dict[str, Any],
+        bool,
+        SweepObjective,
+        int,
+        datetime | None,
+    ],
+) -> SweepTrialResult:
+    idx, df, code, instrument, timeframe, cost, params, close_on_end, objective, min_trades, trade_start_time = args
     cls = _cached_strategy_cls(code)
     result, _, _ = run_backtest_from_df(
         bars_df=df,
@@ -142,6 +163,7 @@ def _run_trial_task(args: tuple[int, pd.DataFrame, str, InstrumentCode, str, Tra
         cost=cost,
         user_params=params,
         close_on_end=close_on_end,
+        trade_start_time=trade_start_time,
     )
     m = result.metrics
     return SweepTrialResult(
@@ -151,6 +173,293 @@ def _run_trial_task(args: tuple[int, pd.DataFrame, str, InstrumentCode, str, Tra
         oos_metrics=None,
         passed_min_trades=m.total_trades >= min_trades,
         score=round(score_metrics(m, objective), 6),
+    )
+
+
+def _evaluate_combos(
+    bars_df: pd.DataFrame,
+    code: str,
+    instrument: InstrumentCode,
+    timeframe: str,
+    cost: TradingCostModel,
+    combos: list[dict[str, Any]],
+    objective: SweepObjective,
+    min_trades: int,
+    close_on_end: bool,
+    trade_start_time: datetime | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+    progress_offset: int = 0,
+    progress_total: int | None = None,
+) -> list[SweepTrialResult]:
+    total_combos = len(combos)
+    reported_total = progress_total if progress_total is not None else total_combos
+    tasks = [
+        (idx, bars_df, code, instrument, timeframe, cost, p, close_on_end, objective, min_trades, trade_start_time)
+        for idx, p in enumerate(combos)
+    ]
+    trials: list[SweepTrialResult] = []
+    if total_combos <= 6:
+        for done, t_args in enumerate(tasks, start=1):
+            trials.append(_run_trial_task(t_args))
+            if progress_cb:
+                progress_cb(progress_offset + done, reported_total)
+    else:
+        max_workers = min(os.cpu_count() or 4, 8, total_combos)
+        with ProcessPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_run_trial_task, t_args) for t_args in tasks]
+            for done, fut in enumerate(as_completed(futures), start=1):
+                trials.append(fut.result())
+                if progress_cb:
+                    progress_cb(progress_offset + done, reported_total)
+
+    trials.sort(key=lambda r: (r.passed_min_trades, r.score), reverse=True)
+    return trials
+
+
+def _find_eval_base_idx(ordered: pd.DataFrame, eval_start_time: datetime | None) -> int:
+    if eval_start_time is None or ordered.empty:
+        return 0
+    ts_utc = pd.to_datetime(ordered["timestamp"], utc=True)
+    cutoff = pd.Timestamp(eval_start_time)
+    cutoff_utc = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+    matches = ts_utc[ts_utc >= cutoff_utc]
+    return int(matches.index[0]) if not matches.empty else 0
+
+
+def select_start_indices(
+    ordered: pd.DataFrame,
+    instrument: InstrumentCode,
+    timeframe: str,
+    start_count: int,
+    eval_base_idx: int = 0,
+) -> list[int]:
+    """Select evenly spaced start indices aligned to trading-day opens when possible."""
+    total_bars = len(ordered)
+    active_len = total_bars - eval_base_idx
+    min_tail = max(15, int(active_len * 0.25))
+    max_start = max(eval_base_idx, total_bars - min_tail)
+    if start_count <= 1 or max_start <= eval_base_idx:
+        return [eval_base_idx]
+
+    candidates: list[int] = []
+    if timeframe != "1d":
+        seen_days: set[Any] = set()
+        for idx in range(eval_base_idx, max_start + 1):
+            ts = ordered.iloc[idx]["timestamp"].to_pydatetime()
+            td = assign_trading_day(ts, instrument)
+            if td not in seen_days:
+                seen_days.add(td)
+                candidates.append(idx)
+
+    if len(candidates) < start_count:
+        candidates = list(range(eval_base_idx, max_start + 1))
+
+    if len(candidates) <= start_count:
+        return candidates
+
+    chosen: list[int] = []
+    span = len(candidates) - 1
+    for i in range(start_count):
+        pos = int(round(i * span / (start_count - 1)))
+        idx = candidates[pos]
+        if not chosen or chosen[-1] != idx:
+            chosen.append(idx)
+    return chosen
+
+
+def _run_multi_start_point_task(
+    args: tuple[
+        pd.DataFrame,
+        str,
+        InstrumentCode,
+        str,
+        TradingCostModel,
+        dict[str, Any],
+        bool,
+        datetime,
+        int,
+        datetime | None,
+    ],
+) -> MultiStartRunPoint:
+    sub_df, code, instrument, timeframe, cost, params, close_on_end, start_dt, active_bars, trade_start = args
+    cls = _cached_strategy_cls(code)
+    result, _, _ = run_backtest_from_df(
+        bars_df=sub_df,
+        strategy_cls=cls,
+        instrument=instrument,
+        timeframe=timeframe,
+        cost=cost,
+        user_params=params,
+        close_on_end=close_on_end,
+        trade_start_time=trade_start,
+    )
+    m = result.metrics
+    return MultiStartRunPoint(
+        start_time=start_dt,
+        end_time=sub_df.iloc[-1]["timestamp"].to_pydatetime(),
+        bars_count=active_bars,
+        total_return_pct=m.total_return_pct,
+        max_drawdown_pct=m.max_drawdown_pct,
+        sharpe_ratio=m.sharpe_ratio,
+        profit_factor=m.profit_factor,
+        total_trades=m.total_trades,
+        win_rate_pct=m.win_rate_pct,
+        realized_pnl=m.realized_pnl,
+    )
+
+
+def run_multi_start_on_df(
+    prepared_df: pd.DataFrame,
+    code: str,
+    instrument: InstrumentCode,
+    timeframe: str,
+    cost: TradingCostModel,
+    params: dict[str, Any],
+    start_count: int = 6,
+    warmup_bars: int = 250,
+    close_on_end: bool = True,
+    eval_start_time: datetime | None = None,
+) -> MultiStartReport:
+    """Evaluate fixed strategy parameters across multiple start dates with indicator burn-in."""
+    ordered = prepared_df.sort_values("timestamp").reset_index(drop=True)
+    if len(ordered) < 10:
+        raise ValueError("Insufficient bars for Multi-Start robustness evaluation")
+
+    eval_base_idx = _find_eval_base_idx(ordered, eval_start_time)
+    start_indices = select_start_indices(
+        ordered, instrument, timeframe, start_count, eval_base_idx=eval_base_idx
+    )
+
+    tasks = []
+    total_bars = len(ordered)
+    for s_idx in start_indices:
+        slice_start = max(0, s_idx - warmup_bars) if warmup_bars > 0 else s_idx
+        sub_df = ordered.iloc[slice_start:].reset_index(drop=True)
+        start_dt = ordered.iloc[s_idx]["timestamp"].to_pydatetime()
+        trade_start = start_dt if slice_start < s_idx else None
+        tasks.append(
+            (
+                sub_df,
+                code,
+                instrument,
+                timeframe,
+                cost,
+                params,
+                close_on_end,
+                start_dt,
+                total_bars - s_idx,
+                trade_start,
+            )
+        )
+
+    runs = [_run_multi_start_point_task(t) for t in tasks]
+    returns = [r.total_return_pct for r in runs]
+    sharpes = [r.sharpe_ratio for r in runs if r.sharpe_ratio is not None]
+    pos_count = sum(1 for v in returns if v > 0)
+    n_runs = len(runs)
+
+    return MultiStartReport(
+        start_count=n_runs,
+        warmup_bars=warmup_bars,
+        positive_count=pos_count,
+        positive_rate_pct=round((pos_count / n_runs) * 100.0, 2) if n_runs else 0.0,
+        mean_return_pct=round(statistics.mean(returns), 4),
+        median_return_pct=round(statistics.median(returns), 4),
+        min_return_pct=round(min(returns), 4),
+        max_return_pct=round(max(returns), 4),
+        std_return_pct=round(statistics.stdev(returns), 4) if n_runs >= 2 else 0.0,
+        worst_drawdown_pct=round(max(r.max_drawdown_pct for r in runs), 4),
+        mean_sharpe=round(statistics.mean(sharpes), 4) if sharpes else None,
+        runs=runs,
+    )
+
+
+def run_walk_forward_on_df(
+    ordered: pd.DataFrame,
+    code: str,
+    instrument: InstrumentCode,
+    timeframe: str,
+    cost: TradingCostModel,
+    combos: list[dict[str, Any]],
+    objective: SweepObjective,
+    min_trades: int,
+    folds: int,
+    warmup_bars: int,
+    close_on_end: bool,
+    eval_base_idx: int = 0,
+) -> WalkForwardSummary:
+    """Run expanding-window Walk-Forward validation across consecutive OOS folds."""
+    total_bars = len(ordered)
+    active_len = total_bars - eval_base_idx
+    base_train = max(20, int(active_len * 0.5))
+    rem = active_len - base_train
+    fold_len = rem // folds
+    if fold_len < 10:
+        raise ValueError("Dataset too short for the requested Walk-Forward folds")
+
+    strategy_cls = _cached_strategy_cls(code)
+    is_trade_start = ordered.iloc[eval_base_idx]["timestamp"].to_pydatetime() if eval_base_idx > 0 else None
+    fold_results: list[WalkForwardFoldResult] = []
+
+    for f_idx in range(folds):
+        split_abs = eval_base_idx + base_train + f_idx * fold_len
+        end_abs = total_bars if f_idx == folds - 1 else split_abs + fold_len
+
+        is_df = ordered.iloc[:split_abs].reset_index(drop=True)
+        is_trials = _evaluate_combos(
+            bars_df=is_df,
+            code=code,
+            instrument=instrument,
+            timeframe=timeframe,
+            cost=cost,
+            combos=combos,
+            objective=objective,
+            min_trades=min_trades,
+            close_on_end=close_on_end,
+            trade_start_time=is_trade_start,
+        )
+        best = is_trials[0]
+
+        oos_start_dt = ordered.iloc[split_abs]["timestamp"].to_pydatetime()
+        oos_slice_start = max(0, split_abs - warmup_bars) if warmup_bars > 0 else split_abs
+        oos_df = ordered.iloc[oos_slice_start:end_abs].reset_index(drop=True)
+        oos_res, _, _ = run_backtest_from_df(
+            bars_df=oos_df,
+            strategy_cls=strategy_cls,
+            instrument=instrument,
+            timeframe=timeframe,
+            cost=cost,
+            user_params=best.params,
+            close_on_end=close_on_end,
+            trade_start_time=oos_start_dt if oos_slice_start < split_abs else None,
+        )
+
+        fold_results.append(
+            WalkForwardFoldResult(
+                fold_index=f_idx + 1,
+                is_start=ordered.iloc[eval_base_idx]["timestamp"].to_pydatetime(),
+                is_end=ordered.iloc[split_abs - 1]["timestamp"].to_pydatetime(),
+                oos_start=oos_start_dt,
+                oos_end=ordered.iloc[end_abs - 1]["timestamp"].to_pydatetime(),
+                is_bars=split_abs - eval_base_idx,
+                oos_bars=end_abs - split_abs,
+                selected_params=best.params,
+                is_metrics=best.is_metrics,
+                oos_metrics=oos_res.metrics,
+            )
+        )
+
+    oos_rets = [f.oos_metrics.total_return_pct for f in fold_results]
+    comp = 1.0
+    for r in oos_rets:
+        comp *= max(0.0, 1.0 + r / 100.0)
+    return WalkForwardSummary(
+        fold_count=folds,
+        positive_folds=sum(1 for r in oos_rets if r > 0),
+        avg_oos_return_pct=round(statistics.mean(oos_rets), 4),
+        compounded_oos_return_pct=round((comp - 1.0) * 100.0, 4),
+        worst_fold_drawdown_pct=round(max(f.oos_metrics.max_drawdown_pct for f in fold_results), 4),
+        folds=fold_results,
     )
 
 
@@ -166,51 +475,55 @@ def run_sweep_on_df(
     oos_ratio: float = 0.3,
     top_oos_count: int = 5,
     close_on_end: bool = True,
+    multi_start_count: int = 0,
+    warmup_bars: int = 250,
+    walk_forward_folds: int = 0,
+    eval_start_time: datetime | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> SweepResult:
-    """Run In-Sample sweep across parameter combinations and validate top performers Out-of-Sample."""
+    """Run In-Sample sweep, OOS validation, and optional Multi-Start / Walk-Forward checks."""
     ordered = prepared_df.sort_values("timestamp").reset_index(drop=True)
-    total_bars = len(ordered)
-    if total_bars < 10:
+    eval_base_idx = _find_eval_base_idx(ordered, eval_start_time)
+    active_bars = len(ordered) - eval_base_idx
+    if active_bars < 10:
         raise ValueError("Insufficient bars to run parameter sweep")
 
-    oos_df: pd.DataFrame | None = None
+    oos_start_abs: int | None = None
     split_time = None
     if oos_ratio > 0:
-        split_idx = int(total_bars * (1.0 - oos_ratio))
-        if split_idx < 5 or (total_bars - split_idx) < 5:
+        active_split = int(active_bars * (1.0 - oos_ratio))
+        if active_split < 5 or (active_bars - active_split) < 5:
             raise ValueError("Dataset too short for the requested OOS split ratio")
-        is_df = ordered.iloc[:split_idx].reset_index(drop=True)
-        oos_df = ordered.iloc[split_idx:].reset_index(drop=True)
-        split_time = oos_df.iloc[0]["timestamp"].to_pydatetime()
+        oos_start_abs = eval_base_idx + active_split
+        is_df = ordered.iloc[:oos_start_abs].reset_index(drop=True)
+        split_time = ordered.iloc[oos_start_abs]["timestamp"].to_pydatetime()
+        is_bars_count = active_split
+        oos_bars_count = active_bars - active_split
     else:
         is_df = ordered
+        is_bars_count = active_bars
+        oos_bars_count = 0
 
-    total_trials = len(combos)
-    tasks = [
-        (idx, is_df, code, instrument, timeframe, cost, p, close_on_end, objective, min_trades)
-        for idx, p in enumerate(combos)
-    ]
+    is_trade_start = ordered.iloc[eval_base_idx]["timestamp"].to_pydatetime() if eval_base_idx > 0 else None
+    trials = _evaluate_combos(
+        bars_df=is_df,
+        code=code,
+        instrument=instrument,
+        timeframe=timeframe,
+        cost=cost,
+        combos=combos,
+        objective=objective,
+        min_trades=min_trades,
+        close_on_end=close_on_end,
+        trade_start_time=is_trade_start,
+        progress_cb=progress_cb,
+    )
 
-    trials: list[SweepTrialResult] = []
-    if total_trials <= 6:
-        for done, t_args in enumerate(tasks, start=1):
-            trials.append(_run_trial_task(t_args))
-            if progress_cb:
-                progress_cb(done, total_trials)
-    else:
-        max_workers = min(os.cpu_count() or 4, 8, total_trials)
-        with ProcessPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(_run_trial_task, t_args) for t_args in tasks]
-            for done, fut in enumerate(as_completed(futures), start=1):
-                trials.append(fut.result())
-                if progress_cb:
-                    progress_cb(done, total_trials)
-
-    trials.sort(key=lambda r: (r.passed_min_trades, r.score), reverse=True)
-
-    if oos_df is not None and trials:
-        strategy_cls = _cached_strategy_cls(code)
+    strategy_cls = _cached_strategy_cls(code)
+    if oos_start_abs is not None and trials:
+        oos_slice_start = max(0, oos_start_abs - warmup_bars) if warmup_bars > 0 else oos_start_abs
+        oos_df = ordered.iloc[oos_slice_start:].reset_index(drop=True)
+        oos_trade_start = split_time if oos_slice_start < oos_start_abs else None
         for trial in trials[:top_oos_count]:
             oos_res, _, _ = run_backtest_from_df(
                 bars_df=oos_df,
@@ -220,13 +533,47 @@ def run_sweep_on_df(
                 cost=cost,
                 user_params=trial.params,
                 close_on_end=close_on_end,
+                trade_start_time=oos_trade_start,
             )
             trial.oos_metrics = oos_res.metrics
 
+    if multi_start_count >= 2 and trials:
+        for trial in trials[:top_oos_count]:
+            trial.multi_start = run_multi_start_on_df(
+                prepared_df=ordered,
+                code=code,
+                instrument=instrument,
+                timeframe=timeframe,
+                cost=cost,
+                params=trial.params,
+                start_count=multi_start_count,
+                warmup_bars=warmup_bars,
+                close_on_end=close_on_end,
+                eval_start_time=eval_start_time,
+            )
+
+    wf_summary: WalkForwardSummary | None = None
+    if walk_forward_folds >= 2 and combos:
+        wf_summary = run_walk_forward_on_df(
+            ordered=ordered,
+            code=code,
+            instrument=instrument,
+            timeframe=timeframe,
+            cost=cost,
+            combos=combos,
+            objective=objective,
+            min_trades=min_trades,
+            folds=walk_forward_folds,
+            warmup_bars=warmup_bars,
+            close_on_end=close_on_end,
+            eval_base_idx=eval_base_idx,
+        )
+
     return SweepResult(
-        total_bars=total_bars,
-        is_bars=len(is_df),
-        oos_bars=len(oos_df) if oos_df is not None else 0,
+        total_bars=active_bars,
+        is_bars=is_bars_count,
+        oos_bars=oos_bars_count,
         split_time=split_time,
         trials=trials,
+        walk_forward=wf_summary,
     )
