@@ -31,6 +31,7 @@ CTrade                  g_trade;
 ENUM_ORDER_TYPE_FILLING g_fillingMode    = ORDER_FILLING_FOK;
 bool                    g_initialized    = false;
 datetime                g_lastBarTime    = 0;
+datetime                g_lastCommentTs  = 0;
 datetime                g_entryExactTime = 0;
 datetime                g_entryBarTime   = 0;
 ulong                   g_posIdent       = 0;
@@ -394,11 +395,62 @@ int OnInit()
    }
 
    g_lastBarTime = curClosed1;
+   if(g_lastBarTime > 0)
+   {
+      double atrTmp = 0.0;
+      UpdateWilderAtr(g_lastBarTime, atrTmp);
+   }
    g_initialized = true;
    SaveState();
+   RenderStatusComment(g_lastPosSign, ep);
    PrintFormat("[AuLab Breakout v2.0] Ready %s %s | Lots=%.2f | Today=%d/%d (Netting单EA)",
                _Symbol, EnumToString(InpTimeframe), InpLots, g_tradesToday, InpMaxTradesPerDay);
    return INIT_SUCCEEDED;
+}
+
+string FormatCountdown(const datetime curBarOpen)
+{
+   if(curBarOpen <= 0) return "--:--";
+   long rem = (long)(curBarOpen + PeriodSeconds(InpTimeframe)) - (long)TimeCurrent();
+   if(rem < 0) rem = 0;
+   return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
+}
+
+void RenderStatusComment(const int posSign, const double entryPx)
+{
+   if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   string cd = FormatCountdown(iTime(_Symbol, InpTimeframe, 0));
+   long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(!g_atrReady)
+   {
+      Comment(StringFormat("AuLab 日内突破 %s (%s) | 运行中 (等待/预热K线)\n持仓: %s | 现价: %.2f | 今日: %d/%d | 距收盘: %s",
+                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid, g_tradesToday, InpMaxTradesPerDay, cd));
+      return;
+   }
+
+   if(posSign != 0)
+   {
+      double stopPx = (posSign > 0) ? (entryPx - g_wilderAtr * InpAtrStopMult) : (entryPx + g_wilderAtr * InpAtrStopMult);
+      if(InpBreakevenAtr > 0 && ((posSign > 0 ? g_trailAnchor - entryPx : entryPx - g_trailAnchor) >= g_wilderAtr * InpBreakevenAtr))
+         stopPx = (posSign > 0) ? MathMax(stopPx, entryPx) : MathMin(stopPx, entryPx);
+      if(InpTrailAtr > 0)
+         stopPx = (posSign > 0) ? MathMax(stopPx, g_trailAnchor - g_wilderAtr * InpTrailAtr) : MathMin(stopPx, g_trailAnchor + g_wilderAtr * InpTrailAtr);
+      Comment(StringFormat("AuLab 日内突破 %s (%s) | 运行中\n持仓: %s %.2f @ %.2f | 现价: %.2f\n止损线: %.2f (ATR %.2f) | 今日: %d/%d\n点差: %d/%d | 距收盘: %s",
+                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : "空单", InpLots, entryPx, bid,
+                           stopPx, g_wilderAtr, g_tradesToday, InpMaxTradesPerDay, spread, InpMaxSpreadPoints, cd));
+      return;
+   }
+
+   double highBuf[], lowBuf[];
+   if(CopyHigh(_Symbol, InpTimeframe, 2, InpLookback, highBuf) == InpLookback &&
+      CopyLow(_Symbol, InpTimeframe, 2, InpLookback, lowBuf) == InpLookback)
+   {
+      double hi = highBuf[ArrayMaximum(highBuf)], lo = lowBuf[ArrayMinimum(lowBuf)];
+      Comment(StringFormat("AuLab 日内突破 %s (%s) | 运行中\n持仓: 空仓 | 上轨: %.2f | 下轨: %.2f | 现价: %.2f\nATR: %.2f | 今日: %d/%d | 点差: %d/%d | 距收盘: %s",
+                           _Symbol, EnumToString(InpTimeframe), hi, lo, bid, g_wilderAtr, g_tradesToday, InpMaxTradesPerDay, spread, InpMaxSpreadPoints, cd));
+   }
 }
 
 void OnDeinit(const int reason)
@@ -419,7 +471,22 @@ void OnTick()
    }
 
    datetime barTime = iTime(_Symbol, InpTimeframe, 1);
-   if(barTime <= 0 || barTime == g_lastBarTime) return;
+   if(barTime <= 0 || barTime == g_lastBarTime)
+   {
+      if(!MQLInfoInteger(MQL_TESTER) || MQLInfoInteger(MQL_VISUAL_MODE))
+      {
+         datetime nowTs = TimeCurrent();
+         if(nowTs != g_lastCommentTs)
+         {
+            g_lastCommentTs = nowTs;
+            double ep; datetime eo; ulong pid;
+            int curSign = GetEaPosition(ep, eo, pid);
+            if(!g_atrReady && g_lastBarTime > 0) { double tmp = 0.0; UpdateWilderAtr(g_lastBarTime, tmp); }
+            RenderStatusComment(curSign, ep);
+         }
+      }
+      return;
+   }
 
    long tradingDay = CalcTradingDayId(barTime);
    if(tradingDay != g_curTradeDay)

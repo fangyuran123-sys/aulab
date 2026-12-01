@@ -39,6 +39,9 @@ CTrade                  g_trade;
 ENUM_ORDER_TYPE_FILLING g_fillingMode    = ORDER_FILLING_FOK;
 bool                    g_initialized    = false;
 datetime                g_lastBarTime    = 0;
+datetime                g_lastCommentTs  = 0;
+double                  g_lastMidPx      = 0.0;
+double                  g_lastRsrsScore  = EMPTY_VALUE;
 bool                    g_pendingClose   = false;
 double                  g_pendingTarget  = 0.0;
 int                     g_pendingR       = 0;
@@ -698,12 +701,52 @@ int OnInit()
    if(GlobalVariableCheck(GvKey("KExitShort"))) g_kExitShort = (datetime)GlobalVariableGet(GvKey("KExitShort"));
 
    g_lastBarTime = iTime(_Symbol, InpTimeframe, 1);
+   if(g_lastBarTime > 0)
+   {
+      UpdateAtrs(g_lastBarTime);
+      CalcSmaClose(InpKeltnerPeriod, g_lastMidPx);
+      UpdateRsrs(g_lastBarTime, g_lastRsrsScore);
+   }
    g_initialized = true;
    SaveState();
+   RenderStatusComment(actualNet);
    PrintFormat("[AuLab Dual v1.0] Ready %s %s | RSRS(%.2f: N=%d,M=%d,Thr=%.2f,ATRStop=%.1f) + Keltner(%.2f: %d/%d,Ch=%.2f,Stop=%.1f)",
                _Symbol, EnumToString(InpTimeframe), InpRsrsLots, InpRsrsPeriod, InpRsrsHistory, InpRsrsThreshold, InpRsrsAtrStop,
                InpKeltnerLots, InpKeltnerPeriod, InpKeltnerAtrPeriod, InpChannelMult, InpStopMult);
    return INIT_SUCCEEDED;
+}
+
+string FormatCountdown(const datetime curBarOpen)
+{
+   if(curBarOpen <= 0) return "--:--";
+   long rem = (long)(curBarOpen + PeriodSeconds(InpTimeframe)) - (long)TimeCurrent();
+   if(rem < 0) rem = 0;
+   return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
+}
+
+void RenderStatusComment(const double actualNet)
+{
+   if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   datetime curOpen = iTime(_Symbol, InpTimeframe, 0);
+   string cd = FormatCountdown(curOpen);
+   long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(!g_atrReady || !g_rsrsReady || g_lastMidPx <= 0.0)
+   {
+      int minWarmup = MathMax(InpRsrsPeriod + InpRsrsHistory, MathMax(InpKeltnerPeriod, MathMax(InpRsrsAtrPeriod, InpKeltnerAtrPeriod) + 1)) + 1;
+      Comment(StringFormat("AuLab 双引擎 %s (%s) | 运行中 (等待/预热K线: %d/%d)\n实际净仓: %.2f 手 | 现价: %.2f | 点差: %d | 距收盘: %s",
+                           _Symbol, EnumToString(InpTimeframe), iBars(_Symbol, InpTimeframe), minWarmup, actualNet, bid, spread, cd));
+      return;
+   }
+
+   double halfW = g_atrKeltner * InpChannelMult;
+   string scoreStr = (g_lastRsrsScore == EMPTY_VALUE || !MathIsValidNumber(g_lastRsrsScore)) ? "N/A" : StringFormat("%+.3f", g_lastRsrsScore);
+   Comment(StringFormat("AuLab 双引擎 %s (%s) | 运行中\n实际净仓: %.2f 手 (RSRS=%d | Keltner=%d)\nRSRS评分: %s (阈值 ±%.2f | R2=%.2f)\nKeltner通道: [%.2f ~ %.2f] | 现价: %.2f\n点差: %d/%d pts | 距下根收盘: %s",
+                        _Symbol, EnumToString(InpTimeframe), actualNet, g_rPos, g_kPos,
+                        scoreStr, InpRsrsThreshold, g_lastR2,
+                        g_lastMidPx - halfW, g_lastMidPx + halfW, bid,
+                        spread, InpMaxSpreadPoints, cd));
 }
 
 void OnDeinit(const int reason)
@@ -730,10 +773,25 @@ void OnTick()
    }
 
    datetime barTime = iTime(_Symbol, InpTimeframe, 1);
-   if(barTime <= 0 || barTime == g_lastBarTime) return;
+   if(barTime <= 0 || barTime == g_lastBarTime)
+   {
+      if(!MQLInfoInteger(MQL_TESTER) || MQLInfoInteger(MQL_VISUAL_MODE))
+      {
+         datetime nowTs = TimeCurrent();
+         if(nowTs != g_lastCommentTs)
+         {
+            g_lastCommentTs = nowTs;
+            if(!g_atrReady && g_lastBarTime > 0) UpdateAtrs(g_lastBarTime);
+            if(g_lastMidPx <= 0.0) CalcSmaClose(InpKeltnerPeriod, g_lastMidPx);
+            if(!g_rsrsReady && g_lastBarTime > 0) UpdateRsrs(g_lastBarTime, g_lastRsrsScore);
+            RenderStatusComment(GetNetPosition());
+         }
+      }
+      return;
+   }
 
    int minWarmup = MathMax(InpRsrsPeriod + InpRsrsHistory, MathMax(InpKeltnerPeriod, MathMax(InpRsrsAtrPeriod, InpKeltnerAtrPeriod) + 1)) + 1;
-   if(iBars(_Symbol, InpTimeframe) < minWarmup) return;
+   if(iBars(_Symbol, InpTimeframe) < minWarmup) { RenderStatusComment(GetNetPosition()); return; }
 
    double closePx = iClose(_Symbol, InpTimeframe, 1);
    double nextOpenPx = iOpen(_Symbol, InpTimeframe, 0);
@@ -742,6 +800,8 @@ void OnTick()
    double midPx = 0.0, score = EMPTY_VALUE;
    if(closePx <= 0.0 || !UpdateAtrs(barTime) || !CalcSmaClose(InpKeltnerPeriod, midPx) || !UpdateRsrs(barTime, score))
       return;
+   g_lastMidPx     = midPx;
+   g_lastRsrsScore = score;
 
    int nextR = g_rPos, nextK = g_kPos;
    StepRsrsEngine(closePx, score, nextR);
@@ -776,12 +836,9 @@ void OnTick()
 
    double actualNet = GetNetPosition();
    SyncBrokerHardStop(actualNet);
-   g_lastBarTime = barTime;
-
-   double halfW = g_atrKeltner * InpChannelMult;
-   string scoreStr = (score == EMPTY_VALUE || !MathIsValidNumber(score)) ? "N/A" : StringFormat("%+.3f", score);
-   Comment(StringFormat("AuLab 双引擎 %s | 实际净仓 %.2f 手 | RSRS(%d:%s) + Keltner(%d:[%.2f,%.2f])",
-                        _Symbol, actualNet, g_rPos, scoreStr, g_kPos, midPx - halfW, midPx + halfW));
+   g_lastBarTime   = barTime;
+   g_lastCommentTs = TimeCurrent();
+   RenderStatusComment(actualNet);
    SaveState();
 }
 //+------------------------------------------------------------------+

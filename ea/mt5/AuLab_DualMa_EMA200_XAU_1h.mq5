@@ -29,6 +29,7 @@ CTrade                  g_trade;
 ENUM_ORDER_TYPE_FILLING g_fillingMode    = ORDER_FILLING_FOK;
 bool                    g_initialized    = false;
 datetime                g_lastBarTime    = 0;
+datetime                g_lastCommentTs  = 0;
 datetime                g_entryExactTime = 0;
 datetime                g_entryBarTime   = 0;
 ulong                   g_posIdent       = 0;
@@ -376,11 +377,51 @@ int OnInit()
    }
 
    g_lastBarTime = iTime(_Symbol, InpTimeframe, 1);
+   if(g_lastBarTime > 0) UpdateIndicators(g_lastBarTime);
    g_initialized = true;
    SaveState();
+   RenderStatusComment(g_lastPosSign, ep);
    PrintFormat("[AuLab EMA200 v2.0] Ready %s %s | EMA(%d/%d/%d) | Lots=%.2f (Netting单EA)",
                _Symbol, EnumToString(InpTimeframe), InpFastPeriod, InpSlowPeriod, InpEmaFilterPeriod, InpLots);
    return INIT_SUCCEEDED;
+}
+
+string FormatCountdown(const datetime curBarOpen)
+{
+   if(curBarOpen <= 0) return "--:--";
+   long rem = (long)(curBarOpen + PeriodSeconds(InpTimeframe)) - (long)TimeCurrent();
+   if(rem < 0) rem = 0;
+   return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
+}
+
+void RenderStatusComment(const int posSign, const double entryPx)
+{
+   if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   string cd = FormatCountdown(iTime(_Symbol, InpTimeframe, 0));
+   long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(!g_indReady)
+   {
+      Comment(StringFormat("AuLab EMA200 %s (%s) | 运行中 (等待/预热K线)\n持仓: %s | 现价: %.2f | 点差: %d | 距收盘: %s",
+                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid, spread, cd));
+      return;
+   }
+
+   if(posSign != 0)
+   {
+      double stopPx = (posSign > 0) ? (g_trailAnchor - g_atr * InpChandelierMult) : (g_trailAnchor + g_atr * InpChandelierMult);
+      if(InpBreakevenAtr > 0 && entryPx > 0 && ((posSign > 0 ? g_trailAnchor - entryPx : entryPx - g_trailAnchor) >= g_atr * InpBreakevenAtr))
+         stopPx = (posSign > 0) ? MathMax(stopPx, entryPx) : MathMin(stopPx, entryPx);
+      Comment(StringFormat("AuLab EMA200 %s (%s) | 运行中\n持仓: %s %.2f | 吊灯线: %.2f | 现价: %.2f\nEMA(%d/%d/%d): %.2f / %.2f / %.2f | 点差: %d/%d | 距收盘: %s",
+                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : "空单", InpLots, stopPx, bid,
+                           InpFastPeriod, InpSlowPeriod, InpEmaFilterPeriod, g_emaFast, g_emaSlow, g_emaMacro, spread, InpMaxSpreadPoints, cd));
+      return;
+   }
+
+   Comment(StringFormat("AuLab EMA200 %s (%s) | 运行中\n持仓: 空仓 | 现价: %.2f | 冷却: %d\nEMA(%d/%d/%d): %.2f / %.2f / %.2f | 点差: %d/%d | 距收盘: %s",
+                        _Symbol, EnumToString(InpTimeframe), bid, g_cooldown,
+                        InpFastPeriod, InpSlowPeriod, InpEmaFilterPeriod, g_emaFast, g_emaSlow, g_emaMacro, spread, InpMaxSpreadPoints, cd));
 }
 
 void OnDeinit(const int reason)
@@ -404,7 +445,22 @@ void OnTick()
    }
 
    datetime barTime = iTime(_Symbol, InpTimeframe, 1);
-   if(barTime <= 0 || barTime == g_lastBarTime) return;
+   if(barTime <= 0 || barTime == g_lastBarTime)
+   {
+      if(!MQLInfoInteger(MQL_TESTER) || MQLInfoInteger(MQL_VISUAL_MODE))
+      {
+         datetime nowTs = TimeCurrent();
+         if(nowTs != g_lastCommentTs)
+         {
+            g_lastCommentTs = nowTs;
+            double ep; datetime eo; ulong pid;
+            int curSign = GetEaPosition(ep, eo, pid);
+            if(!g_indReady && g_lastBarTime > 0) UpdateIndicators(g_lastBarTime);
+            RenderStatusComment(curSign, ep);
+         }
+      }
+      return;
+   }
 
    int minWarmup = MathMax(MathMax(InpEmaFilterPeriod, InpReentryLookback + 1), InpAtrPeriod + 1) + 1;
    if(iBars(_Symbol, InpTimeframe) < minWarmup) return;

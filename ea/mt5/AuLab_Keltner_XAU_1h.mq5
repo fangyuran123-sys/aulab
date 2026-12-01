@@ -26,6 +26,8 @@ CTrade                  g_trade;
 ENUM_ORDER_TYPE_FILLING g_fillingMode    = ORDER_FILLING_FOK;
 bool                    g_initialized    = false;
 datetime                g_lastBarTime    = 0;
+datetime                g_lastCommentTs  = 0;
+double                  g_lastMidPx      = 0.0;
 datetime                g_entryExactTime = 0;
 datetime                g_entryBarTime   = 0;
 ulong                   g_posIdent       = 0;
@@ -371,11 +373,55 @@ int OnInit()
    }
 
    g_lastBarTime = iTime(_Symbol, InpTimeframe, 1);
+   if(g_lastBarTime > 0)
+   {
+      double atrTmp = 0.0;
+      UpdateWilderAtr(g_lastBarTime, atrTmp);
+      CalcSmaClose(InpMaPeriod, g_lastMidPx);
+   }
    g_initialized = true;
    SaveState();
+   RenderStatusComment(g_lastPosSign);
    PrintFormat("[AuLab Keltner v1.0] Ready %s %s | SMA(%d) ATR(%d) | Ch=%.2f Stop=%.2f Reentry=%d | Lots=%.2f (Netting单EA)",
                _Symbol, EnumToString(InpTimeframe), InpMaPeriod, InpAtrPeriod, InpChannelMult, InpStopMult, InpReentryBars, InpLots);
    return INIT_SUCCEEDED;
+}
+
+string FormatCountdown(const datetime curBarOpen)
+{
+   if(curBarOpen <= 0) return "--:--";
+   long rem = (long)(curBarOpen + PeriodSeconds(InpTimeframe)) - (long)TimeCurrent();
+   if(rem < 0) rem = 0;
+   return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
+}
+
+void RenderStatusComment(const int posSign)
+{
+   if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   string cd = FormatCountdown(iTime(_Symbol, InpTimeframe, 0));
+   long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(!g_atrReady || g_lastMidPx <= 0.0)
+   {
+      Comment(StringFormat("AuLab Keltner %s (%s) | 运行中 (等待/预热K线)\n持仓: %s | 现价: %.2f | 点差: %d | 距收盘: %s",
+                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid, spread, cd));
+      return;
+   }
+
+   double halfW = g_wilderAtr * InpChannelMult;
+   if(posSign != 0)
+   {
+      double stopPx = (posSign > 0) ? (g_trailAnchor - g_wilderAtr * InpStopMult) : (g_trailAnchor + g_wilderAtr * InpStopMult);
+      Comment(StringFormat("AuLab Keltner %s (%s) | 运行中\n持仓: %s %.2f | 吊灯线: %.2f | 现价: %.2f\n通道: [%.2f ~ %.2f] | ATR: %.2f | 点差: %d/%d | 距收盘: %s",
+                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : "空单", InpLots, stopPx, bid,
+                           g_lastMidPx - halfW, g_lastMidPx + halfW, g_wilderAtr, spread, InpMaxSpreadPoints, cd));
+      return;
+   }
+
+   Comment(StringFormat("AuLab Keltner %s (%s) | 运行中\n持仓: 空仓 | 通道: [%.2f ~ %.2f] | 现价: %.2f\nATR: %.2f | 点差: %d/%d | 距下根收盘: %s",
+                        _Symbol, EnumToString(InpTimeframe), g_lastMidPx - halfW, g_lastMidPx + halfW, bid,
+                        g_wilderAtr, spread, InpMaxSpreadPoints, cd));
 }
 
 void OnDeinit(const int reason)
@@ -399,7 +445,23 @@ void OnTick()
    }
 
    datetime barTime = iTime(_Symbol, InpTimeframe, 1);
-   if(barTime <= 0 || barTime == g_lastBarTime) return;
+   if(barTime <= 0 || barTime == g_lastBarTime)
+   {
+      if(!MQLInfoInteger(MQL_TESTER) || MQLInfoInteger(MQL_VISUAL_MODE))
+      {
+         datetime nowTs = TimeCurrent();
+         if(nowTs != g_lastCommentTs)
+         {
+            g_lastCommentTs = nowTs;
+            double ep; datetime eo; ulong pid;
+            int curSign = GetEaPosition(ep, eo, pid);
+            if(!g_atrReady && g_lastBarTime > 0) { double tmp = 0.0; UpdateWilderAtr(g_lastBarTime, tmp); }
+            if(g_lastMidPx <= 0.0) CalcSmaClose(InpMaPeriod, g_lastMidPx);
+            RenderStatusComment(curSign);
+         }
+      }
+      return;
+   }
 
    int minWarmup = MathMax(InpMaPeriod, InpAtrPeriod + 1) + 1;
    if(iBars(_Symbol, InpTimeframe) < minWarmup) return;
@@ -408,6 +470,7 @@ void OnTick()
    double atrVal = 0.0, midPx = 0.0;
    if(closePx <= 0 || !UpdateWilderAtr(barTime, atrVal) || !CalcSmaClose(InpMaPeriod, midPx))
       return;
+   g_lastMidPx = midPx;
 
    double entryPx; datetime eo; ulong pid;
    int posSign = GetEaPosition(entryPx, eo, pid);
