@@ -20,7 +20,8 @@ class KamaChandelierStrategy(BaseGoldStrategy):
         ParamSpec(name="atr_period", label="ATR 周期", type="int", default=15, min=2, max=100),
         ParamSpec(name="stop_mult", label="吊灯回撤 ATR 倍数", type="float", default=4, min=0.5, max=10, step=0.25),
         ParamSpec(name="reentry_bars", label="同向重入冷却根数", type="int", default=20, min=0, max=200),
-        ParamSpec(name="risk_pct", label="每 ATR 权益占比（%）", type="float", default=1, min=0.05, max=5, step=0.05),
+        ParamSpec(name="risk_pct", label="每 ATR 权益占比（%）", type="float", default=0.5, min=0.05, max=5, step=0.05),
+        ParamSpec(name="min_lots", label="最低保底手数(0=严格风控)", type="int", default=0, min=0, max=20),
     )
 
     def on_init(self) -> None:
@@ -37,12 +38,16 @@ class KamaChandelierStrategy(BaseGoldStrategy):
         self.atr = bt.ind.ATR(self.data, period=int(self.param("atr_period")))
 
     def on_bar(self) -> None:
+        if self.is_placeholder_bar():
+            return
         direction = 0
         if self.change[0] > self.threshold[0]:
             direction = 1
         elif self.change[0] < -self.threshold[0]:
             direction = -1
-        lots = self.atr_unit_size(self.atr[0], self.param("risk_pct"))
+        lots = self.atr_unit_size(
+            self.atr[0], self.param("risk_pct"), min_lots=int(self.param("min_lots"))
+        )
         self.trade_chandelier_signal(
             direction, lots, self.atr[0] * self.param("stop_mult"), int(self.param("reentry_bars"))
         )

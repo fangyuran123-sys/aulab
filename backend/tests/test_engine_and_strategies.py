@@ -290,7 +290,7 @@ def test_rsrs_matches_weighted_regression_and_volume_fallback() -> None:
     bars = _synthetic_bars(65)
     bars["high"] += 4 * (1 + np.sin(np.arange(len(bars)) / 3))
     period, history, threshold = 5, 9, 0.75
-    params = {"period": period, "history": history, "threshold": threshold}
+    params = {"period": period, "history": history, "threshold": threshold, "atr_stop_mult": 0.0}
     cost = INSTRUMENT_PRESETS["XAU"].default_cost
     for volume in [np.where(np.arange(len(bars)) % 4 == 0, 50, 1), np.zeros(len(bars))]:
         bars["volume"] = volume
@@ -361,3 +361,58 @@ def test_keltner_reentry_requires_fresh_breakout_after_stop(side: int) -> None:
         ("CLOSE", bars.timestamp[10]),
         (enter, bars.timestamp[13]),
     ]
+
+
+def test_rsrs_recovers_from_flat_nan_bar_and_enforces_atr_stop() -> None:
+    strategy = BUILTIN_STRATEGIES["builtin_rsrs_timing"]
+    bars = _synthetic_bars(80)
+    bars["high"] += 4 * (1 + np.sin(np.arange(len(bars)) / 3))
+    # Inject a flat zero-range window (ptp(low) == 0 -> NaN beta) mid-history; must not freeze all 20 bars.
+    bars.loc[20:26, ["open", "high", "low", "close"]] = float(bars.loc[19, "close"])
+    # Sharp drop right after bar 40 to force ATR stop-loss on an open long (or spike for short).
+    bars.loc[45:48, ["open", "high", "low", "close"]] -= 35.0
+    events = []
+    result, _, _ = run_backtest_from_df(
+        bars,
+        strategy,
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        {"period": 5, "history": 15, "threshold": 0.6, "atr_period": 5, "atr_stop_mult": 1.5},
+        close_on_end=True,
+        signal_events_out=events,
+    )
+    assert len(result.trades) >= 1
+    assert any(e["action"] == "CLOSE" and "atr_stop" in e["reason"] for e in events)
+
+
+def test_futures_placeholder_bar_skipped_and_min_lots_override() -> None:
+    bars = _synthetic_bars(60, start_px=600.0)
+    bars["volume"] = 0.0
+    # On AU/GC, zero-volume placeholder bars must be skipped (even with min_lots=1).
+    au_res, _, _ = run_backtest_from_df(
+        bars,
+        BUILTIN_STRATEGIES["builtin_kama_chandelier"],
+        "AU",
+        "1h",
+        INSTRUMENT_PRESETS["AU"].default_cost,
+        {"min_lots": 1},
+    )
+    assert au_res.executions == []
+
+    # With active volume on AU and tiny risk_pct=0.05, min_lots=1 still allows Turtle to trade.
+    offsets = np.array([0] * 12 + [4, 17, 18, 19, 20, 22, 24, 26, 28, 30, 16, 15])
+    active_bars = _synthetic_bars(len(offsets))
+    active_bars["open"] = active_bars["close"] = 100 + offsets
+    active_bars["high"] = active_bars["close"] + 1
+    active_bars["low"] = active_bars["close"] - 1
+    turtle_res, _, _ = run_backtest_from_df(
+        active_bars,
+        BUILTIN_STRATEGIES["builtin_turtle_breakout"],
+        "AU",
+        "1d",
+        INSTRUMENT_PRESETS["AU"].default_cost,
+        {"atr_period": 2, "entry_period": 3, "exit_period": 10, "risk_pct": 0.05, "min_lots": 1},
+    )
+    assert len(turtle_res.trades) >= 1
+    assert all(fill.size >= 1 for fill in turtle_res.executions)

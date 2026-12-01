@@ -23,6 +23,7 @@ class TurtleBreakoutStrategy(BaseGoldStrategy):
         ParamSpec(name="add_step", label="加仓间隔（ATR）", type="float", default=0.5, min=0.1, max=5, step=0.1),
         ParamSpec(name="max_units", label="最多层数（含首仓）", type="int", default=4, min=1, max=10),
         ParamSpec(name="stop_mult", label="最近成交价止损（ATR）", type="float", default=2, min=0.25, max=10, step=0.25),
+        ParamSpec(name="min_lots", label="最低保底手数(0=严格风控)", type="int", default=0, min=0, max=20),
     )
 
     def on_init(self) -> None:
@@ -38,6 +39,8 @@ class TurtleBreakoutStrategy(BaseGoldStrategy):
         self.unit_size = 0
 
     def on_bar(self) -> None:
+        if self.is_placeholder_bar():
+            return
         position = self.get_position()
         close = self.data.close[0]
         if not position:
@@ -48,7 +51,9 @@ class TurtleBreakoutStrategy(BaseGoldStrategy):
             else:
                 return
             self.entry_atr = self.atr[0]
-            self.unit_size = self.atr_unit_size(self.entry_atr, self.param("risk_pct"))
+            self.unit_size = self.atr_unit_size(
+                self.entry_atr, self.param("risk_pct"), min_lots=int(self.param("min_lots"))
+            )
             if self.unit_size:
                 enter(size=self.unit_size)
             return

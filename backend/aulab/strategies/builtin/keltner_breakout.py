@@ -21,6 +21,7 @@ class KeltnerBreakoutStrategy(BaseGoldStrategy):
         ParamSpec(name="stop_mult", label="吊灯回撤 ATR 倍数", type="float", default=4, min=0.5, max=10, step=0.25),
         ParamSpec(name="reentry_bars", label="同向重入冷却根数", type="int", default=10, min=0, max=200),
         ParamSpec(name="lots", label="固定手数", type="int", default=1, min=1, max=50),
+        ParamSpec(name="risk_pct", label="每 ATR 权益占比%(0=固定手数)", type="float", default=0.0, min=0.0, max=5.0, step=0.05),
     )
 
     def on_init(self) -> None:
@@ -31,14 +32,22 @@ class KeltnerBreakoutStrategy(BaseGoldStrategy):
         self.lower = mid - half_width
 
     def on_bar(self) -> None:
+        if self.is_placeholder_bar():
+            return
         direction = 0
         if self.data.close[0] > self.upper[0]:
             direction = 1
         elif self.data.close[0] < self.lower[0]:
             direction = -1
+        risk_pct = float(self.param("risk_pct"))
+        lots = (
+            self.atr_unit_size(self.atr[0], risk_pct)
+            if risk_pct > 0
+            else int(self.param("lots"))
+        )
         self.trade_chandelier_signal(
             direction,
-            int(self.param("lots")),
+            lots,
             self.atr[0] * self.param("stop_mult"),
             int(self.param("reentry_bars")),
         )

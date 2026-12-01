@@ -222,11 +222,16 @@ class BaseGoldStrategy(bt.Strategy):
             self._record_signal("CLOSE", reason or "")
         return order
 
-    def atr_unit_size(self, atr: float, risk_pct: float) -> int:
+    def is_placeholder_bar(self) -> bool:
+        """Return True for zero-volume holiday/session placeholder bars on futures."""
+        return self._instrument in ("AU", "GC") and float(self.data.volume[0]) <= 0
+
+    def atr_unit_size(self, atr: float, risk_pct: float, min_lots: int = 0) -> int:
         """Whole lots for which a one-ATR move consumes risk_pct percent of equity."""
-        if atr <= 0:
+        if atr <= 0 or risk_pct <= 0:
             return 0
-        return max(0, int(self.get_equity() * risk_pct / 100 / (atr * self._contract_size)))
+        lots = int(self.get_equity() * risk_pct / 100 / (atr * self._contract_size))
+        return max(min_lots, lots)
 
     def trade_chandelier_signal(
         self, direction: int, size: int, stop_distance: float, reentry_bars: int
