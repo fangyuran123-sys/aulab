@@ -222,6 +222,21 @@ class BaseGoldStrategy(bt.Strategy):
             self._record_signal("CLOSE", reason or "")
         return order
 
+    def set_target_position(self, target: int, reason: str = "") -> bt.Order | None:
+        """Adjust net position toward `target` signed lots on next-bar open."""
+        if self._active_order_ref is not None:
+            return None
+        cur = int(round(self.position.size))
+        if target == cur:
+            return None
+        if target == 0:
+            return self.close_position(reason or "net_flat")
+        order = self.order_target_size(target=target)
+        if order is not None:
+            self._active_order_ref = order.ref
+            self._record_signal("BUY" if target > cur else "SELL", reason)
+        return order
+
     def is_placeholder_bar(self) -> bool:
         """Return True for zero-volume holiday/session placeholder bars on futures."""
         return self._instrument in ("AU", "GC") and float(self.data.volume[0]) <= 0

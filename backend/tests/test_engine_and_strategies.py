@@ -232,6 +232,7 @@ def test_close_on_end_forces_final_settlement() -> None:
         "builtin_rsrs_timing",
         "builtin_llt_trend",
         "builtin_kalman_hurst_regime",
+        "builtin_rsrs_keltner_dual",
     ],
 )
 def test_resource_strategies_trade_from_snapshot(
@@ -331,7 +332,13 @@ def test_rsrs_matches_weighted_regression_and_volume_fallback() -> None:
 
 @pytest.mark.parametrize(
     "strategy_id",
-    ["builtin_kama_chandelier", "builtin_rsrs_timing", "builtin_llt_trend", "builtin_kalman_hurst_regime"],
+    [
+        "builtin_kama_chandelier",
+        "builtin_rsrs_timing",
+        "builtin_llt_trend",
+        "builtin_kalman_hurst_regime",
+        "builtin_rsrs_keltner_dual",
+    ],
 )
 def test_flat_market_has_no_signal(strategy_id: str) -> None:
     bars = _synthetic_bars(240)
