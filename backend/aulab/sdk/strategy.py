@@ -83,13 +83,14 @@ class BaseGoldStrategy(bt.Strategy):
         self._entry_price: float | None = None
         self._peak_favorable_price: float | None = None
         self._active_order_ref: int | None = None
+        self._chandelier_exit_bar: dict[int, int] = {}
 
         self.logs: list[str] = []
         self.executions: list[ExecutionRecord] = []
         self.trades: list[TradeRecord] = []
         self.equity_points: list[tuple[datetime, float, float]] = []
         self.signal_events: list[dict[str, Any]] = []
-        self._open_trade_sizes: dict[int, float] = {}
+        self.set_tradehistory()
 
         self.on_init()
 
@@ -221,6 +222,42 @@ class BaseGoldStrategy(bt.Strategy):
             self._record_signal("CLOSE", reason or "")
         return order
 
+    def atr_unit_size(self, atr: float, risk_pct: float) -> int:
+        """Whole lots for which a one-ATR move consumes risk_pct percent of equity."""
+        if atr <= 0:
+            return 0
+        return max(0, int(self.get_equity() * risk_pct / 100 / (atr * self._contract_size)))
+
+    def trade_chandelier_signal(
+        self, direction: int, size: int, stop_distance: float, reentry_bars: int
+    ) -> None:
+        """Trade a directional signal with a close-based Chandelier exit and re-entry filter."""
+        close = self.data.close[0]
+        position = self.get_position()
+        if position and self._peak_favorable_price is not None:
+            side = 1 if position > 0 else -1
+            retreat = side * (self._peak_favorable_price - close)
+            if retreat > 0 and retreat >= stop_distance:
+                if self.close_position("chandelier_stop") is not None:
+                    self._chandelier_exit_bar[side] = len(self.data)
+                return
+
+        if not direction or size < 1 or direction * position > 0:
+            return
+        exit_bar = self._chandelier_exit_bar.get(direction)
+        if exit_bar is not None and len(self.data) - exit_bar <= reentry_bars:
+            if len(self.data) <= reentry_bars:
+                return
+            if direction > 0 and close <= max(self.data.high.get(ago=-1, size=reentry_bars)):
+                return
+            if direction < 0 and close >= min(self.data.low.get(ago=-1, size=reentry_bars)):
+                return
+
+        if direction > 0:
+            self.open_long(size=size)
+        else:
+            self.open_short(size=size)
+
     def set_risk_rules(
         self,
         stop_loss_pct: float | None = None,
@@ -329,22 +366,15 @@ class BaseGoldStrategy(bt.Strategy):
             self.log(f"Order {order.getstatusname()}: size={order.created.size}")
 
     def notify_trade(self, trade: bt.Trade) -> None:
-        if trade.justopened:
-            self._open_trade_sizes[trade.ref] = abs(float(trade.size))
-            return
         if not trade.isclosed:
-            # Keep peak position size when a trade scales in across multiple layers.
-            self._open_trade_sizes[trade.ref] = max(
-                self._open_trade_sizes.get(trade.ref, 0.0), abs(float(trade.size))
-            )
             return
         open_dt = _bt_dt_utc(trade.dtopen)
         close_dt = _bt_dt_utc(trade.dtclose)
-        size = self._open_trade_sizes.pop(trade.ref, abs(float(trade.size)))
+        size = max(abs(fill.status.size) for fill in trade.history)
         direction = "LONG" if trade.long else "SHORT"
         entry_px = float(trade.price)
-        pnl_per_unit = float(trade.pnl) / max(1e-9, size * self._contract_size)
-        exit_px = entry_px + pnl_per_unit if direction == "LONG" else entry_px - pnl_per_unit
+        exits = [fill.event for fill in trade.history if (fill.event.size < 0) == trade.long]
+        exit_px = sum(fill.price * fill.size for fill in exits) / sum(fill.size for fill in exits)
         self.trades.append(
             TradeRecord(
                 entry_time=open_dt,
