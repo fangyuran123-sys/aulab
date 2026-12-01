@@ -1,27 +1,89 @@
 import { useEffect, useState } from 'react';
 import { api } from './api/client';
-import type { DataSourceMapping, InstrumentSpec, StrategySummary } from './api/types';
+import type { DataSourceMapping, InstrumentSpec, LiveChartPreset, StrategySummary } from './api/types';
 import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
+import { LeaderboardView } from './views/LeaderboardView';
 import { LiveChartView } from './views/LiveChartView';
 import { ReportView } from './views/ReportView';
 import { SweepView, type WorkbenchPreset } from './views/SweepView';
 import { TelegramAlertsView } from './views/TelegramAlertsView';
 import { WorkbenchView } from './views/WorkbenchView';
 
-type ActiveView = 'live' | 'telegram' | 'workbench' | 'sweep' | 'report' | 'history';
+type ActiveView = 'live' | 'telegram' | 'leaderboard' | 'workbench' | 'sweep' | 'report' | 'history';
+
+const VALID_VIEWS = new Set<ActiveView>([
+  'live',
+  'telegram',
+  'leaderboard',
+  'workbench',
+  'sweep',
+  'report',
+  'history',
+]);
+const STORAGE_VIEW_KEY = 'aulab:active_view';
+const STORAGE_RUN_KEY = 'aulab:selected_run_id';
+
+function resolveInitialView(): ActiveView {
+  const hash = window.location.hash.replace(/^#/, '') as ActiveView;
+  if (VALID_VIEWS.has(hash)) return hash;
+  try {
+    const saved = window.localStorage.getItem(STORAGE_VIEW_KEY) as ActiveView | null;
+    if (saved && VALID_VIEWS.has(saved)) return saved;
+  } catch {
+    // Ignore storage access restrictions.
+  }
+  return 'live';
+}
 
 export function App() {
-  const [view, setView] = useState<ActiveView>('workbench');
+  const [view, setView] = useState<ActiveView>(resolveInitialView);
   const [instruments, setInstruments] = useState<InstrumentSpec[]>([]);
   const [datasources, setDatasources] = useState<DataSourceMapping[]>([]);
   const [strategies, setStrategies] = useState<StrategySummary[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(STORAGE_RUN_KEY);
+    } catch {
+      return null;
+    }
+  });
   const [workbenchPreset, setWorkbenchPreset] = useState<WorkbenchPreset | null>(null);
+  const [livePreset, setLivePreset] = useState<LiveChartPreset | null>(null);
   const [backendState, setBackendState] = useState<string>('connecting...');
   const [tgActive, setTgActive] = useState<boolean>(false);
   const [isDark, setIsDark] = useState<boolean>(
     () => window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_VIEW_KEY, view);
+    } catch {
+      // Ignore storage access restrictions.
+    }
+    if (window.location.hash !== `#${view}`) {
+      window.history.replaceState(null, '', `#${view}`);
+    }
+  }, [view]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = window.location.hash.replace(/^#/, '') as ActiveView;
+      if (VALID_VIEWS.has(next)) setView(next);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    try {
+      if (selectedRunId) {
+        window.localStorage.setItem(STORAGE_RUN_KEY, selectedRunId);
+      }
+    } catch {
+      // Ignore storage access restrictions.
+    }
+  }, [selectedRunId]);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -94,6 +156,11 @@ export function App() {
     setView('workbench');
   }
 
+  function handleApplyToLive(preset: LiveChartPreset) {
+    setLivePreset(preset);
+    setView('live');
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -126,6 +193,14 @@ export function App() {
 
           <span className="nav-divider" aria-hidden="true" />
 
+          <button
+            type="button"
+            className="nav-btn"
+            aria-current={view === 'leaderboard' ? 'page' : undefined}
+            onClick={() => setView('leaderboard')}
+          >
+            策略排行榜
+          </button>
           <button
             type="button"
             className="nav-btn"
@@ -179,11 +254,22 @@ export function App() {
             datasources={datasources}
             strategies={strategies}
             isDark={isDark}
+            preset={livePreset}
+            onPresetConsumed={() => setLivePreset(null)}
             onOpenTelegram={() => setView('telegram')}
           />
         )}
         {view === 'telegram' && (
           <TelegramAlertsView datasources={datasources} strategies={strategies} />
+        )}
+        {view === 'leaderboard' && (
+          <LeaderboardView
+            instruments={instruments}
+            datasources={datasources}
+            onApplyToWorkbench={handleApplySweepPreset}
+            onApplyToLive={handleApplyToLive}
+            onOpenReport={openReport}
+          />
         )}
         {view === 'workbench' && (
           <WorkbenchView

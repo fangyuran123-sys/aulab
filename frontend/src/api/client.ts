@@ -1,10 +1,13 @@
 import type {
+  ArenaRequestPayload,
+  ArenaRunDetail,
   BacktestRunDetail,
   BacktestRunSummary,
   BacktestSubmitPayload,
   DataSourceMapping,
   DataSourcePreview,
   InstrumentSpec,
+  LeaderboardEntry,
   LiveChartRequestPayload,
   LiveChartResponse,
   MultiStartReport,
@@ -117,4 +120,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  getLeaderboard: () => apiFetch<LeaderboardEntry[]>('/api/leaderboard'),
+  submitArena: (payload: ArenaRequestPayload) =>
+    apiFetch<{ arena_id: string; status: string; total_candidates: number }>('/api/leaderboard/arena', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getLatestArena: () => apiFetch<ArenaRunDetail | null>('/api/leaderboard/arena/latest'),
+  getArenaDetail: (id: string) => apiFetch<ArenaRunDetail>(`/api/leaderboard/arena/${id}`),
 };

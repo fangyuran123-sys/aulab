@@ -564,3 +564,61 @@ class TelegramTestRequest(BaseModel):
     bot_token: str | None = None
     chat_id: str | None = None
     label: str | None = None
+
+
+class LeaderboardEntry(BaseModel):
+    """Unified ranked strategy+parameter entry from Arena, Backtest, or Sweep runs."""
+
+    entry_id: str
+    source_type: Literal["arena", "backtest", "sweep"]
+    label: str
+    run_id: str | None = None
+    sweep_id: str | None = None
+    strategy_id: str
+    strategy_name: str
+    instrument: InstrumentCode
+    datasource_id: str
+    contract_mode: Literal["continuous", "single"] = "single"
+    contract: str | None = None
+    roll_adjust: RollAdjustMethod = "backward_additive"
+    timeframe: str
+    start_time: datetime
+    end_time: datetime
+    params: dict[str, Any] = Field(default_factory=dict)
+    cost: TradingCostModel
+    metrics: PerformanceMetrics
+    multi_start: MultiStartReport | None = None
+    created_at: datetime | None = None
+
+
+class ArenaRequest(BaseModel):
+    """Request payload to benchmark all built-in + custom strategies on identical data & cost."""
+
+    instrument: InstrumentCode = "XAU"
+    datasource_id: str = "xau-market-1m"
+    contract_mode: Literal["continuous", "single"] = "single"
+    contract: str | None = "XAUUSD.OTC"
+    roll_adjust: RollAdjustMethod = "backward_additive"
+    timeframe_mode: Literal["auto", "5m", "15m", "1h", "1d"] = "auto"
+    start_time: datetime
+    end_time: datetime
+    multi_start_count: int = Field(default=6, ge=0, le=16)
+    warmup_bars: int = Field(default=250, ge=0, le=1000)
+    close_on_end: bool = True
+    cost_override: TradingCostModel | None = None
+
+
+class ArenaRunDetail(BaseModel):
+    """Status and ranked entries of a multi-strategy Arena benchmark run."""
+
+    id: str
+    status: RunStatus
+    instrument: InstrumentCode
+    datasource_id: str
+    config: ArenaRequest
+    progress_done: int = 0
+    progress_total: int = 0
+    entries: list[LeaderboardEntry] = Field(default_factory=list)
+    error_message: str | None = None
+    created_at: datetime | None = None
+    finished_at: datetime | None = None

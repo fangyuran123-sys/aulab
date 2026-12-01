@@ -16,7 +16,7 @@ trap cleanup INT TERM EXIT
 
 (
   cd "$ROOT_DIR/frontend"
-  npm run dev
+  npm run dev -- --host 0.0.0.0
 ) &
 
 wait

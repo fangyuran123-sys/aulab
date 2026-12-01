@@ -140,6 +140,22 @@ class TelegramAlertConfigRow(Base):
     )
 
 
+class ArenaRunRow(Base):
+    __tablename__ = "arena_runs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: uuid4().hex)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    instrument: Mapped[str] = mapped_column(String(16), nullable=False)
+    datasource_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    config_json: Mapped[str] = mapped_column(Text, nullable=False)
+    progress_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    progress_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    results_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class StateStore:
     """Thin wrapper managing the state SQLAlchemy engine and session factory."""
 

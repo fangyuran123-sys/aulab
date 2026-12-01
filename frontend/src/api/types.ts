@@ -449,3 +449,61 @@ export interface TelegramConfigView {
   last_sent_at?: string | null;
   last_error?: string | null;
 }
+
+export interface LeaderboardEntry {
+  entry_id: string;
+  source_type: 'arena' | 'backtest' | 'sweep';
+  label: string;
+  run_id?: string | null;
+  sweep_id?: string | null;
+  strategy_id: string;
+  strategy_name: string;
+  instrument: InstrumentCode;
+  datasource_id: string;
+  contract_mode: 'continuous' | 'single';
+  contract?: string | null;
+  roll_adjust: RollAdjustMethod;
+  timeframe: string;
+  start_time: string;
+  end_time: string;
+  params: Record<string, number | boolean | string>;
+  cost: TradingCostModel;
+  metrics: PerformanceMetrics;
+  multi_start?: MultiStartReport | null;
+  created_at?: string | null;
+}
+
+export interface ArenaRequestPayload {
+  instrument: InstrumentCode;
+  datasource_id: string;
+  contract_mode: 'continuous' | 'single';
+  contract?: string | null;
+  roll_adjust: RollAdjustMethod;
+  timeframe_mode: 'auto' | '5m' | '15m' | '1h' | '1d';
+  start_time: string;
+  end_time: string;
+  multi_start_count: number;
+  warmup_bars: number;
+  close_on_end: boolean;
+  cost_override?: TradingCostModel | null;
+}
+
+export interface ArenaRunDetail {
+  id: string;
+  status: RunStatus;
+  instrument: InstrumentCode;
+  datasource_id: string;
+  config: ArenaRequestPayload;
+  progress_done: number;
+  progress_total: number;
+  entries: LeaderboardEntry[];
+  error_message?: string | null;
+  created_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface LiveChartPreset {
+  strategy_id: string;
+  timeframe: '1m' | '5m' | '15m' | '1h';
+  params: Record<string, number | boolean | string>;
+}

@@ -18,6 +18,7 @@ from aulab.config import Settings
 from aulab.data.session import validate_timeframe_order
 from aulab.db.market_pg import inspect_columns, inspect_tables, load_bars_df, preview_datasource
 from aulab.db.state import (
+    ArenaRunRow,
     BacktestRunRow,
     DataSourceConfigRow,
     StateStore,
@@ -27,19 +28,26 @@ from aulab.db.state import (
 )
 from aulab.domain import (
     INSTRUMENT_PRESETS,
+    ArenaRequest,
+    ArenaRunDetail,
     BacktestRequest,
     DataSourceMapping,
+    LeaderboardEntry,
     LiveChartRequest,
     LiveChartResponse,
+    MultiStartReport,
     MultiStartRequest,
     ParamSpec,
+    PerformanceMetrics,
     StrategySummary,
     SweepRequest,
     TelegramConfigUpdate,
     TelegramConfigView,
     TelegramTestRequest,
     TelegramWatchTarget,
+    TradingCostModel,
 )
+from aulab.engine.arena import build_arena_candidates
 from aulab.engine.live_signal import build_live_chart_snapshot
 from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
 from aulab.engine.sweep import expand_param_combinations
@@ -1030,3 +1038,286 @@ async def test_telegram_push(body: TelegramTestRequest, request: Request) -> dic
         return {"ok": True}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# --- Strategy + Parameter Leaderboard & Arena -------------------------------
+
+
+def _arena_row_to_detail(row: ArenaRunRow) -> ArenaRunDetail:
+    cfg = ArenaRequest(**json.loads(row.config_json))
+    raw_entries = json.loads(row.results_json) if row.results_json else []
+    entries = [LeaderboardEntry(**item) for item in raw_entries]
+    return ArenaRunDetail(
+        id=row.id,
+        status=row.status,  # type: ignore[arg-type]
+        instrument=row.instrument,  # type: ignore[arg-type]
+        datasource_id=row.datasource_id,
+        config=cfg,
+        progress_done=row.progress_done,
+        progress_total=row.progress_total,
+        entries=entries,
+        error_message=row.error_message,
+        created_at=row.created_at,
+        finished_at=row.finished_at,
+    )
+
+
+async def _execute_arena_task(
+    arena_id: str,
+    job_payload: dict[str, Any],
+    store: StateStore,
+    timeout_sec: int,
+) -> None:
+    with store.session() as db:
+        row = db.get(ArenaRunRow, arena_id)
+        if not row or row.status == "cancelled":
+            return
+        row.status = "running"
+        db.commit()
+
+    def _on_progress(done: int, total: int) -> None:
+        with store.session() as db:
+            row = db.get(ArenaRunRow, arena_id)
+            if row:
+                row.progress_done = done
+                row.progress_total = total
+                db.commit()
+
+    try:
+        output = await run_job_in_subprocess(
+            arena_id, job_payload, max(timeout_sec, 300), on_progress=_on_progress
+        )
+        with store.session() as db:
+            row = db.get(ArenaRunRow, arena_id)
+            if not row or row.status == "cancelled":
+                return
+            row.status = "succeeded"
+            row.progress_done = row.progress_total
+            row.results_json = json.dumps(output["entries"])
+            row.finished_at = datetime.now(UTC)
+            db.commit()
+    except asyncio.CancelledError:
+        with store.session() as db:
+            row = db.get(ArenaRunRow, arena_id)
+            if row:
+                row.status = "cancelled"
+                row.finished_at = datetime.now(UTC)
+                db.commit()
+    except Exception as exc:
+        with store.session() as db:
+            row = db.get(ArenaRunRow, arena_id)
+            if row and row.status != "cancelled":
+                row.status = "failed"
+                row.error_message = str(exc)
+                row.finished_at = datetime.now(UTC)
+                db.commit()
+
+
+@router.get("/leaderboard", response_model=list[LeaderboardEntry])
+def get_leaderboard(
+    request: Request,
+    instrument: str | None = None,
+    source_type: str | None = None,
+    min_trades: int = 0,
+) -> list[LeaderboardEntry]:
+    """Aggregate ranked strategy+parameter outcomes from Arena, Backtest, and Sweep runs."""
+    entries: list[LeaderboardEntry] = []
+    with _store(request).session() as db:
+        latest_arena = (
+            db.query(ArenaRunRow)
+            .filter(ArenaRunRow.status == "succeeded")
+            .order_by(ArenaRunRow.created_at.desc())
+            .first()
+        )
+        if latest_arena and latest_arena.results_json:
+            for item in json.loads(latest_arena.results_json):
+                entry = LeaderboardEntry(**item)
+                entry.created_at = latest_arena.finished_at or latest_arena.created_at
+                entries.append(entry)
+
+        bt_rows = (
+            db.query(BacktestRunRow)
+            .filter(BacktestRunRow.status == "succeeded", BacktestRunRow.result_json.is_not(None))
+            .order_by(BacktestRunRow.created_at.desc())
+            .limit(60)
+            .all()
+        )
+        for r in bt_rows:
+            parsed = json.loads(r.result_json or "{}")
+            if "metrics" not in parsed:
+                continue
+            entries.append(
+                LeaderboardEntry(
+                    entry_id=f"bt_{r.id}",
+                    source_type="backtest",
+                    label=r.strategy_name,
+                    run_id=r.id,
+                    strategy_id=r.strategy_id,
+                    strategy_name=r.strategy_name,
+                    instrument=r.instrument,  # type: ignore[arg-type]
+                    datasource_id=r.datasource_id,
+                    contract_mode=r.contract_mode,  # type: ignore[arg-type]
+                    contract=r.contract,
+                    roll_adjust=r.roll_adjust,  # type: ignore[arg-type]
+                    timeframe=r.timeframe,
+                    start_time=r.start_time,
+                    end_time=r.end_time,
+                    params=json.loads(r.params_json or "{}"),
+                    cost=TradingCostModel(**json.loads(r.cost_json)),
+                    metrics=PerformanceMetrics(**parsed["metrics"]),
+                    multi_start=(
+                        MultiStartReport(**parsed["multi_start"])
+                        if parsed.get("multi_start")
+                        else None
+                    ),
+                    created_at=r.finished_at or r.created_at,
+                )
+            )
+
+        sweep_rows = (
+            db.query(SweepRunRow)
+            .filter(SweepRunRow.status == "succeeded", SweepRunRow.results_json.is_not(None))
+            .order_by(SweepRunRow.created_at.desc())
+            .limit(20)
+            .all()
+        )
+        for sr in sweep_rows:
+            cfg = json.loads(sr.config_json)
+            res = json.loads(sr.results_json or "{}")
+            trials = [t for t in res.get("trials", []) if t.get("passed_min_trades")]
+            if not trials:
+                trials = res.get("trials", [])
+            preset_cost = INSTRUMENT_PRESETS[sr.instrument].default_cost  # type: ignore[index]
+            cost = (
+                TradingCostModel(**cfg["cost_override"])
+                if cfg.get("cost_override")
+                else preset_cost
+            )
+            for t in trials[:3]:
+                # Use OOS metrics if available? Keep IS metrics as main metrics and note Top rank.
+                entries.append(
+                    LeaderboardEntry(
+                        entry_id=f"sw_{sr.id}_{t['trial_index']}",
+                        source_type="sweep",
+                        label=f"{sr.strategy_name} (寻优Top)",
+                        sweep_id=sr.id,
+                        strategy_id=sr.strategy_id,
+                        strategy_name=sr.strategy_name,
+                        instrument=sr.instrument,  # type: ignore[arg-type]
+                        datasource_id=sr.datasource_id,
+                        contract_mode=cfg.get("contract_mode", "single"),
+                        contract=cfg.get("contract"),
+                        roll_adjust=cfg.get("roll_adjust", "backward_additive"),
+                        timeframe=sr.timeframe,
+                        start_time=datetime.fromisoformat(cfg["start_time"]),
+                        end_time=datetime.fromisoformat(cfg["end_time"]),
+                        params=t.get("params", {}),
+                        cost=cost,
+                        metrics=PerformanceMetrics(**t["is_metrics"]),
+                        multi_start=(
+                            MultiStartReport(**t["multi_start"])
+                            if t.get("multi_start")
+                            else None
+                        ),
+                        created_at=sr.finished_at or sr.created_at,
+                    )
+                )
+
+    if instrument is not None:
+        entries = [e for e in entries if e.instrument == instrument]
+    if source_type is not None:
+        entries = [e for e in entries if e.source_type == source_type]
+    if min_trades > 0:
+        entries = [e for e in entries if e.metrics.total_trades >= min_trades]
+
+    entries.sort(
+        key=lambda e: (
+            e.metrics.sharpe_ratio if e.metrics.sharpe_ratio is not None else -1e9,
+            e.metrics.total_return_pct,
+        ),
+        reverse=True,
+    )
+    return entries
+
+
+@router.post("/leaderboard/arena")
+def submit_arena(
+    payload: ArenaRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+) -> dict[str, Any]:
+    """Launch an async multi-strategy Arena benchmark across all built-in + custom strategies."""
+    store = _store(request)
+    settings = _settings(request)
+    with store.session() as db:
+        ds_row = db.get(DataSourceConfigRow, payload.datasource_id)
+        if not ds_row:
+            raise HTTPException(status_code=404, detail="Datasource not found")
+        ds_mapping = _row_to_mapping(ds_row)
+        drafts = [
+            {"id": d.id, "name": d.name, "default_timeframe": d.default_timeframe, "code": d.code}
+            for d in db.query(StrategyDraftRow).all()
+        ]
+
+    if payload.timeframe_mode != "auto":
+        try:
+            validate_timeframe_order(ds_mapping.source_timeframe, payload.timeframe_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    candidates = build_arena_candidates(drafts)
+    cost = payload.cost_override or INSTRUMENT_PRESETS[payload.instrument].default_cost
+    arena_id = uuid4().hex
+
+    with store.session() as db:
+        row = ArenaRunRow(
+            id=arena_id,
+            status="pending",
+            instrument=payload.instrument,
+            datasource_id=payload.datasource_id,
+            config_json=payload.model_dump_json(),
+            progress_done=0,
+            progress_total=len(candidates),
+        )
+        db.add(row)
+        db.commit()
+
+    job_payload = {
+        "mode": "arena",
+        "default_pg_dsn": settings.market_pg_dsn,
+        "datasource": ds_mapping.model_dump(mode="json"),
+        "cost": cost.model_dump(mode="json"),
+        "instrument": payload.instrument,
+        "contract_mode": payload.contract_mode,
+        "contract": payload.contract,
+        "roll_adjust": payload.roll_adjust,
+        "timeframe_mode": payload.timeframe_mode,
+        "start_time": payload.start_time.isoformat(),
+        "end_time": payload.end_time.isoformat(),
+        "warmup_bars": payload.warmup_bars,
+        "multi_start_count": payload.multi_start_count,
+        "close_on_end": payload.close_on_end,
+        "candidates": candidates,
+    }
+    background_tasks.add_task(
+        _execute_arena_task, arena_id, job_payload, store, settings.backtest_timeout_sec
+    )
+    return {"arena_id": arena_id, "status": "pending", "total_candidates": len(candidates)}
+
+
+@router.get("/leaderboard/arena/latest", response_model=ArenaRunDetail | None)
+def get_latest_arena(request: Request) -> ArenaRunDetail | None:
+    """Fetch the most recent Arena benchmark run (if any)."""
+    with _store(request).session() as db:
+        row = db.query(ArenaRunRow).order_by(ArenaRunRow.created_at.desc()).first()
+        return _arena_row_to_detail(row) if row else None
+
+
+@router.get("/leaderboard/arena/{arena_id}", response_model=ArenaRunDetail)
+def get_arena_detail(arena_id: str, request: Request) -> ArenaRunDetail:
+    """Fetch status and ranked results for a specific Arena benchmark run."""
+    with _store(request).session() as db:
+        row = db.get(ArenaRunRow, arena_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Arena run not found")
+        return _arena_row_to_detail(row)

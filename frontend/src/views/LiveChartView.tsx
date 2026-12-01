@@ -11,6 +11,7 @@ import {
 import { api } from '../api/client';
 import type {
   DataSourceMapping,
+  LiveChartPreset,
   LiveChartResponse,
   LiveSignalEvent,
   StrategySummary,
@@ -20,6 +21,8 @@ interface Props {
   datasources: DataSourceMapping[];
   strategies: StrategySummary[];
   isDark: boolean;
+  preset?: LiveChartPreset | null;
+  onPresetConsumed?: () => void;
   onOpenTelegram?: () => void;
 }
 
@@ -135,7 +138,14 @@ function formatCountdown(msRemaining: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function LiveChartView({ datasources, strategies, isDark, onOpenTelegram }: Props) {
+export function LiveChartView({
+  datasources,
+  strategies,
+  isDark,
+  preset,
+  onPresetConsumed,
+  onOpenTelegram,
+}: Props) {
   const xauSources = useMemo(() => datasources.filter((d) => d.instrument === 'XAU'), [datasources]);
   const defaultDsId = useMemo(
     () => (xauSources.find((d) => d.source_timeframe === '1m') ?? xauSources[0])?.id ?? '',
@@ -199,6 +209,14 @@ export function LiveChartView({ datasources, strategies, isDark, onOpenTelegram 
       setDatasourceId(defaultDsId);
     }
   }, [datasourceId, defaultDsId]);
+
+  useEffect(() => {
+    if (!preset) return;
+    setStrategyId(preset.strategy_id);
+    setTimeframe(preset.timeframe);
+    setParams(preset.params);
+    onPresetConsumed?.();
+  }, [preset, onPresetConsumed]);
 
   useEffect(() => {
     void (async () => {
