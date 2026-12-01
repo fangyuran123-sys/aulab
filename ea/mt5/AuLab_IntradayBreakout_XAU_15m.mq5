@@ -9,9 +9,8 @@
 
 #include <Trade/Trade.mqh>
 
-//--- Input parameters (1:1 AuLab champion preset)
+//--- Input parameters (1:1 AuLab champion preset, Netting单EA模式)
 input double          InpLots                  = 0.04;         // 固定下单手数
-input ulong           InpMagic                 = 202611301;    // EA 魔术号 (请勿与其他EA重复)
 input ENUM_TIMEFRAMES InpTimeframe             = PERIOD_M15;   // 策略周期 (默认 M15)
 input int             InpLookback              = 12;           // 突破回看根数
 input int             InpMaxTradesPerDay       = 1;            // 每个交易日最多开仓次数
@@ -26,7 +25,6 @@ input int             InpCloseBeforeMin        = 15;           // 美东17:00前
 input bool            InpBrokerHardStop        = false;        // false=按K线收盘价止损(与回测一致); true=同步服务器硬止损
 input int             InpMaxSpreadPoints       = 80;           // 实盘最大允许点差 (Points, 0=不限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
-input bool            InpAllowNettingExclusive = false;        // Netting净额账户需单独运行才可设为true
 
 //--- Global state
 CTrade                  g_trade;
@@ -54,8 +52,8 @@ datetime                g_atrLastBar     = 0;
 string GvKey(const string suffix)
 {
    string env = MQLInfoInteger(MQL_TESTER) ? "Test" : "Live";
-   return StringFormat("AuLab_%s_%I64d_%s_%I64u_%s",
-                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, InpMagic, suffix);
+   return StringFormat("AuLab_%s_%I64d_%s_Breakout_%s",
+                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, suffix);
 }
 
 void SaveState()
@@ -98,24 +96,6 @@ bool ResolveFillingMode(const string sym, ENUM_ORDER_TYPE_FILLING &modeOut)
    if((filling & SYMBOL_FILLING_FOK) != 0) { modeOut = ORDER_FILLING_FOK; return true; }
    if((filling & SYMBOL_FILLING_IOC) != 0) { modeOut = ORDER_FILLING_IOC; return true; }
    if(execMode == SYMBOL_TRADE_EXECUTION_EXCHANGE) { modeOut = ORDER_FILLING_RETURN; return true; }
-   return false;
-}
-
-bool IsNettingAccount()
-{
-   return ((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
-}
-
-bool HasForeignSymbolPosition()
-{
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
-      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
-         (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
-         return true;
-   }
    return false;
 }
 
@@ -254,7 +234,6 @@ bool RecoverTradesToday(const long todayId, int &countOut)
       ulong dt = HistoryDealGetTicket(i);
       if(dt == 0) continue;
       if(HistoryDealGetString(dt, DEAL_SYMBOL) != _Symbol) continue;
-      if((ulong)HistoryDealGetInteger(dt, DEAL_MAGIC) != InpMagic) continue;
       if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(dt, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
       if(CalcTradingDayId((datetime)HistoryDealGetInteger(dt, DEAL_TIME)) != todayId) continue;
 
@@ -277,7 +256,6 @@ int GetEaPosition(double &avgEntry, datetime &earliestOpen, ulong &posIdent)
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
 
       double vol = PositionGetDouble(POSITION_VOLUME);
       double px  = PositionGetDouble(POSITION_PRICE_OPEN);
@@ -300,7 +278,6 @@ bool CloseAllEaPositions(const string reason)
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
       if(!g_trade.PositionClose(ticket))
          PrintFormat("[AuLab Breakout] Close failed #%I64u: %u (%s)", ticket, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
       else
@@ -330,7 +307,7 @@ bool ValidateAndCheckOrder(const ENUM_ORDER_TYPE otype, const int dir, const dou
    ZeroMemory(req); ZeroMemory(res);
    req.action = TRADE_ACTION_DEAL; req.symbol = _Symbol; req.volume = InpLots; req.type = otype;
    req.price = (otype == ORDER_TYPE_BUY) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   req.sl = validSl; req.deviation = InpSlippagePoints; req.magic = InpMagic;
+   req.sl = validSl; req.deviation = InpSlippagePoints;
    req.comment = tag; req.type_filling = g_fillingMode;
    if(!OrderCheck(req, res))
    {
@@ -358,7 +335,7 @@ void SyncHardStop(const int dir, const double rawSl)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !PositionSelectByTicket(t)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol || (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
       double curSL = PositionGetDouble(POSITION_SL), curTP = PositionGetDouble(POSITION_TP);
       if(freezeDist > 0 && curSL > 0 && MathAbs(refPx - curSL) <= freezeDist) continue;
       if(MathAbs(curSL - sl) <= pt * 2.0) continue;
@@ -381,12 +358,9 @@ int OnInit()
    { Alert("[AuLab Breakout] 参数无效：回看根数、每日次数与ATR倍数必须大于 0。"); return INIT_PARAMETERS_INCORRECT; }
    if(!ValidateFixedLots(InpLots))
    { Alert(StringFormat("[AuLab Breakout] %s 不支持固定 %.2f 手", _Symbol, InpLots)); return INIT_PARAMETERS_INCORRECT; }
-   if(IsNettingAccount() && !InpAllowNettingExclusive)
-   { Alert("[AuLab Breakout] Netting账户多EA共存会互相抵消，请用Hedging账户或单独运行并设InpAllowNettingExclusive=true。"); return INIT_FAILED; }
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
       return INIT_FAILED;
 
-   g_trade.SetExpertMagicNumber(InpMagic);
    g_trade.SetDeviationInPoints(InpSlippagePoints);
    g_trade.SetTypeFilling(g_fillingMode);
 
@@ -422,8 +396,8 @@ int OnInit()
    g_lastBarTime = curClosed1;
    g_initialized = true;
    SaveState();
-   PrintFormat("[AuLab Breakout v2.0] Ready %s %s | Lots=%.2f | Today=%d/%d | Magic=%I64u",
-               _Symbol, EnumToString(InpTimeframe), InpLots, g_tradesToday, InpMaxTradesPerDay, InpMagic);
+   PrintFormat("[AuLab Breakout v2.0] Ready %s %s | Lots=%.2f | Today=%d/%d (Netting单EA)",
+               _Symbol, EnumToString(InpTimeframe), InpLots, g_tradesToday, InpMaxTradesPerDay);
    return INIT_SUCCEEDED;
 }
 
@@ -436,9 +410,6 @@ void OnDeinit(const int reason)
 void OnTick()
 {
    if(!g_initialized) return;
-
-   if(IsNettingAccount() && HasForeignSymbolPosition())
-   { Comment("AuLab 日内突破 | 警告: 检测到Netting账户其他EA持仓，已暂停"); return; }
 
    if(g_pendingExit)
    {

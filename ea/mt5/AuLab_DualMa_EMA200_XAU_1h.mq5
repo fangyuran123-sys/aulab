@@ -9,9 +9,8 @@
 
 #include <Trade/Trade.mqh>
 
-//--- Input parameters (1:1 AuLab tuned Arena preset)
+//--- Input parameters (1:1 AuLab tuned Arena preset, Netting单EA模式)
 input double          InpLots                  = 0.04;         // 固定下单手数
-input ulong           InpMagic                 = 202611302;    // EA 魔术号 (请勿与其他EA重复)
 input ENUM_TIMEFRAMES InpTimeframe             = PERIOD_H1;    // 策略周期 (默认 H1)
 input int             InpFastPeriod            = 10;           // 快线 EMA 周期
 input int             InpSlowPeriod            = 40;           // 慢线 EMA 周期
@@ -24,7 +23,6 @@ input double          InpBreakevenAtr          = 1.5;          // 保本触发 A
 input bool            InpBrokerHardStop        = false;        // false=按K线收盘触发吊灯(与回测一致); true=同步服务器硬止损
 input int             InpMaxSpreadPoints       = 80;           // 实盘最大允许点差 (Points, 0=不限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
-input bool            InpAllowNettingExclusive = false;        // Netting净额账户需单独运行才可设为true
 
 //--- Global state
 CTrade                  g_trade;
@@ -57,8 +55,8 @@ int                     g_lastCross      = 0;
 string GvKey(const string suffix)
 {
    string env = MQLInfoInteger(MQL_TESTER) ? "Test" : "Live";
-   return StringFormat("AuLab_%s_%I64d_%s_%I64u_%s",
-                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, InpMagic, suffix);
+   return StringFormat("AuLab_%s_%I64d_%s_EMA200_%s",
+                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, suffix);
 }
 
 void SaveState()
@@ -101,24 +99,6 @@ bool ResolveFillingMode(const string sym, ENUM_ORDER_TYPE_FILLING &modeOut)
    if((filling & SYMBOL_FILLING_FOK) != 0) { modeOut = ORDER_FILLING_FOK; return true; }
    if((filling & SYMBOL_FILLING_IOC) != 0) { modeOut = ORDER_FILLING_IOC; return true; }
    if(execMode == SYMBOL_TRADE_EXECUTION_EXCHANGE) { modeOut = ORDER_FILLING_RETURN; return true; }
-   return false;
-}
-
-bool IsNettingAccount()
-{
-   return ((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
-}
-
-bool HasForeignSymbolPosition()
-{
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
-      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
-         (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
-         return true;
-   }
    return false;
 }
 
@@ -230,7 +210,6 @@ int GetEaPosition(double &avgEntry, datetime &earliestOpen, ulong &posIdent)
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
 
       double vol = PositionGetDouble(POSITION_VOLUME);
       double px  = PositionGetDouble(POSITION_PRICE_OPEN);
@@ -253,7 +232,6 @@ bool CloseAllEaPositions(const string reason)
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
       if(!g_trade.PositionClose(ticket))
          PrintFormat("[AuLab EMA200] Close failed #%I64u: %u (%s)", ticket, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
       else
@@ -283,7 +261,7 @@ bool ValidateAndCheckOrder(const ENUM_ORDER_TYPE otype, const int dir, const dou
    ZeroMemory(req); ZeroMemory(res);
    req.action = TRADE_ACTION_DEAL; req.symbol = _Symbol; req.volume = InpLots; req.type = otype;
    req.price = (otype == ORDER_TYPE_BUY) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   req.sl = validSl; req.deviation = InpSlippagePoints; req.magic = InpMagic;
+   req.sl = validSl; req.deviation = InpSlippagePoints;
    req.comment = tag; req.type_filling = g_fillingMode;
    if(!OrderCheck(req, res))
    {
@@ -311,7 +289,7 @@ void SyncHardStop(const int dir, const double rawSl)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !PositionSelectByTicket(t)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol || (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
       double curSL = PositionGetDouble(POSITION_SL), curTP = PositionGetDouble(POSITION_TP);
       if(freezeDist > 0 && curSL > 0 && MathAbs(refPx - curSL) <= freezeDist) continue;
       if(MathAbs(curSL - sl) <= pt * 2.0) continue;
@@ -370,12 +348,9 @@ int OnInit()
    { Alert("[AuLab EMA200] 参数无效：周期与吊灯倍数必须为正数。"); return INIT_PARAMETERS_INCORRECT; }
    if(!ValidateFixedLots(InpLots))
    { Alert(StringFormat("[AuLab EMA200] %s 不支持固定 %.2f 手", _Symbol, InpLots)); return INIT_PARAMETERS_INCORRECT; }
-   if(IsNettingAccount() && !InpAllowNettingExclusive)
-   { Alert("[AuLab EMA200] Netting账户多EA共存会互相抵消，请用Hedging账户或单独运行并设InpAllowNettingExclusive=true。"); return INIT_FAILED; }
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
       return INIT_FAILED;
 
-   g_trade.SetExpertMagicNumber(InpMagic);
    g_trade.SetDeviationInPoints(InpSlippagePoints);
    g_trade.SetTypeFilling(g_fillingMode);
 
@@ -403,8 +378,8 @@ int OnInit()
    g_lastBarTime = iTime(_Symbol, InpTimeframe, 1);
    g_initialized = true;
    SaveState();
-   PrintFormat("[AuLab EMA200 v2.0] Ready %s %s | EMA(%d/%d/%d) | Lots=%.2f | Magic=%I64u",
-               _Symbol, EnumToString(InpTimeframe), InpFastPeriod, InpSlowPeriod, InpEmaFilterPeriod, InpLots, InpMagic);
+   PrintFormat("[AuLab EMA200 v2.0] Ready %s %s | EMA(%d/%d/%d) | Lots=%.2f (Netting单EA)",
+               _Symbol, EnumToString(InpTimeframe), InpFastPeriod, InpSlowPeriod, InpEmaFilterPeriod, InpLots);
    return INIT_SUCCEEDED;
 }
 
@@ -417,9 +392,6 @@ void OnDeinit(const int reason)
 void OnTick()
 {
    if(!g_initialized) return;
-
-   if(IsNettingAccount() && HasForeignSymbolPosition())
-   { Comment("AuLab EMA200 | 警告: 检测到Netting账户其他EA持仓，已暂停"); return; }
 
    if(g_pendingExit)
    {
