@@ -88,6 +88,37 @@ def test_live_chart_overlays_and_forming_bar_isolation() -> None:
     )
     assert [ov.name for ov in res3.overlays] == ["布林上轨", "布林中轨", "布林下轨", "EMA(120)"]
 
+    keltner_code = _builtin_to_summary("builtin_keltner_breakout").code
+    res_full = build_live_chart_snapshot(
+        raw_df=df,
+        strategy_code=keltner_code,
+        instrument="XAU",
+        contract="XAUUSD.OTC",
+        timeframe="15m",
+        source_timeframe="15m",
+        user_params={"period": 10, "atr_period": 10, "channel_mult": 1.2, "stop_mult": 5.5},
+        now_utc=mid_bar_now,
+    )
+    assert [ov.name for ov in res_full.overlays] == ["Keltner上轨(10)", "Keltner中线(10)", "Keltner下轨(10)"]
+    assert abs(res_full.suggested_sl_distance - round(res_full.atr_value * 5.5, 2)) <= 0.05
+    assert len(res_full.signals) > 0
+
+    # Setting trade_start_time after the last closed bar keeps indicators warmed up while starting FLAT.
+    res_flat = build_live_chart_snapshot(
+        raw_df=df,
+        strategy_code=keltner_code,
+        instrument="XAU",
+        contract="XAUUSD.OTC",
+        timeframe="15m",
+        source_timeframe="15m",
+        user_params={"period": 10, "atr_period": 10, "channel_mult": 1.2, "stop_mult": 5.5},
+        now_utc=mid_bar_now,
+        trade_start_time=mid_bar_now,
+    )
+    assert res_flat.position_state == "FLAT"
+    assert res_flat.signals == []
+    assert len(res_flat.overlays[0].points) == len(res_full.overlays[0].points)
+
 
 def test_api_live_chart_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     df = _synthetic_xau_15m_df(240, spike_last_bar=False)

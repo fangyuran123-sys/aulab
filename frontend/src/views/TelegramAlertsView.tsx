@@ -19,6 +19,34 @@ const PRESET_TEMPLATES: Array<{
   params: Record<string, number | boolean | string>;
 }> = [
   {
+    name: 'Keltner 通道主力 (1h)',
+    strategy_id: 'builtin_keltner_breakout',
+    timeframe: '1h',
+    params: {
+      period: 20,
+      atr_period: 15,
+      channel_mult: 2.75,
+      stop_mult: 5.5,
+      reentry_bars: 10,
+      lots: 1,
+      risk_pct: 0.0,
+    },
+  },
+  {
+    name: 'RSRS 多空择时 (1h)',
+    strategy_id: 'builtin_rsrs_timing',
+    timeframe: '1h',
+    params: {
+      period: 18,
+      history: 200,
+      threshold: 0.55,
+      atr_period: 14,
+      atr_stop_mult: 4.5,
+      lots: 1,
+      risk_pct: 0.0,
+    },
+  },
+  {
     name: '日内突破 + ATR风控 (15m)',
     strategy_id: 'builtin_intraday_breakout_atr',
     timeframe: '15m',
@@ -67,6 +95,20 @@ const PRESET_TEMPLATES: Array<{
     },
   },
 ];
+
+function isoToBeijingInput(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+  return bj.toISOString().slice(0, 16);
+}
+
+function beijingInputToIso(val: string): string | null {
+  if (!val) return null;
+  const d = new Date(`${val}:00+08:00`);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
 
 function makeRuleId(): string {
   return Math.random().toString(36).slice(2, 10);
@@ -522,6 +564,38 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
                           value={rule.contract}
                           onChange={(e) => updateRule(rule.id, { contract: e.target.value })}
                         />
+                      </label>
+                      <label>
+                        <span>空仓起始时间 (北京时间，无旧仓)</span>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          <input
+                            type="datetime-local"
+                            value={isoToBeijingInput(rule.trade_start_time)}
+                            onChange={(e) =>
+                              updateRule(rule.id, {
+                                trade_start_time: beijingInputToIso(e.target.value),
+                              })
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              updateRule(rule.id, { trade_start_time: new Date().toISOString() })
+                            }
+                          >
+                            此刻
+                          </button>
+                          {rule.trade_start_time && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => updateRule(rule.id, { trade_start_time: null })}
+                            >
+                              清除
+                            </button>
+                          )}
+                        </div>
                       </label>
                       {strat.params.map((spec) => (
                         <label key={spec.name}>

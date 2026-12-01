@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from aulab.data.session import TIMEFRAME_MINUTES, ensure_utc, resample_bars
@@ -44,6 +45,55 @@ def _wilder_rsi(close: pd.Series, period: int) -> pd.Series:
     rs = avg_gain / avg_loss.replace(0.0, float("nan"))
     rsi = 100.0 - (100.0 / (1.0 + rs))
     return rsi.fillna(50.0)
+
+
+def _latest_rsrs_score(ordered: pd.DataFrame, period: int, history: int) -> tuple[float, float] | None:
+    """Compute the latest RSRS right-skew volatility-damped score and R^2 matching RsrsRegression."""
+    need = period + history + 1
+    if len(ordered) < need:
+        return None
+    sub = ordered.iloc[-need:].reset_index(drop=True)
+    lows = sub["low"].to_numpy(dtype=float)
+    highs = sub["high"].to_numpy(dtype=float)
+    closes = sub["close"].to_numpy(dtype=float)
+    vols = sub["volume"].to_numpy(dtype=float)
+
+    betas = np.full(history, np.nan)
+    volatilities = np.full(history, np.nan)
+    last_r2 = 0.0
+    for h in range(history):
+        end = period + h + 1
+        lo = lows[end - period : end]
+        hi = highs[end - period : end]
+        vo = vols[end - period : end]
+        w = np.where(np.isfinite(vo) & (vo > 0), vo, 0.0)
+        if np.count_nonzero(w) < 2 or np.ptp(lo[w > 0]) == 0:
+            w = np.ones(period)
+        x = lo - np.average(lo, weights=w)
+        y = hi - np.average(hi, weights=w)
+        xx = float(np.dot(w, x * x))
+        yy = float(np.dot(w, y * y))
+        xy = float(np.dot(w, x * y))
+        betas[h] = xy / xx if xx and np.ptp(lo) else float("nan")
+        last_r2 = min(1.0, xy * xy / (xx * yy)) if xx and yy else 0.0
+        cl = closes[end - period - 1 : end]
+        volatilities[h] = float(np.std(np.diff(cl) / cl[:-1])) if np.all(cl[:-1] != 0) else float("nan")
+
+    if not (np.isfinite(betas[-1]) and np.isfinite(volatilities[-1])):
+        return None
+    valid = np.isfinite(betas) & np.isfinite(volatilities)
+    if np.count_nonzero(valid) < max(3, history // 2):
+        return None
+    vb, vv = betas[valid], volatilities[valid]
+    sigma = float(vb.std())
+    if sigma <= 1e-12:
+        return None
+    z = (float(betas[-1]) - float(vb.mean())) / sigma
+    rank = (
+        np.count_nonzero(vv < volatilities[-1]) + (np.count_nonzero(vv == volatilities[-1]) + 1) / 2
+    ) / len(vv)
+    score = z * float(betas[-1]) * (last_r2 ** (2.0 * rank))
+    return float(score), float(last_r2)
 
 
 def _series_to_points(ts_unix: pd.Series, values: pd.Series, min_time: int) -> list[LiveOverlayPoint]:
@@ -181,6 +231,47 @@ def _extract_overlays_and_hints(
                 elif allow_short and last_px >= top_v and rsi_v >= rsi_ob:
                     forming_hint = "盘中触及布林上轨且 RSI 超买，等待收盘确认做空"
 
+    elif strategy_id == "builtin_keltner_breakout":
+        period = int(params.get("period", 20))
+        ch_mult = float(params.get("channel_mult", 2.75))
+        sl_mult = float(params.get("stop_mult", 5.5))
+        mid = close.rolling(period).mean()
+        upper = mid + ch_mult * atr_series
+        lower = mid - ch_mult * atr_series
+        overlays.extend(
+            [
+                LiveOverlaySeries(name=f"Keltner上轨({period})", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, upper, min_time)),
+                LiveOverlaySeries(name=f"Keltner中线({period})", color="#f59e0b", points=_series_to_points(ts_unix, mid, min_time)),
+                LiveOverlaySeries(name=f"Keltner下轨({period})", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, lower, min_time)),
+            ]
+        )
+        up_v = float(upper.iloc[-1]) if pd.notna(upper.iloc[-1]) else None
+        lo_v = float(lower.iloc[-1]) if pd.notna(lower.iloc[-1]) else None
+        mid_v = float(mid.iloc[-1]) if pd.notna(mid.iloc[-1]) else None
+        if up_v is not None and lo_v is not None and mid_v is not None:
+            hints.append(f"上/中/下轨: {up_v:.2f} / {mid_v:.2f} / {lo_v:.2f}")
+            if is_forming_bar and last_px > up_v:
+                forming_hint = f"盘中突破 Keltner 上轨 {up_v:.2f}，等待收盘确认做多"
+            elif is_forming_bar and last_px < lo_v:
+                forming_hint = f"盘中跌破 Keltner 下轨 {lo_v:.2f}，等待收盘确认做空"
+
+    elif strategy_id == "builtin_rsrs_timing":
+        period = int(params.get("period", 18))
+        history = int(params.get("history", 200))
+        threshold = float(params.get("threshold", 0.55))
+        stop_mult = float(params.get("atr_stop_mult", 4.5))
+        sl_mult = stop_mult if stop_mult > 0 else 4.5
+        rsrs_val = _latest_rsrs_score(ordered, period, history)
+        if rsrs_val is not None:
+            score, r2 = rsrs_val
+            hints.append(f"RSRS 评分: {score:+.3f} (阈值 ±{threshold:.2f}) | R²={r2:.2f}")
+            if is_forming_bar and score > threshold:
+                forming_hint = f"盘中 RSRS {score:+.3f} > +{threshold:.2f}，等待收盘确认做多"
+            elif is_forming_bar and score < -threshold:
+                forming_hint = f"盘中 RSRS {score:+.3f} < -{threshold:.2f}，等待收盘确认做空"
+        else:
+            hints.append(f"RSRS 预热样本不足 (需 {period + history + 1} 根，当前 {len(ordered)} 根)")
+
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])
         ema_macro = close.ewm(span=macro_p, adjust=False).mean()
@@ -204,6 +295,7 @@ def build_live_chart_snapshot(
     lot_oz: float = 100.0,
     now_utc: datetime | None = None,
     max_display_bars: int = 360,
+    trade_start_time: datetime | None = None,
 ) -> LiveChartResponse:
     """Resample recent bars, evaluate closed-bar signals, and build Pine-like overlays."""
     if raw_df.empty:
@@ -273,6 +365,7 @@ def build_live_chart_snapshot(
             cost=signal_cost,
             user_params=eff_params,
             close_on_end=False,
+            trade_start_time=ensure_utc(trade_start_time) if trade_start_time is not None else None,
             signal_events_out=raw_signals,
         )
 

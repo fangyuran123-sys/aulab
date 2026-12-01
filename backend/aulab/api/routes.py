@@ -906,6 +906,7 @@ async def get_live_chart(payload: LiveChartRequest, request: Request) -> LiveCha
             manual_lots=payload.manual_lots,
             lot_oz=payload.lot_oz,
             now_utc=now_utc,
+            trade_start_time=payload.trade_start_time,
         )
 
     try:

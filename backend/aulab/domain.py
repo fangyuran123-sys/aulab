@@ -445,6 +445,7 @@ class LiveChartRequest(BaseModel):
     lookback_days: int = Field(default=14, ge=2, le=60)
     manual_lots: float = Field(default=0.04, gt=0.0, le=50.0)
     lot_oz: float = Field(default=100.0, gt=0.0, le=1000.0)
+    trade_start_time: datetime | None = None
 
 
 class LiveOverlayPoint(BaseModel):
@@ -522,6 +523,7 @@ class TelegramWatchTarget(BaseModel):
     chat_id: str = ""
     manual_lots: float = Field(default=0.04, gt=0.0, le=50.0)
     lot_oz: float = Field(default=100.0, gt=0.0, le=1000.0)
+    trade_start_time: datetime | None = None
     params: dict[str, Any] = Field(default_factory=dict)
 
 

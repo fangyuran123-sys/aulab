@@ -35,6 +35,34 @@ const QUICK_PRESETS: Array<{
   params: Record<string, number | boolean | string>;
 }> = [
   {
+    label: 'Keltner 通道主力 (1h)',
+    strategyId: 'builtin_keltner_breakout',
+    timeframe: '1h',
+    params: {
+      period: 20,
+      atr_period: 15,
+      channel_mult: 2.75,
+      stop_mult: 5.5,
+      reentry_bars: 10,
+      lots: 1,
+      risk_pct: 0.0,
+    },
+  },
+  {
+    label: 'RSRS 多空择时 (1h)',
+    strategyId: 'builtin_rsrs_timing',
+    timeframe: '1h',
+    params: {
+      period: 18,
+      history: 200,
+      threshold: 0.55,
+      atr_period: 14,
+      atr_stop_mult: 4.5,
+      lots: 1,
+      risk_pct: 0.0,
+    },
+  },
+  {
     label: '日内突破通道 (15m)',
     strategyId: 'builtin_intraday_breakout_atr',
     timeframe: '15m',
@@ -83,6 +111,22 @@ const QUICK_PRESETS: Array<{
     },
   },
 ];
+
+const STORAGE_TRADE_START_KEY = 'aulab:live_trade_start_time';
+
+function isoToBeijingInput(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+  return bj.toISOString().slice(0, 16);
+}
+
+function beijingInputToIso(val: string): string | null {
+  if (!val) return null;
+  const d = new Date(`${val}:00+08:00`);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
 
 function playSignalChime(action: 'BUY' | 'SELL' | 'CLOSE'): void {
   const Ctor = window.AudioContext ?? (window as AudioWindow).webkitAudioContext;
@@ -153,11 +197,18 @@ export function LiveChartView({
   );
 
   const [datasourceId, setDatasourceId] = useState<string>('');
-  const [strategyId, setStrategyId] = useState<string>('builtin_intraday_breakout_atr');
-  const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '1h'>('15m');
+  const [strategyId, setStrategyId] = useState<string>(QUICK_PRESETS[0].strategyId);
+  const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '1h'>(QUICK_PRESETS[0].timeframe);
   const [params, setParams] = useState<Record<string, number | boolean | string>>(
     QUICK_PRESETS[0].params,
   );
+  const [tradeStartTime, setTradeStartTime] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(STORAGE_TRADE_START_KEY);
+    } catch {
+      return null;
+    }
+  });
   const [manualLots, setManualLots] = useState<number>(0.04);
   const [pollSec, setPollSec] = useState<number>(15);
   const [showSlLines, setShowSlLines] = useState<boolean>(true);
@@ -219,12 +270,29 @@ export function LiveChartView({
   }, [preset, onPresetConsumed]);
 
   useEffect(() => {
+    try {
+      if (tradeStartTime) {
+        window.localStorage.setItem(STORAGE_TRADE_START_KEY, tradeStartTime);
+      } else {
+        window.localStorage.removeItem(STORAGE_TRADE_START_KEY);
+      }
+    } catch {
+      // Ignore storage access restrictions.
+    }
+  }, [tradeStartTime]);
+
+  useEffect(() => {
     void (async () => {
       try {
         const cfg = await api.getTelegramConfig();
         setTgSummary({
           enabled: cfg.enabled,
           count: cfg.watches.filter((w) => w.enabled).length,
+        });
+        setTradeStartTime((cur) => {
+          if (cur) return cur;
+          const active = cfg.watches.find((w) => w.enabled && w.trade_start_time);
+          return active?.trade_start_time ?? null;
         });
       } catch {
         // Ignore initial load error if backend isn't ready yet.
@@ -277,6 +345,7 @@ export function LiveChartView({
         lookback_days: timeframe === '1h' ? 20 : 12,
         manual_lots: manualLots,
         lot_oz: 100,
+        trade_start_time: tradeStartTime,
       });
       clockOffsetRef.current = new Date(data.server_time).getTime() - Date.now();
       setSnapshot(data);
@@ -320,7 +389,7 @@ export function LiveChartView({
       void refreshChart();
     }, pollSec * 1000);
     return () => window.clearInterval(timer);
-  }, [datasourceId, strategyId, timeframe, params, manualLots, pollSec]);
+  }, [datasourceId, strategyId, timeframe, params, manualLots, pollSec, tradeStartTime]);
 
   useEffect(() => {
     const container = chartWrapRef.current;
@@ -960,6 +1029,28 @@ export function LiveChartView({
                 value={manualLots}
                 onChange={(e) => setManualLots(Math.max(0.01, Number(e.target.value) || 0.04))}
               />
+            </label>
+            <label>
+              <span>实盘空仓起始时间 (北京时间，早于此时间不计旧持仓)</span>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input
+                  type="datetime-local"
+                  value={isoToBeijingInput(tradeStartTime)}
+                  onChange={(e) => setTradeStartTime(beijingInputToIso(e.target.value))}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setTradeStartTime(new Date().toISOString())}
+                >
+                  此刻空仓
+                </button>
+                {tradeStartTime && (
+                  <button type="button" className="btn" onClick={() => setTradeStartTime(null)}>
+                    清除
+                  </button>
+                )}
+              </div>
             </label>
 
             {selectedStrategy && selectedStrategy.params.length > 0 && (

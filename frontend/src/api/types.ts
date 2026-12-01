@@ -351,6 +351,7 @@ export interface LiveChartRequestPayload {
   lookback_days: number;
   manual_lots: number;
   lot_oz: number;
+  trade_start_time?: string | null;
 }
 
 export interface LiveOverlayPoint {
@@ -418,6 +419,7 @@ export interface TelegramWatchTarget {
   chat_id: string;
   manual_lots: number;
   lot_oz: number;
+  trade_start_time?: string | null;
   params: Record<string, number | boolean | string>;
 }
 

@@ -93,7 +93,9 @@ def _humanize_reason(reason: str) -> str:
         ("short_stop", "空单触发硬止损"),
         ("long_tp", "多单到达目标止盈"),
         ("short_tp", "空单到达目标止盈"),
+        ("chandelier_stop", "触发吊灯移动止损离场"),
         ("chandelier", "触发吊灯移动止盈"),
+        ("atr_stop", "触发 ATR 止损离场"),
         ("martingale_equity_stop", "触发整组净值熔断平仓"),
         ("martingale_long_tp", "多单网格均价止盈全平"),
         ("martingale_short_tp", "空单网格均价止盈全平"),
@@ -282,6 +284,7 @@ def check_and_notify_once(
                 manual_lots=float(watch.manual_lots),
                 lot_oz=float(watch.lot_oz),
                 now_utc=now,
+                trade_start_time=watch.trade_start_time,
             )
         except Exception as exc:
             errors.append(f"{watch.strategy_id}: {exc}")
