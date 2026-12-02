@@ -4,6 +4,22 @@
 
 ---
 
+## 界面预览
+
+### 实时看盘与 StartLux AI 信号体检
+![实时看盘与 StartLux AI 信号体检](docs/images/live-chart.png)
+
+### 组合相关性与多策略净值叠加器
+![组合相关性与多策略净值叠加器](docs/images/portfolio.png)
+
+### 参数寻优与 StartLux AI 过拟合体检
+![参数寻优与 StartLux AI 过拟合体检](docs/images/sweep.png)
+
+### 全策略打擂横评排行榜
+![全策略打擂横评排行榜](docs/images/leaderboard.png)
+
+---
+
 ## 核心特性
 
 ### 1. 数据底座与防未来函数撮合
