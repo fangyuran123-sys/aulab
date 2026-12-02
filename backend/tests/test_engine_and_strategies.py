@@ -750,10 +750,10 @@ def test_hawkes_exhaustion_strategy_catches_cascade_and_loads_from_snapshot() ->
         "15m",
         INSTRUMENT_PRESETS["XAU"].default_cost,
         {
+            "ema_slow": 0,
             "decay_half_life": 4.0,
-            "shock_atr": 0.8,
-            "quantile_lb": 32,
-            "quantile_pct": 0.80,
+            "shock_atr": 0.7,
+            "intensity_thr": 1.0,
             "cluster_window": 2,
             "wick_ratio": 0.35,
             "swing_lb": 8,
@@ -765,7 +765,7 @@ def test_hawkes_exhaustion_strategy_catches_cascade_and_loads_from_snapshot() ->
         signal_events_out=events,
     )
     assert any(e["action"] == "BUY" for e in events)
-    assert any("Hawkes bear exhaustion long" in line for line in logs)
+    assert any("Hawkes bear sweep long" in line for line in logs)
     assert len(res.trades) >= 1
 
 
@@ -830,7 +830,10 @@ def test_rough_vol_hjb_strategy_triggers_cluster_breakout_and_hjb_exit() -> None
         {
             "rv_fast": 4,
             "rv_slow": 24,
-            "ema_period": 20,
+            "er_period": 10,
+            "er_min": 0.30,
+            "ema_fast": 8,
+            "ema_slow": 20,
             "dc_lb": 10,
             "breakout_vol_ratio": 1.15,
             "atr_period": 10,
