@@ -5,8 +5,8 @@
 //|  M15 Mode: Timeframe=M15, InpMinFvgScore=55 (+21.67% 2M Sharpe2.9)|
 //+------------------------------------------------------------------+
 #property copyright "AuLab Quantitative Platform"
-#property version   "2.00"
-#property description "SMC 流动性扫荡 + FVG 五维评分 + Killzone时段过滤 (固定0.04手)"
+#property version   "2.10"
+#property description "SMC 流动性扫荡 + FVG 五维评分 + 可视化仪表盘/结构画线 (固定0.04手)"
 
 #include <Trade/Trade.mqh>
 
@@ -31,6 +31,9 @@ input ulong           InpMagicNumber           = 0;            // EA Magic号 (0
 input bool            InpBrokerHardStop        = false;        // false=按K线收盘触发止损(与回测一致); true=同步服务器硬止损
 input int             InpMaxSpreadPoints       = 80;           // 实盘最大允许点差 (Points, 0=不限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
+input bool            InpShowDashboard         = true;         // 显示左上角图形化状态面板
+input bool            InpShowChartVisuals      = true;         // 主图绘制 EMA / 扫荡轨 / FVG矩形 / 保护线
+input int             InpVisualEmaBars         = 100;          // 主图 EMA 曲线绘制根数
 
 struct FvgZone
 {
@@ -525,8 +528,8 @@ int OnInit()
 
    g_initialized = true;
    SaveState();
-   RenderStatusComment(g_lastPosSign, ep);
-   PrintFormat("[AuLab SmcSweep v2.0] Ready %s %s | Mode=%s MinFvgScore=%d KZ=%s | lb=%d EMA(%d/%d) Trail=%.1f | Lots=%.2f Magic=%I64u",
+   RenderVisuals(g_lastPosSign, ep, true);
+   PrintFormat("[AuLab SmcSweep v2.1] Ready %s %s | Mode=%s MinFvgScore=%d KZ=%s | lb=%d EMA(%d/%d) Trail=%.1f | Lots=%.2f Magic=%I64u",
                _Symbol, EnumToString(InpTimeframe), InpUseFvg ? "Sweep+FVG" : "PureSweep",
                InpMinFvgScore, InpUseKillzone ? "ON" : "OFF", InpSweepLookback, InpEmaFast, InpEmaSlow, InpTrailAtr, InpLots, InpMagicNumber);
    return INIT_SUCCEEDED;
@@ -540,26 +543,233 @@ string FormatCountdown(const datetime curBarOpen)
    return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
 }
 
-void RenderStatusComment(const int posSign, const double entryPx)
+string ObjPrefix()
+{
+   return StringFormat("AuLabSMC_%I64u_", InpMagicNumber);
+}
+
+void ClearAllVisuals()
+{
+   ObjectsDeleteAll(0, ObjPrefix());
+   Comment("");
+}
+
+double GetFloatingPnl()
+{
+   double pnl = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+      if(!MatchesEaPosition(ticket)) continue;
+      pnl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return pnl;
+}
+
+void UpsertPanelBg(const string name, const int x, const int y, const int w, const int h)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 0);
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, C'18,23,32');
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, C'58,74,98');
+}
+
+void UpsertPanelLabel(const string name, const int x, const int y, const string text, const color clr, const int fontSize = 9, const bool bold = false)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 1);
+      ObjectSetString(0, name, OBJPROP_FONT, bold ? "Microsoft YaHei Bold" : "Microsoft YaHei");
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+}
+
+void UpsertTrendLine(const string name, const datetime t1, const double p1, const datetime t2, const double p2,
+                     const color clr, const ENUM_LINE_STYLE style, const int width, const bool back)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_TREND, 0, t1, p1, t2, p2);
+      ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false);
+      ObjectSetInteger(0, name, OBJPROP_RAY_LEFT, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+   }
+   else
+   {
+      ObjectMove(0, name, 0, t1, p1);
+      ObjectMove(0, name, 1, t2, p2);
+   }
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, name, OBJPROP_STYLE, style);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, width);
+   ObjectSetInteger(0, name, OBJPROP_BACK, back);
+}
+
+void UpsertTextTag(const string name, const datetime ts, const double price, const string text, const color clr, const int fontSize = 8)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_TEXT, 0, ts, price);
+      ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetString(0, name, OBJPROP_FONT, "Microsoft YaHei");
+   }
+   else
+   {
+      ObjectMove(0, name, 0, ts, price);
+   }
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+}
+
+void DrawEmaLines()
+{
+   string pfx = ObjPrefix();
+   ObjectsDeleteAll(0, pfx + "EMA_");
+   if(!InpShowChartVisuals || !g_indReady) return;
+
+   int avail = iBars(_Symbol, InpTimeframe);
+   int visBars = MathMax(20, MathMin(InpVisualEmaBars, avail - 2));
+   int count = MathMin(avail - 1, MathMax(visBars + InpEmaSlow + 20, InpEmaSlow + 50));
+   if(count < InpEmaSlow + 2) return;
+
+   datetime times[]; double closes[];
+   ArraySetAsSeries(times, false); ArraySetAsSeries(closes, false);
+   if(CopyTime(_Symbol, InpTimeframe, 1, count, times) != count ||
+      CopyClose(_Symbol, InpTimeframe, 1, count, closes) != count)
+      return;
+
+   double emaF[], emaS[];
+   ArrayResize(emaF, count); ArrayResize(emaS, count);
+   double fSum = 0.0, sSum = 0.0;
+   for(int i = 0; i < InpEmaFast; i++) fSum += closes[i];
+   emaF[InpEmaFast - 1] = fSum / (double)InpEmaFast;
+   double alphaF = 2.0 / ((double)InpEmaFast + 1.0);
+   for(int i = InpEmaFast; i < count; i++) emaF[i] = emaF[i - 1] + alphaF * (closes[i] - emaF[i - 1]);
+
+   for(int i = 0; i < InpEmaSlow; i++) sSum += closes[i];
+   emaS[InpEmaSlow - 1] = sSum / (double)InpEmaSlow;
+   double alphaS = 2.0 / ((double)InpEmaSlow + 1.0);
+   for(int i = InpEmaSlow; i < count; i++) emaS[i] = emaS[i - 1] + alphaS * (closes[i] - emaS[i - 1]);
+
+   int startIdx = MathMax(InpEmaSlow, count - visBars);
+   for(int i = startIdx + 1; i < count; i++)
+   {
+      UpsertTrendLine(pfx + StringFormat("EMA_F_%d", i), times[i - 1], emaF[i - 1], times[i], emaF[i],
+                      clrDeepSkyBlue, STYLE_SOLID, 2, true);
+      UpsertTrendLine(pfx + StringFormat("EMA_S_%d", i), times[i - 1], emaS[i - 1], times[i], emaS[i],
+                      clrMediumPurple, STYLE_SOLID, 2, true);
+   }
+}
+
+void DrawStructureOverlays(const int posSign, const double entryPx, const double swHi, const double swLo, const double stopPx)
+{
+   string pfx = ObjPrefix();
+   if(!InpShowChartVisuals || !g_indReady)
+   {
+      ObjectsDeleteAll(0, pfx + "SW_");
+      ObjectsDeleteAll(0, pfx + "FVG_");
+      ObjectsDeleteAll(0, pfx + "SL_");
+      return;
+   }
+
+   int barSec = MathMax(60, PeriodSeconds(InpTimeframe));
+   datetime tEnd = iTime(_Symbol, InpTimeframe, 0) + barSec * 3;
+   datetime tStart = iTime(_Symbol, InpTimeframe, InpSweepLookback + 1);
+   if(tStart > 0 && swHi > 0 && swLo > 0)
+   {
+      UpsertTrendLine(pfx + "SW_Hi", tStart, swHi, tEnd, swHi, clrIndianRed, STYLE_DOT, 1, true);
+      UpsertTrendLine(pfx + "SW_Lo", tStart, swLo, tEnd, swLo, clrMediumSeaGreen, STYLE_DOT, 1, true);
+      UpsertTextTag(pfx + "SW_HiLbl", tEnd, swHi, StringFormat(" 扫荡上沿 %.2f", swHi), clrIndianRed);
+      UpsertTextTag(pfx + "SW_LoLbl", tEnd, swLo, StringFormat(" 扫荡下沿 %.2f", swLo), clrMediumSeaGreen);
+   }
+
+   // Active FVG boxes + score tags
+   ObjectsDeleteAll(0, pfx + "FVG_");
+   if(InpUseFvg)
+   {
+      datetime boxEnd = iTime(_Symbol, InpTimeframe, 0) + barSec * 4;
+      for(int i = 0; i < ArraySize(g_fvgs); i++)
+      {
+         if(g_fvgs[i].used) continue;
+         int sh = iBarShift(_Symbol, InpTimeframe, g_fvgs[i].createdTime, false);
+         int age = (sh >= 1) ? (sh - 1) : 0;
+         double score = g_fvgs[i].staticScore + 20.0 + MathMax(0.0, 1.0 - (double)age / (double)MathMax(1, InpFvgMaxAge)) * 15.0;
+         bool pass = (score >= (double)InpMinFvgScore);
+
+         string bName = pfx + StringFormat("FVG_Box_%d", i);
+         ObjectCreate(0, bName, OBJ_RECTANGLE, 0, g_fvgs[i].createdTime, g_fvgs[i].top, boxEnd, g_fvgs[i].bot);
+         ObjectSetInteger(0, bName, OBJPROP_COLOR, (g_fvgs[i].dir > 0) ? (pass ? C'24,95,60' : C'45,60,55') : (pass ? C'115,38,44' : C'70,48,50'));
+         ObjectSetInteger(0, bName, OBJPROP_FILL, true);
+         ObjectSetInteger(0, bName, OBJPROP_BACK, true);
+         ObjectSetInteger(0, bName, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, bName, OBJPROP_HIDDEN, true);
+
+         double mid = 0.5 * (g_fvgs[i].top + g_fvgs[i].bot);
+         string lbl = StringFormat(" %s %.0f分%s", g_fvgs[i].dir > 0 ? "FVG多" : "FVG空", score, pass ? "" : "(未达标)");
+         UpsertTextTag(pfx + StringFormat("FVG_Lbl_%d", i), boxEnd, mid, lbl,
+                       (g_fvgs[i].dir > 0) ? (pass ? clrMediumSeaGreen : clrGray) : (pass ? clrIndianRed : clrGray), 8);
+      }
+   }
+
+   // Trailing / structural protection line
+   if(posSign != 0 && stopPx > 0)
+   {
+      string slName = pfx + "SL_Line";
+      if(ObjectFind(0, slName) < 0)
+      {
+         ObjectCreate(0, slName, OBJ_HLINE, 0, 0, stopPx);
+         ObjectSetInteger(0, slName, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, slName, OBJPROP_HIDDEN, true);
+      }
+      else
+         ObjectSetDouble(0, slName, OBJPROP_PRICE, stopPx);
+      ObjectSetInteger(0, slName, OBJPROP_COLOR, clrOrange);
+      ObjectSetInteger(0, slName, OBJPROP_STYLE, STYLE_DASH);
+      ObjectSetInteger(0, slName, OBJPROP_WIDTH, 2);
+      UpsertTextTag(pfx + "SL_Lbl", tEnd, stopPx, StringFormat(" 保护止损 %.2f", stopPx), clrOrange, 9);
+   }
+   else
+   {
+      ObjectsDeleteAll(0, pfx + "SL_");
+   }
+}
+
+void RenderVisuals(const int posSign, const double entryPx, const bool fullRedraw)
 {
    if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+
+   string pfx = ObjPrefix();
    string cd = FormatCountdown(iTime(_Symbol, InpTimeframe, 0));
    long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    string modeStr = InpUseFvg ? StringFormat("Sweep+FVG(>=%d)", InpMinFvgScore) : "纯流动性扫荡";
-
-   if(!g_indReady)
-   {
-      Comment(StringFormat("AuLab %s %s (%s) | 运行中 (预热K线)\n持仓: %s | 现价: %.2f | Magic: %I64u | 距收盘: %s",
-                           modeStr, _Symbol, EnumToString(InpTimeframe),
-                           posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid, InpMagicNumber, cd));
-      return;
-   }
-
-   double close1 = iClose(_Symbol, InpTimeframe, 1);
-   int bias = (g_emaFastVal > g_emaSlowVal && close1 > g_emaSlowVal) ? 1 :
-              ((g_emaFastVal < g_emaSlowVal && close1 < g_emaSlowVal) ? -1 : 0);
-   string biasStr = (bias > 0) ? "多头偏置" : ((bias < 0) ? "空头偏置" : "中性观望");
 
    double hiBuf[], loBuf[];
    double swHi = 0.0, swLo = 0.0;
@@ -567,26 +777,113 @@ void RenderStatusComment(const int posSign, const double entryPx)
       CopyLow(_Symbol, InpTimeframe, 2, InpSweepLookback, loBuf) == InpSweepLookback)
    { swHi = hiBuf[ArrayMaximum(hiBuf)]; swLo = loBuf[ArrayMinimum(loBuf)]; }
 
-   if(posSign != 0)
+   double stopPx = (posSign != 0 && g_indReady) ? ComputeCurrentStop(posSign, entryPx, g_wilderAtr) : 0.0;
+   if(fullRedraw) DrawEmaLines();
+   if(fullRedraw || posSign != 0) DrawStructureOverlays(posSign, entryPx, swHi, swLo, stopPx);
+
+   if(!InpShowDashboard)
    {
-      double stopPx = ComputeCurrentStop(posSign, entryPx, g_wilderAtr);
-      Comment(StringFormat("AuLab %s %s (%s) | 运行中\n持仓: %s %.2f @ %.2f | 现价: %.2f\n保护线: %.2f | %s EMA(%d/%d) | 扫荡区: [%.2f ~ %.2f]\nATR: %.2f | FVG活跃: %d | Magic: %I64u | 距收盘: %s",
-                           modeStr, _Symbol, EnumToString(InpTimeframe),
-                           posSign > 0 ? "多单" : "空单", InpLots, entryPx, bid,
-                           stopPx, biasStr, InpEmaFast, InpEmaSlow, swLo, swHi,
-                           g_wilderAtr, ArraySize(g_fvgs), InpMagicNumber, cd));
+      ObjectsDeleteAll(0, pfx + "UI_");
+      if(!g_indReady)
+      {
+         Comment(StringFormat("AuLab %s %s (%s) | 预热中 | 现价: %.2f | 倒计时: %s",
+                              modeStr, _Symbol, EnumToString(InpTimeframe), bid, cd));
+      }
+      else
+      {
+         Comment(StringFormat("AuLab %s %s (%s) | %s | 扫荡[%.2f~%.2f] | 保护:%.2f | ATR:%.2f | 点差:%d | %s",
+                              modeStr, _Symbol, EnumToString(InpTimeframe),
+                              posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"),
+                              swLo, swHi, stopPx, g_wilderAtr, spread, cd));
+      }
+      ChartRedraw(0);
       return;
    }
 
-   Comment(StringFormat("AuLab %s %s (%s) | 运行中\n持仓: 空仓 | %s EMA(%d/%d): %.2f / %.2f\n扫荡区(%d): [%.2f ~ %.2f] | 现价: %.2f\nATR: %.2f | FVG活跃: %d | 点差: %d/%d | Magic: %I64u | 距收盘: %s",
-                        modeStr, _Symbol, EnumToString(InpTimeframe), biasStr, InpEmaFast, InpEmaSlow, g_emaFastVal, g_emaSlowVal,
-                        InpSweepLookback, swLo, swHi, bid, g_wilderAtr, ArraySize(g_fvgs), spread, InpMaxSpreadPoints, InpMagicNumber, cd));
+   Comment("");
+   UpsertPanelBg(pfx + "UI_Bg", 14, 24, 460, 190);
+   UpsertPanelLabel(pfx + "UI_Title", 26, 32,
+                    StringFormat("AuLab SMC 流动性扫荡  |  %s · %s  |  %s",
+                                 _Symbol, EnumToString(InpTimeframe), modeStr),
+                    clrWhite, 9, true);
+
+   if(!g_indReady)
+   {
+      UpsertPanelLabel(pfx + "UI_R1", 26, 56, "状态: 正在预热历史 K 线与指标...", clrGold, 9);
+      UpsertPanelLabel(pfx + "UI_R2", 26, 78, StringFormat("持仓: %s  |  现价: %.2f", posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid), clrSilver, 9);
+      UpsertPanelLabel(pfx + "UI_R3", 26, 100, StringFormat("K线倒计时: %s  |  Magic: %I64u", cd, InpMagicNumber), clrSilver, 9);
+      ChartRedraw(0);
+      return;
+   }
+
+   double close1 = iClose(_Symbol, InpTimeframe, 1);
+   int bias = (g_emaFastVal > g_emaSlowVal && close1 > g_emaSlowVal) ? 1 :
+              ((g_emaFastVal < g_emaSlowVal && close1 < g_emaSlowVal) ? -1 : 0);
+   string biasText = (bias > 0) ? StringFormat("方向偏置: 多头偏置 (EMA%d > EMA%d，只抓做多)", InpEmaFast, InpEmaSlow)
+                   : ((bias < 0) ? StringFormat("方向偏置: 空头偏置 (EMA%d < EMA%d，只抓做空)", InpEmaFast, InpEmaSlow)
+                                 : "方向偏置: 中性观望 (均线未对齐，暂停新开仓)");
+   color biasClr = (bias > 0) ? clrMediumSeaGreen : ((bias < 0) ? clrTomato : clrSilver);
+   UpsertPanelLabel(pfx + "UI_R1", 26, 56, biasText, biasClr, 9, true);
+
+   if(posSign != 0)
+   {
+      double pnl = GetFloatingPnl();
+      UpsertPanelLabel(pfx + "UI_R2", 26, 78,
+                       StringFormat("持仓: %s %.2f手 @ %.2f  |  浮盈: %+.2f USD",
+                                    posSign > 0 ? "多单" : "空单", InpLots, entryPx, pnl),
+                       pnl >= 0 ? clrMediumSeaGreen : clrTomato, 9, true);
+      UpsertPanelLabel(pfx + "UI_R4", 26, 122,
+                       StringFormat("保护止损: %.2f (距现价 %.2f)  |  EMA: %.2f / %.2f",
+                                    stopPx, MathAbs(bid - stopPx), g_emaFastVal, g_emaSlowVal),
+                       clrOrange, 9);
+   }
+   else
+   {
+      UpsertPanelLabel(pfx + "UI_R2", 26, 78,
+                       StringFormat("持仓: 空仓待机  |  现价: %.2f (等待扫荡收回/FVG回踩)", bid),
+                       clrGainsboro, 9);
+      UpsertPanelLabel(pfx + "UI_R4", 26, 122,
+                       StringFormat("EMA(%d/%d): %.2f / %.2f  |  初始止损约 %.2f ATR",
+                                    InpEmaFast, InpEmaSlow, g_emaFastVal, g_emaSlowVal, InpStopAtr),
+                       clrDeepSkyBlue, 9);
+   }
+
+   UpsertPanelLabel(pfx + "UI_R3", 26, 100,
+                    StringFormat("扫荡触发区(%d): [%.2f ~ %.2f]  |  突破收回即进场",
+                                 InpSweepLookback, swLo, swHi),
+                    clrLightSteelBlue, 9);
+
+   double bestScore = 0.0;
+   int activeFvgCnt = 0;
+   datetime curBar0 = iTime(_Symbol, InpTimeframe, 0);
+   for(int i = 0; i < ArraySize(g_fvgs); i++)
+   {
+      if(g_fvgs[i].used) continue;
+      activeFvgCnt++;
+      int sh = iBarShift(_Symbol, InpTimeframe, g_fvgs[i].createdTime, false);
+      int age = (sh >= 1) ? (sh - 1) : 0;
+      double sc = g_fvgs[i].staticScore + 20.0 + MathMax(0.0, 1.0 - (double)age / (double)MathMax(1, InpFvgMaxAge)) * 15.0;
+      if(sc > bestScore) bestScore = sc;
+   }
+   string fvgInfo = InpUseFvg
+      ? (activeFvgCnt > 0 ? StringFormat("活跃FVG: %d个 (最高 %.0f分)", activeFvgCnt, bestScore) : "活跃FVG: 0个")
+      : "FVG融合: 已关闭(纯扫荡)";
+   UpsertPanelLabel(pfx + "UI_R5", 26, 144,
+                    StringFormat("%s  |  ATR(%d): %.2f", fvgInfo, InpAtrPeriod, g_wilderAtr),
+                    clrSilver, 9);
+
+   string kzText = InpUseKillzone ? (InKillzone(curBar0) ? "Killzone交易中" : "Killzone外禁开") : "全天交易";
+   UpsertPanelLabel(pfx + "UI_R6", 26, 166,
+                    StringFormat("点差: %d/%d  |  K线倒计时: %s  |  %s  |  Magic: %I64u",
+                                 spread, InpMaxSpreadPoints, cd, kzText, InpMagicNumber),
+                    (InpMaxSpreadPoints > 0 && spread > InpMaxSpreadPoints) ? clrTomato : clrSilver, 9);
+   ChartRedraw(0);
 }
 
 void OnDeinit(const int reason)
 {
    if(g_initialized && reason != REASON_INITFAILED) SaveState();
-   Comment("");
+   ClearAllVisuals();
 }
 
 void OnTick()
@@ -612,8 +909,9 @@ void OnTick()
             g_lastCommentTs = nowTs;
             double ep; datetime eo; ulong pid;
             int curSign = GetEaPosition(ep, eo, pid);
-            if(!g_indReady && g_lastBarTime > 0) UpdateIndicators(g_lastBarTime);
-            RenderStatusComment(curSign, ep);
+            bool needFull = false;
+            if(!g_indReady && g_lastBarTime > 0) needFull = UpdateIndicators(g_lastBarTime);
+            RenderVisuals(curSign, ep, needFull);
          }
       }
       return;
@@ -668,7 +966,7 @@ void OnTick()
          else { g_lastPosSign = 0; g_posIdent = 0; g_slPx = 0; g_peak = 0; g_trough = 0; }
          g_lastBarTime = barTime;
          SaveState();
-         RenderStatusComment(g_lastPosSign, 0.0);
+         RenderVisuals(g_lastPosSign, 0.0, true);
          return;
       }
       SyncHardStop(posSign, stopPx);
@@ -698,7 +996,7 @@ void OnTick()
    if(isPreFill || posSign != 0 || !InKillzone(barTime))
    {
       SaveState();
-      RenderStatusComment(posSign, entryPx);
+      RenderVisuals(posSign, entryPx, true);
       return;
    }
 
@@ -771,7 +1069,7 @@ void OnTick()
 
    double curEp; datetime curEo; ulong curPid;
    int finalSign = GetEaPosition(curEp, curEo, curPid);
-   RenderStatusComment(finalSign, curEp);
+   RenderVisuals(finalSign, curEp, true);
    SaveState();
 }
 //+------------------------------------------------------------------+
