@@ -395,3 +395,137 @@ td {
   overflow: auto;
   white-space: pre-wrap;
 }
+
+.guide-table-wrapper tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--surface);
+  font-weight: 600;
+}
+
+@container (width < 680px) {
+  .guide-table-wrapper table,
+  .guide-table-wrapper thead,
+  .guide-table-wrapper tbody,
+  .guide-table-wrapper tr,
+  .guide-table-wrapper th,
+  .guide-table-wrapper td {
+    display: block;
+    white-space: normal;
+  }
+
+  .guide-table-wrapper thead {
+    display: none;
+  }
+
+  .guide-table-wrapper tr {
+    margin-block-end: 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+  }
+
+  .guide-table-wrapper tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: var(--surface-alt);
+  }
+
+  .guide-table-wrapper td:nth-child(2)::before { content: "周期: "; color: var(--muted); }
+  .guide-table-wrapper td:nth-child(3)::before { content: "7.5年收益: "; color: var(--muted); }
+  .guide-table-wrapper td:nth-child(4)::before { content: "7.5年回撤: "; color: var(--muted); }
+  .guide-table-wrapper td:nth-child(5)::before { content: "7.5年夏普: "; color: var(--muted); }
+  .guide-table-wrapper td:nth-child(6)::before { content: "近2月实测: "; color: var(--muted); }
+  .guide-table-wrapper td:nth-child(7)::before { content: "多起点/排位: "; color: var(--muted); }
+  .guide-table-wrapper td:nth-child(8)::before { content: "对应 MT5 EA: "; color: var(--muted); }
+}
+
+.guide-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: 12px;
+}
+
+.guide-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.guide-disclosure {
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.guide-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.guide-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.guide-disclosure > summary::before {
+  content: "";
+  inline-size: 0;
+  block-size: 0;
+  border-block: 4px solid transparent;
+  border-inline-start: 6px solid currentColor;
+  flex-shrink: 0;
+  transform-origin: center;
+}
+
+.guide-disclosure[open] > summary::before {
+  rotate: 90deg;
+}
+
+.guide-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.guide-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .guide-disclosure > summary::before {
+    transition: rotate 0.2s ease;
+  }
+
+  .guide-disclosure::details-content {
+    transition: block-size 0.25s ease-in-out, content-visibility 0.25s allow-discrete;
+  }
+}
+
+.guide-disclosure-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border);
+}
+
+.guide-param-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}

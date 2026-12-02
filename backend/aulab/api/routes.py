@@ -7,11 +7,12 @@ import html
 import inspect
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from aulab.config import Settings
@@ -1322,3 +1323,40 @@ def get_arena_detail(arena_id: str, request: Request) -> ArenaRunDetail:
         if not row:
             raise HTTPException(status_code=404, detail="Arena run not found")
         return _arena_row_to_detail(row)
+
+
+# --- MT5 EA Source Download ---------------------------------------------------
+_EA_MT5_DIR = (Path(__file__).resolve().parents[3] / "ea" / "mt5").resolve()
+
+
+@router.get("/ea/files")
+def list_mt5_ea_files() -> list[dict[str, Any]]:
+    """List downloadable MT5 EA (.mq5) files shipped in ea/mt5/."""
+    if not _EA_MT5_DIR.is_dir():
+        return []
+    return [
+        {"filename": p.name, "size_bytes": p.stat().st_size}
+        for p in sorted(_EA_MT5_DIR.glob("*.mq5"))
+        if p.is_file()
+    ]
+
+
+@router.get("/ea/download/{filename}")
+def download_mt5_ea_file(filename: str) -> FileResponse:
+    """Download a validated `.mq5` Expert Advisor file from `ea/mt5/`."""
+    if (
+        not filename
+        or Path(filename).name != filename
+        or not filename.endswith(".mq5")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid EA filename")
+
+    target = (_EA_MT5_DIR / filename).resolve()
+    if target.parent != _EA_MT5_DIR or not target.is_file():
+        raise HTTPException(status_code=404, detail="EA file not found")
+
+    return FileResponse(
+        path=target,
+        media_type="application/octet-stream",
+        filename=target.name,
+    )

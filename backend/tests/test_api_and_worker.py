@@ -148,3 +148,28 @@ def test_subprocess_worker_error_propagation() -> None:
     }
     with pytest.raises(RuntimeError):
         asyncio.run(run_job_in_subprocess("test_fail", bad_job, timeout_sec=10))
+
+
+def test_ea_list_and_download_validation(tmp_path: Path) -> None:
+    settings = Settings(
+        use_sqlite_state=True,
+        sqlite_path=str(tmp_path / "ea_test_state.db"),
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        files_resp = client.get("/api/ea/files")
+        assert files_resp.status_code == 200
+        names = {item["filename"] for item in files_resp.json()}
+        assert {
+            "AuLab_SmcSweep_XAU_1h.mq5",
+            "AuLab_IntradayBreakout_XAU_15m.mq5",
+            "AuLab_RSRS_Keltner_Dual_XAU_1h.mq5",
+        } <= names
+
+        dl = client.get("/api/ea/download/AuLab_SmcSweep_XAU_1h.mq5")
+        assert dl.status_code == 200
+        assert "attachment" in dl.headers.get("content-disposition", "")
+        assert "AuLab_SmcSweep_XAU_1h.mq5" in dl.text
+
+        assert client.get("/api/ea/download/not_an_ea.txt").status_code == 400
+        assert client.get("/api/ea/download/nonexistent_ea.mq5").status_code == 404

@@ -1,5 +1,6 @@
 """Deterministic tests for Next-Bar Open execution, margin/costs, AST checks, and builtin strategies."""
 
+import inspect
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -428,3 +429,271 @@ def test_futures_placeholder_bar_skipped_and_min_lots_override() -> None:
     )
     assert len(turtle_res.trades) >= 1
     assert all(fill.size >= 1 for fill in turtle_res.executions)
+
+
+def test_intraday_breakout_atr_breakeven_offset_locks_spread_buffer() -> None:
+    bars = _synthetic_bars(16, start_px=3600.0)
+    for col in ("open", "high", "low", "close"):
+        bars[col] = 3600.0
+    bars["high"] = 3601.0
+    bars["low"] = 3599.0
+    # Bar 6 breaks out above 3601 -> fills long on bar 7 open at 3602.0.
+    bars.loc[6, "close"] = 3602.0
+    bars.loc[7, ["open", "low", "close"]] = [3602.0, 3601.5, 3604.5]
+    bars.loc[7, "high"] = 3609.0  # > 3602 + 2*ATR (~4.0), arms breakeven @ 3602 + 1.0 = 3603.0
+    # Bar 8 closes at 3602.6 (above entry 3602.0, but below entry + breakeven_offset 3603.0).
+    bars.loc[8, ["open", "high", "low", "close"]] = [3603.0, 3603.2, 3602.4, 3602.6]
+    bars.loc[9, "open"] = 3602.5
+
+    events: list[dict[str, object]] = []
+    cost = TradingCostModel(
+        initial_capital=10_000.0,
+        margin_rate=0.05,
+        contract_size=4.0,
+        commission_mode="ratio",
+        commission_value=0.0,
+        slippage_mode="bps",
+        slippage_value=0.0,
+    )
+    res, _, _ = run_backtest_from_df(
+        bars,
+        BUILTIN_STRATEGIES["builtin_intraday_breakout_atr"],
+        "XAU",
+        "15m",
+        cost,
+        {
+            "lookback": 3,
+            "max_trades_per_day": 1,
+            "atr_period": 5,
+            "atr_stop_mult": 2.5,
+            "breakeven_atr": 2.0,
+            "breakeven_offset": 1.0,
+            "trail_atr": 0.0,
+        },
+        close_on_end=True,
+        signal_events_out=events,
+    )
+    assert [(e["action"], e["timestamp"]) for e in events[:2]] == [
+        ("BUY", bars.timestamp[6]),
+        ("CLOSE", bars.timestamp[8]),
+    ]
+    assert "atr_long_exit @ 3603.00" in str(events[1]["reason"])
+    assert len(res.trades) == 1
+    assert res.trades[0].exit_price == pytest.approx(3602.5)
+
+
+def test_chan_zhongshu_strategy_builds_box_and_triggers_third_buy() -> None:
+    from aulab.strategies.builtin import chan_zhongshu
+
+    discovered = discover_builtin_strategies()
+    assert "builtin_chan_zhongshu" in discovered
+    # Must pass AST sandbox validation for Web/subprocess execution.
+    loaded_cls = load_strategy_class(inspect.getsource(chan_zhongshu))
+    assert loaded_cls.strategy_id == "builtin_chan_zhongshu"
+
+    # Synthetic 3-stroke ZhongShu around [3605, 3615] -> upward break -> pullback bottom above ZG (3615).
+    # Each leg uses 3 monotonic bars (min_bi_bars=2) separated cleanly without containment.
+    path = (
+        [3602, 3604, 3606, 3604, 3602]  # warm + initial bottom
+        + [3606, 3612, 3618, 3615, 3612]  # up stroke to 3618, top fractal
+        + [3608, 3604, 3608, 3612]  # down stroke to 3604, bottom fractal
+        + [3616, 3620, 3616, 3612]  # up stroke to 3620 -> forms ZS [3604? wait lo=3604/3602, hi=3618]
+        + [3605, 3610, 3618, 3628, 3635]  # breakout upward past ZG
+        + [3630, 3624, 3620, 3625, 3632, 3638]  # pullback bottom above ZG + confirmation -> 3rd Buy
+    )
+    bars = _synthetic_bars(len(path), start_px=3600.0)
+    bars["open"] = pd.Series(path, dtype=float)
+    bars["close"] = bars["open"] + 0.2
+    bars["high"] = bars["open"] + 1.0
+    bars["low"] = bars["open"] - 1.0
+
+    events: list[dict[str, object]] = []
+    res, _, _ = run_backtest_from_df(
+        bars,
+        discovered["builtin_chan_zhongshu"],
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        {
+            "min_bi_bars": 2,
+            "break_atr": 0.5,
+            "zs_tol_atr": 0.5,
+            "stop_atr": 2.0,
+            "trail_atr": 4.0,
+            "atr_period": 5,
+        },
+        close_on_end=True,
+        signal_events_out=events,
+    )
+    assert any(e["action"] == "BUY" for e in events)
+    assert len(res.trades) >= 1
+
+
+def test_smc_sweep_strategy_catches_bullish_liquidity_sweep() -> None:
+    from aulab.strategies.builtin import smc_sweep
+
+    discovered = discover_builtin_strategies()
+    assert "builtin_smc_sweep" in discovered
+    loaded_cls = load_strategy_class(inspect.getsource(smc_sweep))
+    assert loaded_cls.strategy_id == "builtin_smc_sweep"
+
+    # Steady uptrend so EMA(5) > EMA(12) and close > EMA(12), followed by a sweep below prior 5-bar low.
+    bars = _synthetic_bars(24, start_px=3600.0)
+    closes = [3600 + i * 1.5 for i in range(18)] + [3626.0, 3628.0, 3630.0, 3632.0, 3634.0, 3636.0]
+    bars["close"] = pd.Series(closes, dtype=float)
+    bars["open"] = bars["close"] - 0.5
+    bars["high"] = bars["close"] + 1.0
+    bars["low"] = bars["open"] - 0.5
+    # Bar 18 sweeps below prior 5-bar low (~3619.5) to 3616.0 and closes bullish at 3626.0 > 3619.5.
+    bars.loc[18, ["open", "high", "low", "close"]] = [3624.0, 3627.0, 3616.0, 3626.0]
+
+    events: list[dict[str, object]] = []
+    res, _, _ = run_backtest_from_df(
+        bars,
+        discovered["builtin_smc_sweep"],
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        {
+            "sweep_lb": 5,
+            "ema_fast": 5,
+            "ema_slow": 12,
+            "use_fvg": 0,
+            "stop_atr": 2.0,
+            "trail_atr": 4.5,
+            "atr_period": 5,
+        },
+        close_on_end=True,
+        signal_events_out=events,
+    )
+    assert any(e["action"] == "BUY" and e["timestamp"] == bars.timestamp[18] for e in events)
+    assert len(res.trades) >= 1
+
+
+def test_smc_sweep_fvg_scoring_and_killzone_filter() -> None:
+    discovered = discover_builtin_strategies()
+    cls = discovered["builtin_smc_sweep"]
+
+    # Build an uptrending XAU 1h series during NY Killzone (13:00-17:00 UTC) with an explicit bullish FVG + pullback.
+    base = datetime(2026, 9, 1, 1, 0, tzinfo=UTC)
+    rows = []
+    for i in range(25):
+        c = 3600.0 + i * 2.0
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": c - 0.5,
+                "high": c + 1.0,
+                "low": c - 1.0,
+                "close": c,
+                "volume": 0.0,
+            }
+        )
+    df = pd.DataFrame(rows)
+    # Bar 18: prior candle (bearish OB), Bar 19: strong bullish impulse, Bar 20: gap above bar 18 high, Bar 21: pullback into FVG
+    df.loc[18, ["open", "high", "low", "close"]] = [3638.0, 3638.5, 3634.0, 3635.0]
+    df.loc[19, ["open", "high", "low", "close"]] = [3635.5, 3650.0, 3635.0, 3649.0]
+    df.loc[20, ["open", "high", "low", "close"]] = [3649.0, 3653.0, 3645.0, 3652.0]
+    df.loc[21, ["open", "high", "low", "close"]] = [3647.0, 3648.0, 3641.0, 3646.5]
+    # Keep bar 21 in NY Killzone (2026-09-01 14:00 UTC -> set i=13 to 14:00 UTC? Wait: base=01:00 -> bar 21 is 22:00 UTC).
+    # Shift timestamps by -8 hours so bar 21 is at 14:00 UTC (inside NY Killzone).
+    df["timestamp"] = df["timestamp"] - timedelta(hours=8)
+
+    base_params = {
+        "sweep_lb": 5,
+        "ema_fast": 5,
+        "ema_slow": 12,
+        "use_fvg": 1,
+        "min_gap_atr": 0.2,
+        "fvg_max_age": 10,
+        "min_fvg_score": 50,
+        "use_killzone": 1,
+        "stop_atr": 2.0,
+        "trail_atr": 4.5,
+        "atr_period": 5,
+    }
+    res_pass, _, logs_pass = run_backtest_from_df(
+        df, cls, "XAU", "1h", INSTRUMENT_PRESETS["XAU"].default_cost, base_params, close_on_end=True
+    )
+    assert any("FVG long score=" in line for line in logs_pass)
+    assert len(res_pass.trades) >= 1
+
+    # Raising min_fvg_score to 99 filters out the FVG entry.
+    res_filtered, _, logs_filtered = run_backtest_from_df(
+        df,
+        cls,
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        {**base_params, "min_fvg_score": 99},
+        close_on_end=True,
+    )
+    assert not any("FVG long score=" in line for line in logs_filtered)
+    assert len(res_filtered.trades) == 0
+
+    # Shifting bar 21 to 03:00 UTC (outside London/NY Killzones) blocks entry when use_killzone=1.
+    df_off_hours = df.copy()
+    df_off_hours["timestamp"] = df_off_hours["timestamp"] - timedelta(hours=11)
+    res_off, _, logs_off = run_backtest_from_df(
+        df_off_hours, cls, "XAU", "1h", INSTRUMENT_PRESETS["XAU"].default_cost, base_params, close_on_end=True
+    )
+    assert not any("FVG long score=" in line for line in logs_off)
+    assert len(res_off.trades) == 0
+
+
+def test_adx_regime_dual_strategy_trades_and_loads_from_snapshot() -> None:
+    from aulab.strategies.builtin import adx_regime_dual
+
+    discovered = discover_builtin_strategies()
+    assert "builtin_adx_regime_dual" in discovered
+    loaded_cls = load_strategy_class(inspect.getsource(adx_regime_dual))
+    assert loaded_cls.strategy_id == "builtin_adx_regime_dual"
+
+    # Combine an oscillating segment (for Z-score MR) and a strong trend breakout segment (for ADX + Donchian).
+    base = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    rows = []
+    for i in range(180):
+        if i < 110:
+            px = 3600.0 + 18.0 * np.sin(i / 3.0)
+            open_px = px - 1.0
+            close_px = px + (1.0 if np.cos(i / 3.0) >= 0 else -1.0)
+        else:
+            step = i - 110
+            open_px = 3605.0 + step * 3.5
+            close_px = open_px + 2.5
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": float(open_px),
+                "high": float(max(open_px, close_px) + 1.5),
+                "low": float(min(open_px, close_px) - 1.5),
+                "close": float(close_px),
+                "volume": 200.0,
+            }
+        )
+    bars = pd.DataFrame(rows)
+    events: list[dict[str, object]] = []
+    res, _, _ = run_backtest_from_df(
+        bars,
+        loaded_cls,
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        {
+            "adx_period": 10,
+            "adx_mr_max": 28.0,
+            "adx_trend_min": 22.0,
+            "di_diff_min": 3.0,
+            "ema_period": 20,
+            "donchian_period": 12,
+            "z_period": 15,
+            "z_entry": 1.4,
+            "z_exit": 0.2,
+            "atr_period": 10,
+            "max_hold_bars": 24,
+        },
+        close_on_end=True,
+        signal_events_out=events,
+    )
+    assert len(events) >= 2
+    assert len(res.trades) >= 1

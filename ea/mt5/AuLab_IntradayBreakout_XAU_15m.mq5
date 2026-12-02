@@ -4,19 +4,20 @@
 //|           Preset: lookback=12, max_trades_per_day=1, atr_stop=2.5 |
 //+------------------------------------------------------------------+
 #property copyright "AuLab Quantitative Platform"
-#property version   "2.00"
-#property description "日内突破通道 · 每日1次(稳健冠军) - 清爽实盘版 (固定0.04手)"
+#property version   "2.10"
+#property description "日内突破通道 · 每日1次(稳健冠军+宽保本) - 清爽实盘版 (固定0.04手)"
 
 #include <Trade/Trade.mqh>
 
-//--- Input parameters (1:1 AuLab champion preset, Netting单EA模式)
+//--- Input parameters (1:1 AuLab champion + BE=2.0/+1.0 spread buffer, Netting单EA模式)
 input double          InpLots                  = 0.04;         // 固定下单手数
 input ENUM_TIMEFRAMES InpTimeframe             = PERIOD_M15;   // 策略周期 (默认 M15)
 input int             InpLookback              = 12;           // 突破回看根数
 input int             InpMaxTradesPerDay       = 1;            // 每个交易日最多开仓次数
 input int             InpAtrPeriod             = 14;           // Wilder ATR 周期
 input double          InpAtrStopMult           = 2.5;          // ATR 止损倍数
-input double          InpBreakevenAtr          = 0.0;          // 保本触发 ATR 倍数 (0=禁用)
+input double          InpBreakevenAtr          = 2.0;          // 保本触发 ATR 倍数 (0=禁用)
+input double          InpBreakevenOffset       = 1.0;          // 保本点差缓冲(价差, 0=严格成本价)
 input double          InpTrailAtr              = 0.0;          // 移动回撤 ATR 倍数 (0=禁用)
 input bool            InpEnableSessionClose    = true;         // 美东17:00日切收盘前强平不过夜
 input int             InpBrokerBaseUtcOffset   = 2;            // 券商冬季UTC偏移 (主流MT5填+2; 纯UTC填0)
@@ -355,8 +356,8 @@ void SyncHardStop(const int dir, const double rawSl)
 int OnInit()
 {
    g_initialized = false;
-   if(InpLookback < 1 || InpMaxTradesPerDay < 1 || InpAtrPeriod < 1 || InpAtrStopMult <= 0)
-   { Alert("[AuLab Breakout] 参数无效：回看根数、每日次数与ATR倍数必须大于 0。"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpLookback < 1 || InpMaxTradesPerDay < 1 || InpAtrPeriod < 1 || InpAtrStopMult <= 0 || InpBreakevenAtr < 0 || InpBreakevenOffset < 0 || InpTrailAtr < 0)
+   { Alert("[AuLab Breakout] 参数无效：回看根数、每日次数与ATR倍数必须大于 0，保本/移动参数不能为负。"); return INIT_PARAMETERS_INCORRECT; }
    if(!ValidateFixedLots(InpLots))
    { Alert(StringFormat("[AuLab Breakout] %s 不支持固定 %.2f 手", _Symbol, InpLots)); return INIT_PARAMETERS_INCORRECT; }
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
@@ -403,8 +404,8 @@ int OnInit()
    g_initialized = true;
    SaveState();
    RenderStatusComment(g_lastPosSign, ep);
-   PrintFormat("[AuLab Breakout v2.0] Ready %s %s | Lots=%.2f | Today=%d/%d (Netting单EA)",
-               _Symbol, EnumToString(InpTimeframe), InpLots, g_tradesToday, InpMaxTradesPerDay);
+   PrintFormat("[AuLab Breakout v2.1] Ready %s %s | Lots=%.2f | BE=%.1f(+%.2f) | Today=%d/%d (Netting单EA)",
+               _Symbol, EnumToString(InpTimeframe), InpLots, InpBreakevenAtr, InpBreakevenOffset, g_tradesToday, InpMaxTradesPerDay);
    return INIT_SUCCEEDED;
 }
 
@@ -433,13 +434,14 @@ void RenderStatusComment(const int posSign, const double entryPx)
    if(posSign != 0)
    {
       double stopPx = (posSign > 0) ? (entryPx - g_wilderAtr * InpAtrStopMult) : (entryPx + g_wilderAtr * InpAtrStopMult);
-      if(InpBreakevenAtr > 0 && ((posSign > 0 ? g_trailAnchor - entryPx : entryPx - g_trailAnchor) >= g_wilderAtr * InpBreakevenAtr))
-         stopPx = (posSign > 0) ? MathMax(stopPx, entryPx) : MathMin(stopPx, entryPx);
+      bool beLocked = (InpBreakevenAtr > 0 && ((posSign > 0 ? g_trailAnchor - entryPx : entryPx - g_trailAnchor) >= g_wilderAtr * InpBreakevenAtr));
+      if(beLocked)
+         stopPx = (posSign > 0) ? MathMax(stopPx, entryPx + InpBreakevenOffset) : MathMin(stopPx, entryPx - InpBreakevenOffset);
       if(InpTrailAtr > 0)
          stopPx = (posSign > 0) ? MathMax(stopPx, g_trailAnchor - g_wilderAtr * InpTrailAtr) : MathMin(stopPx, g_trailAnchor + g_wilderAtr * InpTrailAtr);
-      Comment(StringFormat("AuLab 日内突破 %s (%s) | 运行中\n持仓: %s %.2f @ %.2f | 现价: %.2f\n止损线: %.2f (ATR %.2f) | 今日: %d/%d\n点差: %d/%d | 距收盘: %s",
+      Comment(StringFormat("AuLab 日内突破 %s (%s) | 运行中\n持仓: %s %.2f @ %.2f | 现价: %.2f\n止损线: %.2f%s (ATR %.2f) | 今日: %d/%d\n点差: %d/%d | 距收盘: %s",
                            _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : "空单", InpLots, entryPx, bid,
-                           stopPx, g_wilderAtr, g_tradesToday, InpMaxTradesPerDay, spread, InpMaxSpreadPoints, cd));
+                           stopPx, beLocked ? " [已保本]" : "", g_wilderAtr, g_tradesToday, InpMaxTradesPerDay, spread, InpMaxSpreadPoints, cd));
       return;
    }
 
@@ -537,8 +539,9 @@ void OnTick()
          g_trailAnchor = (posSign > 0) ? MathMax(g_trailAnchor, highPx) : MathMin(g_trailAnchor, lowPx);
 
       double stopPx = (posSign > 0) ? (entryPx - atrVal * InpAtrStopMult) : (entryPx + atrVal * InpAtrStopMult);
-      if(InpBreakevenAtr > 0 && ((posSign > 0 ? g_trailAnchor - entryPx : entryPx - g_trailAnchor) >= atrVal * InpBreakevenAtr))
-         stopPx = (posSign > 0) ? MathMax(stopPx, entryPx) : MathMin(stopPx, entryPx);
+      bool beLocked = (InpBreakevenAtr > 0 && ((posSign > 0 ? g_trailAnchor - entryPx : entryPx - g_trailAnchor) >= atrVal * InpBreakevenAtr));
+      if(beLocked)
+         stopPx = (posSign > 0) ? MathMax(stopPx, entryPx + InpBreakevenOffset) : MathMin(stopPx, entryPx - InpBreakevenOffset);
       if(InpTrailAtr > 0)
          stopPx = (posSign > 0) ? MathMax(stopPx, g_trailAnchor - atrVal * InpTrailAtr) : MathMin(stopPx, g_trailAnchor + atrVal * InpTrailAtr);
 

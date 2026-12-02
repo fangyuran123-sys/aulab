@@ -22,9 +22,10 @@ class IntradayBreakoutAtrStrategy(BaseGoldStrategy):
         ParamSpec(name="max_trades_per_day", label="每日最多开仓次数", type="int", default=1, min=1, max=10, step=1),
         ParamSpec(name="close_before_min", label="收盘前强平(分)", type="int", default=15, min=0, max=60, step=5),
         ParamSpec(name="atr_period", label="ATR 周期", type="int", default=14, min=5, max=60, step=1),
-        ParamSpec(name="atr_stop_mult", label="ATR 止损倍数", type="float", default=2.0, min=0.5, max=6.0, step=0.25),
-        ParamSpec(name="breakeven_atr", label="保本触发 ATR 倍数", type="float", default=1.2, min=0.0, max=5.0, step=0.2),
-        ParamSpec(name="trail_atr", label="移动回撤 ATR 倍数(0禁用)", type="float", default=2.0, min=0.0, max=6.0, step=0.25),
+        ParamSpec(name="atr_stop_mult", label="ATR 止损倍数", type="float", default=2.5, min=0.5, max=6.0, step=0.25),
+        ParamSpec(name="breakeven_atr", label="保本触发 ATR 倍数", type="float", default=2.0, min=0.0, max=5.0, step=0.2),
+        ParamSpec(name="breakeven_offset", label="保本点差缓冲(价差)", type="float", default=1.0, min=0.0, max=10.0, step=0.2),
+        ParamSpec(name="trail_atr", label="移动回撤 ATR 倍数(0禁用)", type="float", default=0.0, min=0.0, max=6.0, step=0.25),
         ParamSpec(name="lots", label="固定手数", type="int", default=1, min=1, max=50, step=1),
     )
 
@@ -62,6 +63,7 @@ class IntradayBreakoutAtrStrategy(BaseGoldStrategy):
         low_px = float(self.data.low[0])
         stop_mult = float(self.param("atr_stop_mult"))
         be_atr = float(self.param("breakeven_atr"))
+        be_offset = float(self.param("breakeven_offset"))
         trail_atr = float(self.param("trail_atr"))
 
         if pos > 0:
@@ -69,7 +71,7 @@ class IntradayBreakoutAtrStrategy(BaseGoldStrategy):
             self._trail_anchor = max(self._trail_anchor or entry_px, high_px)
             stop_px = entry_px - atr_val * stop_mult
             if be_atr > 0 and (self._trail_anchor - entry_px) >= atr_val * be_atr:
-                stop_px = max(stop_px, entry_px)
+                stop_px = max(stop_px, entry_px + be_offset)
             if trail_atr > 0:
                 stop_px = max(stop_px, self._trail_anchor - atr_val * trail_atr)
             if close_px <= stop_px:
@@ -81,7 +83,7 @@ class IntradayBreakoutAtrStrategy(BaseGoldStrategy):
             self._trail_anchor = min(self._trail_anchor or entry_px, low_px)
             stop_px = entry_px + atr_val * stop_mult
             if be_atr > 0 and (entry_px - self._trail_anchor) >= atr_val * be_atr:
-                stop_px = min(stop_px, entry_px)
+                stop_px = min(stop_px, entry_px - be_offset)
             if trail_atr > 0:
                 stop_px = min(stop_px, self._trail_anchor + atr_val * trail_atr)
             if close_px >= stop_px:

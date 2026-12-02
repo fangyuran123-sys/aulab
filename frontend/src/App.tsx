@@ -5,15 +5,17 @@ import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
 import { LeaderboardView } from './views/LeaderboardView';
 import { LiveChartView } from './views/LiveChartView';
 import { ReportView } from './views/ReportView';
+import { StrategiesGuideView } from './views/StrategiesGuideView';
 import { SweepView, type WorkbenchPreset } from './views/SweepView';
 import { TelegramAlertsView } from './views/TelegramAlertsView';
 import { WorkbenchView } from './views/WorkbenchView';
 
-type ActiveView = 'live' | 'telegram' | 'leaderboard' | 'workbench' | 'sweep' | 'report' | 'history';
+type ActiveView = 'live' | 'telegram' | 'strategies' | 'leaderboard' | 'workbench' | 'sweep' | 'report' | 'history';
 
 const VALID_VIEWS = new Set<ActiveView>([
   'live',
   'telegram',
+  'strategies',
   'leaderboard',
   'workbench',
   'sweep',
@@ -204,6 +206,14 @@ export function App() {
           <button
             type="button"
             className="nav-btn"
+            aria-current={view === 'strategies' ? 'page' : undefined}
+            onClick={() => setView('strategies')}
+          >
+            策略介绍
+          </button>
+          <button
+            type="button"
+            className="nav-btn"
             aria-current={view === 'workbench' ? 'page' : undefined}
             onClick={() => setView('workbench')}
           >
@@ -261,6 +271,15 @@ export function App() {
         )}
         {view === 'telegram' && (
           <TelegramAlertsView datasources={datasources} strategies={strategies} />
+        )}
+        {view === 'strategies' && (
+          <StrategiesGuideView
+            instruments={instruments}
+            datasources={datasources}
+            strategies={strategies}
+            onApplyToWorkbench={handleApplySweepPreset}
+            onApplyToLive={handleApplyToLive}
+          />
         )}
         {view === 'leaderboard' && (
           <LeaderboardView

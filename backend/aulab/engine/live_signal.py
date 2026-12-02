@@ -19,6 +19,7 @@ from aulab.domain import (
     TradingCostModel,
 )
 from aulab.engine.runner import load_strategy_class, run_backtest_from_df
+from aulab.strategies.builtin.chan_zhongshu import ChanZhongShuTracker
 
 
 def _wilder_atr(df: pd.DataFrame, period: int) -> pd.Series:
@@ -271,6 +272,101 @@ def _extract_overlays_and_hints(
                 forming_hint = f"盘中 RSRS {score:+.3f} < -{threshold:.2f}，等待收盘确认做空"
         else:
             hints.append(f"RSRS 预热样本不足 (需 {period + history + 1} 根，当前 {len(ordered)} 根)")
+
+    elif strategy_id == "builtin_chan_zhongshu":
+        min_bi = int(params.get("min_bi_bars", 4))
+        break_atr = float(params.get("break_atr", 0.8))
+        sl_mult = float(params.get("trail_atr", 5.0))
+        tracker = ChanZhongShuTracker(min_bi_bars=min_bi)
+        zg_vals: list[float] = []
+        zd_vals: list[float] = []
+        highs = ordered["high"].astype(float).tolist()
+        lows = ordered["low"].astype(float).tolist()
+        closes = close.tolist()
+        atrs = atr_series.tolist()
+        last_leave = 0
+        for h_v, l_v, c_v, a_v in zip(highs, lows, closes, atrs, strict=True):
+            atr_num = float(a_v) if pd.notna(a_v) else 0.0
+            _, zs_box, last_leave = tracker.step(h_v, l_v, c_v, atr_num, break_atr)
+            zg_vals.append(zs_box[0] if zs_box is not None else float("nan"))
+            zd_vals.append(zs_box[1] if zs_box is not None else float("nan"))
+
+        zg_series = pd.Series(zg_vals, index=ordered.index)
+        zd_series = pd.Series(zd_vals, index=ordered.index)
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="中枢上沿(ZG)", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, zg_series, min_time)),
+                LiveOverlaySeries(name="中枢下沿(ZD)", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, zd_series, min_time)),
+            ]
+        )
+        if tracker.zs is not None:
+            zg_v, zd_v, _, _ = tracker.zs
+            dir_text = "向上脱离(等三买)" if last_leave > 0 else ("向下脱离(等三卖)" if last_leave < 0 else "中枢震荡中")
+            hints.append(f"中枢 [{zd_v:.2f} ~ {zg_v:.2f}] | {dir_text}")
+            if is_forming_bar and last_leave > 0 and last_px >= zg_v:
+                forming_hint = f"盘中保持在中枢上沿 {zg_v:.2f} 上方，关注底分型三买确认"
+            elif is_forming_bar and last_leave < 0 and last_px <= zd_v:
+                forming_hint = f"盘中压制在中枢下沿 {zd_v:.2f} 下方，关注顶分型三卖确认"
+
+    elif strategy_id == "builtin_adx_regime_dual":
+        dc_p = int(params.get("donchian_period", 30))
+        ema_p = int(params.get("ema_period", 50))
+        z_p = int(params.get("z_period", 20))
+        sl_mult = float(params.get("trend_trail_atr", 4.0))
+        dc_hi = ordered["high"].astype(float).shift(1).rolling(dc_p).max()
+        dc_lo = ordered["low"].astype(float).shift(1).rolling(dc_p).min()
+        ema_line = close.ewm(span=ema_p, adjust=False).mean()
+        z_mean = close.rolling(z_p).mean()
+        z_std = close.rolling(z_p).std(ddof=0).replace(0.0, float("nan"))
+        z_series = (close - z_mean) / z_std
+        overlays.extend(
+            [
+                LiveOverlaySeries(name=f"Donchian上轨({dc_p})", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, dc_hi, min_time)),
+                LiveOverlaySeries(name=f"EMA({ema_p})", color="#3b82f6", points=_series_to_points(ts_unix, ema_line, min_time)),
+                LiveOverlaySeries(name=f"Donchian下轨({dc_p})", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, dc_lo, min_time)),
+            ]
+        )
+        hi_v = float(dc_hi.iloc[-1]) if pd.notna(dc_hi.iloc[-1]) else None
+        lo_v = float(dc_lo.iloc[-1]) if pd.notna(dc_lo.iloc[-1]) else None
+        z_v = float(z_series.iloc[-1]) if pd.notna(z_series.iloc[-1]) else None
+        if hi_v is not None and lo_v is not None and z_v is not None:
+            hints.append(f"Donchian [{lo_v:.2f} ~ {hi_v:.2f}] | Z-score({z_p})={z_v:+.2f}")
+            if is_forming_bar and last_px > hi_v:
+                forming_hint = f"盘中突破 Donchian 上轨 {hi_v:.2f}，关注 ADX 趋势腿做多确认"
+            elif is_forming_bar and last_px < lo_v:
+                forming_hint = f"盘中跌破 Donchian 下轨 {lo_v:.2f}，关注 ADX 趋势腿做空确认"
+
+    elif strategy_id == "builtin_smc_sweep":
+        lb = int(params.get("sweep_lb", 15))
+        ef_p = int(params.get("ema_fast", 20))
+        es_p = int(params.get("ema_slow", 60))
+        sl_mult = float(params.get("trail_atr", 4.5))
+        sw_hi = ordered["high"].astype(float).shift(1).rolling(lb).max()
+        sw_lo = ordered["low"].astype(float).shift(1).rolling(lb).min()
+        ema_f = close.ewm(span=ef_p, adjust=False).mean()
+        ema_s = close.ewm(span=es_p, adjust=False).mean()
+        overlays.extend(
+            [
+                LiveOverlaySeries(name=f"扫荡上轨({lb})", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, sw_hi, min_time)),
+                LiveOverlaySeries(name=f"扫荡下轨({lb})", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, sw_lo, min_time)),
+                LiveOverlaySeries(name=f"EMA({ef_p})", color="#3b82f6", points=_series_to_points(ts_unix, ema_f, min_time)),
+                LiveOverlaySeries(name=f"EMA({es_p})", color="#a855f7", points=_series_to_points(ts_unix, ema_s, min_time)),
+            ]
+        )
+        hi_v = float(sw_hi.iloc[-1]) if pd.notna(sw_hi.iloc[-1]) else None
+        lo_v = float(sw_lo.iloc[-1]) if pd.notna(sw_lo.iloc[-1]) else None
+        ef_v = float(ema_f.iloc[-1]) if pd.notna(ema_f.iloc[-1]) else None
+        es_v = float(ema_s.iloc[-1]) if pd.notna(ema_s.iloc[-1]) else None
+        if hi_v is not None and lo_v is not None and ef_v is not None and es_v is not None:
+            bias_str = "多头偏置" if (ef_v > es_v and last_px > es_v) else ("空头偏置" if (ef_v < es_v and last_px < es_v) else "中性")
+            hints.append(f"{bias_str} | 扫荡区间 [{lo_v:.2f} ~ {hi_v:.2f}]")
+            cur_low = float(ordered["low"].iloc[-1])
+            cur_high = float(ordered["high"].iloc[-1])
+            cur_open = float(ordered["open"].iloc[-1])
+            if is_forming_bar and ef_v > es_v and last_px > es_v and cur_low < lo_v and last_px > lo_v and last_px > cur_open:
+                forming_hint = f"盘中刺穿前低 {lo_v:.2f} 后阳线收回，等待收盘确认做多"
+            elif is_forming_bar and ef_v < es_v and last_px < es_v and cur_high > hi_v and last_px < hi_v and last_px < cur_open:
+                forming_hint = f"盘中刺穿前高 {hi_v:.2f} 后阴线回落，等待收盘确认做空"
 
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])
