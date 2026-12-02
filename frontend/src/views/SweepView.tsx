@@ -743,7 +743,7 @@ export function SweepView({
               </div>
               <button
                 type="button"
-                className="secondary"
+                className="btn btn-primary"
                 onClick={() => void handleAiAudit()}
                 disabled={aiAuditLoading || sweepDetail.result.trials.length === 0}
               >
@@ -751,7 +751,7 @@ export function SweepView({
               </button>
             </div>
             {aiAuditError && (
-              <div className="error-text" style={{ marginBottom: 8, fontSize: 12 }}>
+              <div className="neg" style={{ marginBottom: 8, fontSize: 12 }}>
                 {aiAuditError}
               </div>
             )}

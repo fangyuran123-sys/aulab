@@ -767,6 +767,14 @@ export function LiveChartView({
           </button>
           <button
             type="button"
+            className="btn btn-primary"
+            disabled={aiLoading || !snapshot}
+            onClick={() => void handleRunAiReview()}
+          >
+            {aiLoading ? 'AI 体检中...' : 'AI 信号体检'}
+          </button>
+          <button
+            type="button"
             className={soundEnabled ? 'btn btn-primary' : 'btn'}
             onClick={() => {
               const next = !soundEnabled;
@@ -1042,6 +1050,46 @@ export function LiveChartView({
               })()
             )}
 
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={aiLoading || !snapshot}
+                onClick={() => void handleRunAiReview()}
+              >
+                {aiLoading ? 'StartLux AI 决策评估中...' : 'StartLux-Decision 信号体检'}
+              </button>
+              {aiError && <div className="neg" style={{ fontSize: 12 }}>{aiError}</div>}
+              {aiReview && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: 'var(--surface-alt)',
+                    border: '1px solid var(--border)',
+                    fontSize: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, color: 'var(--text)' }}>{aiReview.summary}</div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {aiReview.execute_prob !== null && aiReview.execute_prob !== undefined && (
+                      <span className={`badge ${aiReview.execute_prob >= 0.6 ? 'pos' : ''}`}>
+                        可执行 {(aiReview.execute_prob * 100).toFixed(0)}%
+                      </span>
+                    )}
+                    {aiReview.quality_score !== null && aiReview.quality_score !== undefined && (
+                      <span className="badge">评分 {aiReview.quality_score.toFixed(1)} / 5</span>
+                    )}
+                    <span className="badge">{aiReview.latency_ms.toFixed(0)} ms</span>
+                  </div>
+                  <div style={{ color: 'var(--muted)', fontSize: 11 }}>{aiReview.model}</div>
+                </div>
+              )}
+            </div>
+
             <div className="kpi-grid" style={{ gridTemplateColumns: '1fr 1fr', marginBottom: 0 }}>
               <div className="kpi-card">
                 <div className="kpi-label">当前波动建议止损距</div>
@@ -1084,46 +1132,6 @@ export function LiveChartView({
                 ))}
               </div>
             )}
-
-            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={aiLoading || !snapshot}
-                onClick={() => void handleRunAiReview()}
-              >
-                {aiLoading ? 'StartLux AI 决策评估中...' : 'StartLux-Decision 信号体检'}
-              </button>
-              {aiError && <div className="neg" style={{ fontSize: 12 }}>{aiError}</div>}
-              {aiReview && (
-                <div
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    background: 'var(--surface-alt)',
-                    border: '1px solid var(--border)',
-                    fontSize: 12,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 6,
-                  }}
-                >
-                  <div style={{ fontWeight: 700, color: 'var(--text)' }}>{aiReview.summary}</div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {aiReview.execute_prob !== null && aiReview.execute_prob !== undefined && (
-                      <span className={`badge ${aiReview.execute_prob >= 0.6 ? 'pos' : ''}`}>
-                        可执行 {(aiReview.execute_prob * 100).toFixed(0)}%
-                      </span>
-                    )}
-                    {aiReview.quality_score !== null && aiReview.quality_score !== undefined && (
-                      <span className="badge">评分 {aiReview.quality_score.toFixed(1)} / 5</span>
-                    )}
-                    <span className="badge">{aiReview.latency_ms.toFixed(0)} ms</span>
-                  </div>
-                  <div style={{ color: 'var(--muted)', fontSize: 11 }}>{aiReview.model}</div>
-                </div>
-              )}
-            </div>
           </section>
 
           <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
