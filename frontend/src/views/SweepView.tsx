@@ -14,6 +14,7 @@ import type {
   SweepRequestPayload,
   SweepRunDetail,
   SweepRunSummary,
+  SweepTrialAiAudit,
   TradingCostModel,
 } from '../api/types';
 
@@ -106,6 +107,11 @@ export function SweepView({
   const [heatY, setHeatY] = useState<string>('');
   const heatmapRef = useRef<HTMLDivElement | null>(null);
 
+  const [aiAudits, setAiAudits] = useState<Record<number, SweepTrialAiAudit>>({});
+  const [aiAuditModel, setAiAuditModel] = useState<string>('');
+  const [aiAuditLoading, setAiAuditLoading] = useState(false);
+  const [aiAuditError, setAiAuditError] = useState<string>('');
+
   useEffect(() => {
     if (!strategyId && strategies.length > 0) {
       setStrategyId(strategies[0].id);
@@ -193,6 +199,12 @@ export function SweepView({
       stopped = true;
       window.clearInterval(timer);
     };
+  }, [activeSweepId]);
+
+  useEffect(() => {
+    setAiAudits({});
+    setAiAuditModel('');
+    setAiAuditError('');
   }, [activeSweepId]);
 
   const scannedAxes = useMemo(() => axes.filter((a) => a.mode !== 'fixed'), [axes]);
@@ -313,6 +325,9 @@ export function SweepView({
         close_on_end: closeOnEnd,
       };
       setSelectedTrialIdx(null);
+      setAiAudits({});
+      setAiAuditModel('');
+      setAiAuditError('');
       const res = await api.submitSweep(payload);
       setActiveSweepId(res.sweep_id);
     } catch (err) {
@@ -323,6 +338,25 @@ export function SweepView({
   async function handleCancelSweep() {
     if (!activeSweepId) return;
     await api.cancelSweep(activeSweepId);
+  }
+
+  async function handleAiAudit() {
+    if (!sweepDetail?.id) return;
+    setAiAuditLoading(true);
+    setAiAuditError('');
+    try {
+      const res = await api.auditSweepAi(sweepDetail.id, 3);
+      const map: Record<number, SweepTrialAiAudit> = {};
+      for (const item of res.audits) {
+        map[item.trial_index] = item;
+      }
+      setAiAudits(map);
+      setAiAuditModel(res.model);
+    } catch (err) {
+      setAiAuditError(String(err));
+    } finally {
+      setAiAuditLoading(false);
+    }
   }
 
   const instDatasources = datasources.filter((d) => d.instrument === instrument);
@@ -683,15 +717,44 @@ export function SweepView({
           )}
 
           <section className="card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
-              <strong>
-                寻优排行榜（样本内 {sweepDetail.result.is_bars} 根
-                {sweepDetail.result.oos_bars > 0
-                  ? ` · 样本外盲测 ${sweepDetail.result.oos_bars} 根`
-                  : ''}
-                ）
-              </strong>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+                marginBottom: 8,
+              }}
+            >
+              <div>
+                <strong>
+                  寻优排行榜（样本内 {sweepDetail.result.is_bars} 根
+                  {sweepDetail.result.oos_bars > 0
+                    ? ` · 样本外盲测 ${sweepDetail.result.oos_bars} 根`
+                    : ''}
+                  ）
+                </strong>
+                {aiAuditModel && (
+                  <span className="muted" style={{ fontSize: 12, marginLeft: 8 }}>
+                    已审计 Top {Object.keys(aiAudits).length} · {aiAuditModel}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => void handleAiAudit()}
+                disabled={aiAuditLoading || sweepDetail.result.trials.length === 0}
+              >
+                {aiAuditLoading ? 'AI 体检中...' : 'StartLux AI 过拟合体检 (Top 3)'}
+              </button>
             </div>
+            {aiAuditError && (
+              <div className="error-text" style={{ marginBottom: 8, fontSize: 12 }}>
+                {aiAuditError}
+              </div>
+            )}
             <div tabIndex={0} role="region" aria-label="寻优排行榜" className="table-wrapper">
               <table>
                 <thead>
@@ -707,6 +770,7 @@ export function SweepView({
                     <th>OOS 回撤</th>
                     <th>OOS 笔数</th>
                     <th>多起点胜率 / 均值 / 最差</th>
+                    <th>AI 体检</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -756,6 +820,32 @@ export function SweepView({
                         ) : (
                           '--'
                         )}
+                      </td>
+                      <td>
+                        {(() => {
+                          const audit = aiAudits[t.trial_index];
+                          if (!audit) return <span className="muted">--</span>;
+                          const labelMap: Record<string, string> = {
+                            live_candidate: '可实盘',
+                            needs_caution: '需谨慎',
+                            reject_overfit: '疑似过拟合',
+                          };
+                          const cls =
+                            audit.verdict_choice === 'live_candidate'
+                              ? 'pos'
+                              : audit.verdict_choice === 'reject_overfit'
+                                ? 'neg'
+                                : '';
+                          return (
+                            <span style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                              <strong className={cls}>
+                                {labelMap[audit.verdict_choice ?? ''] ?? audit.verdict_choice ?? '--'}
+                              </strong>{' '}
+                              · 稳健 {audit.robust_score.toFixed(1)}/5 · 过拟合{' '}
+                              {(audit.overfit_prob * 100).toFixed(0)}%
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td>
                         <button

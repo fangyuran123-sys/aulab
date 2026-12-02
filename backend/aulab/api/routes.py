@@ -44,8 +44,12 @@ from aulab.domain import (
     PortfolioAnalysisResponse,
     PortfolioAnalyzeRequest,
     PortfolioSimulateRequest,
+    SignalAiReviewResponse,
     StrategySummary,
+    SweepAiAuditRequest,
+    SweepAiAuditResponse,
     SweepRequest,
+    SweepTrialResult,
     TelegramConfigUpdate,
     TelegramConfigView,
     TelegramTestRequest,
@@ -53,6 +57,7 @@ from aulab.domain import (
     TradingCostModel,
 )
 from aulab.engine.arena import build_arena_candidates
+from aulab.engine.decision_ai import audit_sweep_trials, review_live_signal
 from aulab.engine.live_signal import build_live_chart_snapshot
 from aulab.engine.portfolio import PortfolioLegInput, analyze_portfolio_legs
 from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
@@ -869,19 +874,53 @@ async def cancel_sweep(sweep_id: str, request: Request) -> dict[str, Any]:
         return {"id": r.id, "status": r.status, "terminated_process": killed}
 
 
+@router.post("/sweeps/{sweep_id}/ai-audit", response_model=SweepAiAuditResponse)
+async def ai_audit_sweep(
+    sweep_id: str,
+    body: SweepAiAuditRequest,
+    request: Request,
+) -> SweepAiAuditResponse:
+    """Audit top sweep trials for IS/OOS overfitting via StartLux-Decision."""
+    store = _store(request)
+    settings = _settings(request)
+    if not settings.decision_enabled:
+        raise HTTPException(status_code=503, detail="StartLux Decision integration is disabled")
+    with store.session() as db:
+        r = db.get(SweepRunRow, sweep_id)
+        if not r:
+            raise HTTPException(status_code=404, detail="Sweep run not found")
+        if r.status != "succeeded" or not r.results_json:
+            raise HTTPException(status_code=400, detail="AI audit requires a succeeded sweep run")
+        parsed = json.loads(r.results_json)
+        trials = [SweepTrialResult(**t) for t in (parsed.get("trials") or [])]
+        strategy_name = r.strategy_name
+        instrument = r.instrument
+        timeframe = r.timeframe
+
+    try:
+        return await asyncio.to_thread(
+            audit_sweep_trials,
+            strategy_name,
+            instrument,
+            timeframe,
+            trials,
+            settings,
+            body.top_n,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"StartLux AI audit failed: {exc}") from exc
+
+
 # --- Live Chart & Manual Signal Assistant -----------------------------------
 
 
-@router.post("/live-chart", response_model=LiveChartResponse)
-async def get_live_chart(payload: LiveChartRequest, request: Request) -> LiveChartResponse:
-    """Return latest OHLCV bars, strategy overlay lines, and closed-bar manual signals."""
-    store = _store(request)
-    settings = _settings(request)
-    summary, ds_mapping = _resolve_strategy_and_ds(
-        payload.strategy_id, payload.datasource_id, payload.timeframe, store
-    )
+def _build_live_snapshot_sync(
+    payload: LiveChartRequest,
+    summary: StrategySummary,
+    ds_mapping: DataSourceMapping,
+    settings: Settings,
+) -> LiveChartResponse:
     now_utc = datetime.now(UTC)
-    # Extra days ensure EMA(200) and multi-week channels are fully warmed up.
     if payload.timeframe == "1m":
         fetch_days = 3
     elif payload.timeframe == "5m":
@@ -892,35 +931,63 @@ async def get_live_chart(payload: LiveChartRequest, request: Request) -> LiveCha
         fetch_days = max(payload.lookback_days, 10)
     start_utc = now_utc - timedelta(days=fetch_days)
     end_utc = now_utc + timedelta(minutes=5)
+    raw_df = load_bars_df(
+        mapping=ds_mapping,
+        default_dsn=settings.market_pg_dsn,
+        start_time=start_utc,
+        end_time=end_utc,
+        contract=payload.contract,
+    )
+    return build_live_chart_snapshot(
+        raw_df=raw_df,
+        strategy_code=summary.code,
+        instrument=payload.instrument,
+        contract=payload.contract or ds_mapping.symbol_pattern,
+        timeframe=payload.timeframe,
+        source_timeframe=ds_mapping.source_timeframe,
+        user_params=payload.params,
+        manual_lots=payload.manual_lots,
+        lot_oz=payload.lot_oz,
+        now_utc=now_utc,
+        trade_start_time=payload.trade_start_time,
+    )
 
-    def _compute() -> LiveChartResponse:
-        raw_df = load_bars_df(
-            mapping=ds_mapping,
-            default_dsn=settings.market_pg_dsn,
-            start_time=start_utc,
-            end_time=end_utc,
-            contract=payload.contract,
-        )
-        return build_live_chart_snapshot(
-            raw_df=raw_df,
-            strategy_code=summary.code,
-            instrument=payload.instrument,
-            contract=payload.contract or ds_mapping.symbol_pattern,
-            timeframe=payload.timeframe,
-            source_timeframe=ds_mapping.source_timeframe,
-            user_params=payload.params,
-            manual_lots=payload.manual_lots,
-            lot_oz=payload.lot_oz,
-            now_utc=now_utc,
-            trade_start_time=payload.trade_start_time,
-        )
 
+@router.post("/live-chart", response_model=LiveChartResponse)
+async def get_live_chart(payload: LiveChartRequest, request: Request) -> LiveChartResponse:
+    """Return latest OHLCV bars, strategy overlay lines, and closed-bar manual signals."""
+    store = _store(request)
+    settings = _settings(request)
+    summary, ds_mapping = _resolve_strategy_and_ds(
+        payload.strategy_id, payload.datasource_id, payload.timeframe, store
+    )
     try:
-        return await asyncio.to_thread(_compute)
+        return await asyncio.to_thread(_build_live_snapshot_sync, payload, summary, ds_mapping, settings)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Live chart computation failed: {exc}") from exc
+
+
+@router.post("/live-chart/ai-review", response_model=SignalAiReviewResponse)
+async def ai_review_live_chart(payload: LiveChartRequest, request: Request) -> SignalAiReviewResponse:
+    """Evaluate latest live chart signal & market setup via StartLux-Decision."""
+    store = _store(request)
+    settings = _settings(request)
+    if not settings.decision_enabled:
+        raise HTTPException(status_code=503, detail="StartLux Decision integration is disabled")
+    summary, ds_mapping = _resolve_strategy_and_ds(
+        payload.strategy_id, payload.datasource_id, payload.timeframe, store
+    )
+    try:
+        snapshot = await asyncio.to_thread(
+            _build_live_snapshot_sync, payload, summary, ds_mapping, settings
+        )
+        return await asyncio.to_thread(review_live_signal, snapshot, snapshot.latest_signal, settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"StartLux AI review failed: {exc}") from exc
 
 
 # --- Telegram Signal Push Configuration -------------------------------------

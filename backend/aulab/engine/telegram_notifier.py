@@ -21,8 +21,10 @@ from aulab.domain import (
     DataSourceMapping,
     LiveChartResponse,
     LiveSignalEvent,
+    SignalAiReviewResponse,
     TelegramWatchTarget,
 )
+from aulab.engine.decision_ai import review_live_signal
 from aulab.engine.live_signal import build_live_chart_snapshot
 from aulab.strategies.builtin import BUILTIN_STRATEGIES
 
@@ -112,6 +114,7 @@ def format_telegram_signal(
     snapshot: LiveChartResponse,
     signal: LiveSignalEvent,
     rule_name: str = "",
+    ai_review: SignalAiReviewResponse | None = None,
 ) -> str:
     """Format a newly closed bar signal into a concise mobile-friendly Telegram alert."""
     action_map = {
@@ -157,6 +160,8 @@ def format_telegram_signal(
     reason_zh = _humanize_reason(signal.reason)
     if reason_zh:
         lines.append(f"📝 <b>说明</b>：{html.escape(reason_zh)}")
+    if ai_review is not None:
+        lines.append(f"🤖 <b>AI 复核</b>：{html.escape(ai_review.summary)}")
     lines.append(f"🕒 <b>K线时间</b>：{ts_bj}（北京时间）")
     return "\n".join(lines)
 
@@ -310,11 +315,18 @@ def check_and_notify_once(
             seen_ids.append(dedup_key)
             continue
 
+        ai_review: SignalAiReviewResponse | None = None
+        if settings.decision_enabled and sig.action in ("BUY", "SELL"):
+            try:
+                ai_review = review_live_signal(snap, sig, settings)
+            except Exception as exc:
+                logger.warning("StartLux AI review skipped for %s: %s", watch.strategy_id, exc)
+
         try:
             send_telegram_message(
                 bot_token,
                 target_chat,
-                format_telegram_signal(snap, sig, rule_name=watch.name),
+                format_telegram_signal(snap, sig, rule_name=watch.name, ai_review=ai_review),
             )
             seen_set.add(dedup_key)
             seen_ids.append(dedup_key)

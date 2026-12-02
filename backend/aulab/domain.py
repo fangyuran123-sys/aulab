@@ -728,3 +728,39 @@ class PortfolioAnalysisResponse(BaseModel):
     correlation_labels: list[str]
     correlation_matrix: list[list[float]]
     curve: list[PortfolioCurvePoint]
+
+
+class SignalAiReviewResponse(BaseModel):
+    """Structured StartLux-Decision review for a live chart signal or market state."""
+
+    model: str
+    latency_ms: float = 0.0
+    regime_choice: str | None = None
+    regime_confidence: float | None = None
+    execute_prob: float | None = None
+    quality_score: float | None = None
+    quality_probs: dict[str, float] = Field(default_factory=dict)
+    summary: str
+
+
+class SweepTrialAiAudit(BaseModel):
+    """StartLux-Decision overfitting and robustness evaluation for one sweep trial."""
+
+    trial_index: int
+    overfit_prob: float
+    robust_score: float
+    verdict_choice: str | None = None
+    verdict_confidence: float | None = None
+
+
+class SweepAiAuditRequest(BaseModel):
+    """Request payload to audit top sweep trials with StartLux-Decision."""
+
+    top_n: int = Field(default=6, ge=1, le=12)
+
+
+class SweepAiAuditResponse(BaseModel):
+    """Aggregated StartLux-Decision audit across top sweep trials."""
+
+    model: str
+    audits: list[SweepTrialAiAudit]

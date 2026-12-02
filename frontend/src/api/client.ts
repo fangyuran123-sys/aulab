@@ -15,7 +15,9 @@ import type {
   PortfolioAnalysisResponse,
   PortfolioAnalyzePayload,
   PortfolioSimulatePayload,
+  SignalAiReviewResponse,
   StrategySummary,
+  SweepAiAuditResponse,
   SweepRequestPayload,
   SweepRunDetail,
   SweepRunSummary,
@@ -142,5 +144,17 @@ export const api = {
     apiFetch<PortfolioAnalysisResponse>('/api/portfolio/simulate', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  reviewLiveChartAi: (payload: LiveChartRequestPayload) =>
+    apiFetch<SignalAiReviewResponse>('/api/live-chart/ai-review', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  auditSweepAi: (sweepId: string, topN = 6) =>
+    apiFetch<SweepAiAuditResponse>(`/api/sweeps/${sweepId}/ai-audit`, {
+      method: 'POST',
+      body: JSON.stringify({ top_n: topN }),
     }),
 };

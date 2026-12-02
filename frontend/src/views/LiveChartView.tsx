@@ -14,6 +14,7 @@ import type {
   LiveChartPreset,
   LiveChartResponse,
   LiveSignalEvent,
+  SignalAiReviewResponse,
   StrategySummary,
 } from '../api/types';
 
@@ -281,6 +282,9 @@ export function LiveChartView({
   const [countdownText, setCountdownText] = useState<string>('--:--');
   const [copiedLabel, setCopiedLabel] = useState<string>('');
   const [tgSummary, setTgSummary] = useState<{ enabled: boolean; count: number } | null>(null);
+  const [aiReview, setAiReview] = useState<SignalAiReviewResponse | null>(null);
+  const [aiLoading, setAiLoading] = useState<boolean>(false);
+  const [aiError, setAiError] = useState<string>('');
 
   const chartWrapRef = useRef<HTMLDivElement | null>(null);
   const chartApiRef = useRef<IChartApi | null>(null);
@@ -354,6 +358,36 @@ export function LiveChartView({
       }
     })();
   }, []);
+
+  useEffect(() => {
+    setAiReview(null);
+    setAiError('');
+  }, [strategyId, timeframe, datasourceId]);
+
+  async function handleRunAiReview() {
+    if (!datasourceId || !strategyId) return;
+    setAiError('');
+    setAiLoading(true);
+    try {
+      const res = await api.reviewLiveChartAi({
+        datasource_id: datasourceId,
+        instrument: 'XAU',
+        contract: 'XAUUSD.OTC',
+        timeframe,
+        strategy_id: strategyId,
+        params,
+        lookback_days: timeframe === '1h' ? 20 : 12,
+        manual_lots: manualLots,
+        lot_oz: 100,
+        trade_start_time: tradeStartTime,
+      });
+      setAiReview(res);
+    } catch (err) {
+      setAiError(String(err));
+    } finally {
+      setAiLoading(false);
+    }
+  }
 
   useEffect(() => {
     if (!unreadAlert) {
@@ -1050,6 +1084,46 @@ export function LiveChartView({
                 ))}
               </div>
             )}
+
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={aiLoading || !snapshot}
+                onClick={() => void handleRunAiReview()}
+              >
+                {aiLoading ? 'StartLux AI 决策评估中...' : 'StartLux-Decision 信号体检'}
+              </button>
+              {aiError && <div className="neg" style={{ fontSize: 12 }}>{aiError}</div>}
+              {aiReview && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: 'var(--surface-alt)',
+                    border: '1px solid var(--border)',
+                    fontSize: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, color: 'var(--text)' }}>{aiReview.summary}</div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {aiReview.execute_prob !== null && aiReview.execute_prob !== undefined && (
+                      <span className={`badge ${aiReview.execute_prob >= 0.6 ? 'pos' : ''}`}>
+                        可执行 {(aiReview.execute_prob * 100).toFixed(0)}%
+                      </span>
+                    )}
+                    {aiReview.quality_score !== null && aiReview.quality_score !== undefined && (
+                      <span className="badge">评分 {aiReview.quality_score.toFixed(1)} / 5</span>
+                    )}
+                    <span className="badge">{aiReview.latency_ms.toFixed(0)} ms</span>
+                  </div>
+                  <div style={{ color: 'var(--muted)', fontSize: 11 }}>{aiReview.model}</div>
+                </div>
+              )}
+            </div>
           </section>
 
           <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

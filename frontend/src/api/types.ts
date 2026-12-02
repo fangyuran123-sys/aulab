@@ -596,3 +596,27 @@ export interface PortfolioAnalysisResponse {
   correlation_matrix: number[][];
   curve: PortfolioCurvePoint[];
 }
+
+export interface SignalAiReviewResponse {
+  model: string;
+  latency_ms: number;
+  regime_choice?: string | null;
+  regime_confidence?: number | null;
+  execute_prob?: number | null;
+  quality_score?: number | null;
+  quality_probs: Record<string, number>;
+  summary: string;
+}
+
+export interface SweepTrialAiAudit {
+  trial_index: number;
+  overfit_prob: number;
+  robust_score: number;
+  verdict_choice?: string | null;
+  verdict_confidence?: number | null;
+}
+
+export interface SweepAiAuditResponse {
+  model: string;
+  audits: SweepTrialAiAudit[];
+}
