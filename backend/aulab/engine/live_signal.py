@@ -368,6 +368,51 @@ def _extract_overlays_and_hints(
             elif is_forming_bar and ef_v < es_v and last_px < es_v and cur_high > hi_v and last_px < hi_v and last_px < cur_open:
                 forming_hint = f"盘中刺穿前高 {hi_v:.2f} 后阴线回落，等待收盘确认做空"
 
+    elif strategy_id == "builtin_hawkes_exhaustion":
+        lb = int(params.get("swing_lb", 10))
+        ema_p = int(params.get("ema_trend", 0))
+        sl_mult = float(params.get("trail_atr", 2.5))
+        sw_hi = ordered["high"].astype(float).shift(1).rolling(lb).max()
+        sw_lo = ordered["low"].astype(float).shift(1).rolling(lb).min()
+        overlays.extend(
+            [
+                LiveOverlaySeries(name=f"刺破上轨({lb})", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, sw_hi, min_time)),
+                LiveOverlaySeries(name=f"刺破下轨({lb})", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, sw_lo, min_time)),
+            ]
+        )
+        if ema_p > 0:
+            ema_line = close.ewm(span=ema_p, adjust=False).mean()
+            overlays.append(LiveOverlaySeries(name=f"EMA({ema_p})", color="#3b82f6", points=_series_to_points(ts_unix, ema_line, min_time)))
+        hi_v = float(sw_hi.iloc[-1]) if pd.notna(sw_hi.iloc[-1]) else None
+        lo_v = float(sw_lo.iloc[-1]) if pd.notna(sw_lo.iloc[-1]) else None
+        if hi_v is not None and lo_v is not None:
+            hints.append(f"Hawkes 流动性区间 [{lo_v:.2f} ~ {hi_v:.2f}]")
+
+    elif strategy_id == "builtin_rough_vol_hjb":
+        ema_p = int(params.get("ema_period", 60))
+        dc_lb = int(params.get("dc_lb", 20))
+        rv_f = int(params.get("rv_fast", 6))
+        rv_s = int(params.get("rv_slow", 48))
+        sl_mult = float(params.get("init_trail_atr", 4.5))
+        ema_line = close.ewm(span=ema_p, adjust=False).mean()
+        dc_hi = ordered["high"].astype(float).shift(1).rolling(dc_lb).max()
+        dc_lo = ordered["low"].astype(float).shift(1).rolling(dc_lb).min()
+        overlays.extend(
+            [
+                LiveOverlaySeries(name=f"突破上轨({dc_lb})", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, dc_hi, min_time)),
+                LiveOverlaySeries(name=f"EMA({ema_p})", color="#3b82f6", points=_series_to_points(ts_unix, ema_line, min_time)),
+                LiveOverlaySeries(name=f"突破下轨({dc_lb})", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, dc_lo, min_time)),
+            ]
+        )
+        lr = np.log((close / close.shift(1)).clip(lower=1e-9))
+        rv_fast_v = lr.rolling(rv_f).std(ddof=0).iloc[-1]
+        rv_slow_v = lr.rolling(rv_s).std(ddof=0).iloc[-1]
+        if pd.notna(rv_fast_v) and pd.notna(rv_slow_v) and float(rv_slow_v) > 1e-9:
+            ratio_v = float(rv_fast_v) / float(rv_slow_v)
+            hints.append(f"RoughVol 比值 RV{rv_f}/RV{rv_s}={ratio_v:.2f}")
+            if is_forming_bar and ratio_v >= float(params.get("breakout_vol_ratio", 1.2)):
+                forming_hint = f"波动率聚类升温 (RV比={ratio_v:.2f})，关注通道突破收盘确认"
+
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])
         ema_macro = close.ewm(span=macro_p, adjust=False).mean()

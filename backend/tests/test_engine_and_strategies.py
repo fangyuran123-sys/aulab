@@ -697,3 +697,154 @@ def test_adx_regime_dual_strategy_trades_and_loads_from_snapshot() -> None:
     )
     assert len(events) >= 2
     assert len(res.trades) >= 1
+
+
+def test_hawkes_exhaustion_strategy_catches_cascade_and_loads_from_snapshot() -> None:
+    from aulab.strategies.builtin import hawkes_exhaustion
+
+    discovered = discover_builtin_strategies()
+    assert "builtin_hawkes_exhaustion" in discovered
+    loaded_cls = load_strategy_class(inspect.getsource(hawkes_exhaustion))
+    assert loaded_cls.strategy_id == "builtin_hawkes_exhaustion"
+
+    base = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    rows = []
+    # 35 quiet oscillating bars followed by a 3-bar bearish cascade and lower-wick exhaustion rebound.
+    for i in range(35):
+        c = 3600.0 + (1.0 if i % 2 == 0 else -1.0)
+        rows.append(
+            {
+                "timestamp": base + timedelta(minutes=15 * i),
+                "open": c - 0.5,
+                "high": c + 1.2,
+                "low": c - 1.2,
+                "close": c,
+                "volume": 120.0,
+            }
+        )
+    cascade = [
+        (3599.0, 3600.0, 3585.0, 3586.0),
+        (3586.0, 3587.0, 3566.0, 3568.0),
+        (3568.0, 3569.0, 3544.0, 3546.0),
+        # Exhaustion pinbar: deep lower wick sweep + strong bullish rejection close
+        (3546.0, 3553.0, 3530.0, 3552.0),
+    ] + [(3552.0 + j * 4.0, 3555.0 + j * 4.0, 3551.0 + j * 4.0, 3555.0 + j * 4.0) for j in range(1, 10)]
+    for k, (o, h, l_px, c) in enumerate(cascade):
+        rows.append(
+            {
+                "timestamp": base + timedelta(minutes=15 * (35 + k)),
+                "open": o,
+                "high": h,
+                "low": l_px,
+                "close": c,
+                "volume": 250.0,
+            }
+        )
+
+    bars = pd.DataFrame(rows)
+    events: list[dict[str, object]] = []
+    res, _, logs = run_backtest_from_df(
+        bars,
+        loaded_cls,
+        "XAU",
+        "15m",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        {
+            "decay_half_life": 4.0,
+            "shock_atr": 0.8,
+            "quantile_lb": 32,
+            "quantile_pct": 0.80,
+            "cluster_window": 2,
+            "wick_ratio": 0.35,
+            "swing_lb": 8,
+            "atr_period": 10,
+            "stop_atr": 1.5,
+            "tp_atr": 2.5,
+        },
+        close_on_end=True,
+        signal_events_out=events,
+    )
+    assert any(e["action"] == "BUY" for e in events)
+    assert any("Hawkes bear exhaustion long" in line for line in logs)
+    assert len(res.trades) >= 1
+
+
+def test_rough_vol_hjb_strategy_triggers_cluster_breakout_and_hjb_exit() -> None:
+    from aulab.strategies.builtin import rough_vol_hjb
+
+    discovered = discover_builtin_strategies()
+    assert "builtin_rough_vol_hjb" in discovered
+    loaded_cls = load_strategy_class(inspect.getsource(rough_vol_hjb))
+    assert loaded_cls.strategy_id == "builtin_rough_vol_hjb"
+
+    base = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    rows = []
+    # Quiet consolidation followed by a high-volatility breakout cluster, then sideways stall for HJB exit.
+    for i in range(42):
+        c = 3600.0 + (0.6 if i % 2 == 0 else -0.6)
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": c - 0.3,
+                "high": c + 0.8,
+                "low": c - 0.8,
+                "close": c,
+                "volume": 100.0,
+            }
+        )
+    for j in range(6):
+        o = 3601.0 + j * 6.0
+        c = o + 5.5
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=42 + j),
+                "open": o,
+                "high": c + 1.5,
+                "low": o - 1.0,
+                "close": c,
+                "volume": 240.0,
+            }
+        )
+    stall_base = 3636.0
+    for k in range(20):
+        c = stall_base + (0.5 if k % 2 == 0 else -0.5)
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=48 + k),
+                "open": c - 0.2,
+                "high": c + 0.7,
+                "low": c - 0.7,
+                "close": c,
+                "volume": 100.0,
+            }
+        )
+
+    bars = pd.DataFrame(rows)
+    events: list[dict[str, object]] = []
+    res, _, logs = run_backtest_from_df(
+        bars,
+        loaded_cls,
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        {
+            "rv_fast": 4,
+            "rv_slow": 24,
+            "ema_period": 20,
+            "dc_lb": 10,
+            "breakout_vol_ratio": 1.15,
+            "atr_period": 10,
+            "init_stop_atr": 2.0,
+            "init_trail_atr": 3.5,
+            "min_trail_atr": 1.0,
+            "time_decay_rate": 0.15,
+            "max_hold_bars": 12,
+            "min_progress_atr": 3.0,
+        },
+        close_on_end=True,
+        signal_events_out=events,
+    )
+    assert any(e["action"] == "BUY" for e in events)
+    assert any("RoughVol breakout long" in line for line in logs)
+    assert any("hjb_" in line for line in logs)
+    assert len(res.trades) >= 1
