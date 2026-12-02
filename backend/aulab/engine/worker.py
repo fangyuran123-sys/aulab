@@ -23,6 +23,7 @@ from aulab.data.session import (
 from aulab.db.market_pg import load_bars_df
 from aulab.domain import DataSourceMapping, RolloverEvent, TradingCostModel
 from aulab.engine.arena import run_arena_job
+from aulab.engine.portfolio import run_portfolio_simulation_job
 from aulab.engine.runner import load_strategy_class, run_backtest_from_df
 from aulab.engine.sweep import run_multi_start_on_df, run_sweep_on_df
 
@@ -75,6 +76,8 @@ def execute_worker_job(
     """Execute one backtest, parameter sweep, multi-start, or arena job inside the worker subprocess."""
     if job.get("mode") == "arena":
         return {"entries": run_arena_job(job, progress_cb=progress_cb)}
+    if job.get("mode") == "portfolio_simulate":
+        return run_portfolio_simulation_job(job)
 
     prepared_df, rollovers, eval_start_time = _load_prepared_bars(job)
     cost = TradingCostModel(**job["cost"])

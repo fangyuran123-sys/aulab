@@ -7,6 +7,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 InstrumentCode = Literal["AU", "GC", "XAU"]
+CurrencyCode = Literal["CNY", "USD"]
 AssetType = Literal["futures", "spot"]
 RollAdjustMethod = Literal["backward_additive", "ratio", "raw"]
 CommissionMode = Literal["per_lot", "ratio"]
@@ -624,3 +625,106 @@ class ArenaRunDetail(BaseModel):
     error_message: str | None = None
     created_at: datetime | None = None
     finished_at: datetime | None = None
+
+
+class PortfolioSavedLegSpec(BaseModel):
+    """Reference to a completed Backtest Run included in a portfolio analysis."""
+
+    run_id: str
+    weight: float = Field(default=1.0, gt=0.0, le=100.0)
+    label: str | None = None
+
+
+class PortfolioAnalyzeRequest(BaseModel):
+    """Analyze correlation and combined equity curve from saved Backtest Runs."""
+
+    items: list[PortfolioSavedLegSpec] = Field(min_length=2, max_length=8)
+    base_capital: float = Field(default=10000.0, gt=0.0, le=1e9)
+
+
+class PortfolioSimulateLegSpec(BaseModel):
+    """One strategy leg specification for a parallel portfolio simulation."""
+
+    strategy_id: str
+    timeframe: Literal["1m", "5m", "15m", "1h", "1d"] = "1h"
+    params: dict[str, Any] = Field(default_factory=dict)
+    weight: float = Field(default=1.0, gt=0.0, le=100.0)
+    label: str | None = None
+
+
+class PortfolioSimulateRequest(BaseModel):
+    """Run multiple strategies on shared market data and combine their equity curves."""
+
+    instrument: InstrumentCode = "XAU"
+    datasource_id: str = "xau-market-1m"
+    contract_mode: Literal["continuous", "single"] = "single"
+    contract: str | None = "XAUUSD.OTC"
+    roll_adjust: RollAdjustMethod = "backward_additive"
+    start_time: datetime
+    end_time: datetime
+    warmup_bars: int = Field(default=250, ge=0, le=1000)
+    close_on_end: bool = True
+    cost_override: TradingCostModel | None = None
+    base_capital: float = Field(default=10000.0, gt=0.0, le=1e9)
+    legs: list[PortfolioSimulateLegSpec] = Field(min_length=2, max_length=8)
+
+
+class PortfolioLegSummary(BaseModel):
+    """Per-leg aligned performance summary over the shared overlap window."""
+
+    label: str
+    strategy_id: str
+    strategy_name: str
+    timeframe: str
+    weight: float
+    normalized_weight: float
+    total_return_pct: float
+    annualized_return_pct: float
+    max_drawdown_pct: float
+    sharpe_ratio: float | None = None
+    calmar_ratio: float | None = None
+    volatility_pct: float | None = None
+    total_trades: int = 0
+
+
+class PortfolioCurvePoint(BaseModel):
+    """Timestamped point on the combined portfolio equity & return comparison curve."""
+
+    timestamp: datetime
+    portfolio_equity: float
+    portfolio_return_pct: float
+    portfolio_drawdown_pct: float
+    leg_returns_pct: dict[str, float] = Field(default_factory=dict)
+
+
+class PortfolioSummaryMetrics(BaseModel):
+    """Combined portfolio metrics and diversification effect vs single legs."""
+
+    currency: CurrencyCode
+    base_capital: float
+    final_equity: float
+    total_return_pct: float
+    annualized_return_pct: float
+    max_drawdown_abs: float
+    max_drawdown_pct: float
+    sharpe_ratio: float | None = None
+    sortino_ratio: float | None = None
+    calmar_ratio: float | None = None
+    volatility_pct: float | None = None
+    weighted_avg_drawdown_pct: float
+    drawdown_reduction_pct: float
+    avg_pairwise_correlation: float | None = None
+    overlap_start: datetime
+    overlap_end: datetime
+    sample_bars: int
+    correlation_days: int
+
+
+class PortfolioAnalysisResponse(BaseModel):
+    """Complete portfolio equity overlay and daily return correlation analysis."""
+
+    metrics: PortfolioSummaryMetrics
+    legs: list[PortfolioLegSummary]
+    correlation_labels: list[str]
+    correlation_matrix: list[list[float]]
+    curve: list[PortfolioCurvePoint]

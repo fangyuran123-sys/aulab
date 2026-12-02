@@ -509,3 +509,90 @@ export interface LiveChartPreset {
   timeframe: '1m' | '5m' | '15m' | '1h';
   params: Record<string, number | boolean | string>;
 }
+
+export interface PortfolioSavedLegPayload {
+  run_id: string;
+  weight: number;
+  label?: string;
+}
+
+export interface PortfolioAnalyzePayload {
+  items: PortfolioSavedLegPayload[];
+  base_capital: number;
+}
+
+export interface PortfolioSimulateLegPayload {
+  strategy_id: string;
+  timeframe: '1m' | '5m' | '15m' | '1h' | '1d';
+  params: Record<string, number | boolean | string>;
+  weight: number;
+  label?: string;
+}
+
+export interface PortfolioSimulatePayload {
+  instrument: InstrumentCode;
+  datasource_id: string;
+  contract_mode: 'continuous' | 'single';
+  contract?: string | null;
+  roll_adjust: RollAdjustMethod;
+  start_time: string;
+  end_time: string;
+  warmup_bars: number;
+  close_on_end: boolean;
+  cost_override?: TradingCostModel | null;
+  base_capital: number;
+  legs: PortfolioSimulateLegPayload[];
+}
+
+export interface PortfolioLegSummary {
+  label: string;
+  strategy_id: string;
+  strategy_name: string;
+  timeframe: string;
+  weight: number;
+  normalized_weight: number;
+  total_return_pct: number;
+  annualized_return_pct: number;
+  max_drawdown_pct: number;
+  sharpe_ratio?: number | null;
+  calmar_ratio?: number | null;
+  volatility_pct?: number | null;
+  total_trades: number;
+}
+
+export interface PortfolioCurvePoint {
+  timestamp: string;
+  portfolio_equity: number;
+  portfolio_return_pct: number;
+  portfolio_drawdown_pct: number;
+  leg_returns_pct: Record<string, number>;
+}
+
+export interface PortfolioSummaryMetrics {
+  currency: 'CNY' | 'USD';
+  base_capital: number;
+  final_equity: number;
+  total_return_pct: number;
+  annualized_return_pct: number;
+  max_drawdown_abs: number;
+  max_drawdown_pct: number;
+  sharpe_ratio?: number | null;
+  sortino_ratio?: number | null;
+  calmar_ratio?: number | null;
+  volatility_pct?: number | null;
+  weighted_avg_drawdown_pct: number;
+  drawdown_reduction_pct: number;
+  avg_pairwise_correlation?: number | null;
+  overlap_start: string;
+  overlap_end: string;
+  sample_bars: number;
+  correlation_days: number;
+}
+
+export interface PortfolioAnalysisResponse {
+  metrics: PortfolioSummaryMetrics;
+  legs: PortfolioLegSummary[];
+  correlation_labels: string[];
+  correlation_matrix: number[][];
+  curve: PortfolioCurvePoint[];
+}

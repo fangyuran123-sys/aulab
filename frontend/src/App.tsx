@@ -4,19 +4,21 @@ import type { DataSourceMapping, InstrumentSpec, LiveChartPreset, StrategySummar
 import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
 import { LeaderboardView } from './views/LeaderboardView';
 import { LiveChartView } from './views/LiveChartView';
+import { PortfolioView } from './views/PortfolioView';
 import { ReportView } from './views/ReportView';
 import { StrategiesGuideView } from './views/StrategiesGuideView';
 import { SweepView, type WorkbenchPreset } from './views/SweepView';
 import { TelegramAlertsView } from './views/TelegramAlertsView';
 import { WorkbenchView } from './views/WorkbenchView';
 
-type ActiveView = 'live' | 'telegram' | 'strategies' | 'leaderboard' | 'workbench' | 'sweep' | 'report' | 'history';
+type ActiveView = 'live' | 'telegram' | 'strategies' | 'leaderboard' | 'portfolio' | 'workbench' | 'sweep' | 'report' | 'history';
 
 const VALID_VIEWS = new Set<ActiveView>([
   'live',
   'telegram',
   'strategies',
   'leaderboard',
+  'portfolio',
   'workbench',
   'sweep',
   'report',
@@ -206,6 +208,14 @@ export function App() {
           <button
             type="button"
             className="nav-btn"
+            aria-current={view === 'portfolio' ? 'page' : undefined}
+            onClick={() => setView('portfolio')}
+          >
+            组合分析
+          </button>
+          <button
+            type="button"
+            className="nav-btn"
             aria-current={view === 'strategies' ? 'page' : undefined}
             onClick={() => setView('strategies')}
           >
@@ -288,6 +298,14 @@ export function App() {
             onApplyToWorkbench={handleApplySweepPreset}
             onApplyToLive={handleApplyToLive}
             onOpenReport={openReport}
+          />
+        )}
+        {view === 'portfolio' && (
+          <PortfolioView
+            instruments={instruments}
+            datasources={datasources}
+            strategies={strategies}
+            isDark={isDark}
           />
         )}
         {view === 'workbench' && (

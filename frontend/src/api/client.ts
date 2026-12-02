@@ -12,6 +12,9 @@ import type {
   LiveChartResponse,
   MultiStartReport,
   OhlcvBar,
+  PortfolioAnalysisResponse,
+  PortfolioAnalyzePayload,
+  PortfolioSimulatePayload,
   StrategySummary,
   SweepRequestPayload,
   SweepRunDetail,
@@ -129,4 +132,15 @@ export const api = {
     }),
   getLatestArena: () => apiFetch<ArenaRunDetail | null>('/api/leaderboard/arena/latest'),
   getArenaDetail: (id: string) => apiFetch<ArenaRunDetail>(`/api/leaderboard/arena/${id}`),
+
+  analyzePortfolio: (payload: PortfolioAnalyzePayload) =>
+    apiFetch<PortfolioAnalysisResponse>('/api/portfolio/analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  simulatePortfolio: (payload: PortfolioSimulatePayload) =>
+    apiFetch<PortfolioAnalysisResponse>('/api/portfolio/simulate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

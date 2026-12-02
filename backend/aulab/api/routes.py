@@ -33,6 +33,7 @@ from aulab.domain import (
     ArenaRunDetail,
     BacktestRequest,
     DataSourceMapping,
+    EquityPoint,
     LeaderboardEntry,
     LiveChartRequest,
     LiveChartResponse,
@@ -40,6 +41,9 @@ from aulab.domain import (
     MultiStartRequest,
     ParamSpec,
     PerformanceMetrics,
+    PortfolioAnalysisResponse,
+    PortfolioAnalyzeRequest,
+    PortfolioSimulateRequest,
     StrategySummary,
     SweepRequest,
     TelegramConfigUpdate,
@@ -50,6 +54,7 @@ from aulab.domain import (
 )
 from aulab.engine.arena import build_arena_candidates
 from aulab.engine.live_signal import build_live_chart_snapshot
+from aulab.engine.portfolio import PortfolioLegInput, analyze_portfolio_legs
 from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
 from aulab.engine.sweep import expand_param_combinations
 from aulab.engine.telegram_notifier import mask_bot_token, send_telegram_message
@@ -1360,3 +1365,115 @@ def download_mt5_ea_file(filename: str) -> FileResponse:
         media_type="application/octet-stream",
         filename=target.name,
     )
+
+
+# --- Portfolio Correlation & Equity Combiner ----------------------------------
+
+
+@router.post("/portfolio/analyze", response_model=PortfolioAnalysisResponse)
+def analyze_saved_portfolio(
+    payload: PortfolioAnalyzeRequest,
+    request: Request,
+) -> PortfolioAnalysisResponse:
+    """Compute daily-return correlation matrix and combined equity curve from saved runs."""
+    store = _store(request)
+    legs: list[PortfolioLegInput] = []
+    with store.session() as db:
+        for idx, item in enumerate(payload.items):
+            row = db.get(BacktestRunRow, item.run_id)
+            if not row:
+                raise HTTPException(status_code=404, detail=f"Backtest run not found: {item.run_id}")
+            if row.status != "succeeded" or not row.result_json:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Backtest run '{row.strategy_name}' ({item.run_id}) has not succeeded",
+                )
+            parsed = json.loads(row.result_json)
+            metrics = parsed.get("metrics") or {}
+            raw_curve = parsed.get("equity_curve") or []
+            eq_points = [EquityPoint(**pt) for pt in raw_curve]
+            currency = metrics.get("currency") or INSTRUMENT_PRESETS[row.instrument].currency
+            label = (item.label or "").strip() or f"{row.strategy_name} ({row.timeframe}) #{idx + 1}"
+            legs.append(
+                PortfolioLegInput(
+                    label=label,
+                    strategy_id=row.strategy_id,
+                    strategy_name=row.strategy_name,
+                    timeframe=row.timeframe,
+                    currency=currency,
+                    weight=item.weight,
+                    equity_curve=eq_points,
+                    total_trades=int(metrics.get("total_trades", 0) or 0),
+                )
+            )
+
+    try:
+        return analyze_portfolio_legs(legs, base_capital=payload.base_capital)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/portfolio/simulate", response_model=PortfolioAnalysisResponse)
+async def simulate_portfolio(
+    payload: PortfolioSimulateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Run multiple strategy legs in parallel on shared data and combine their equity curves."""
+    store = _store(request)
+    settings = _settings(request)
+
+    with store.session() as db:
+        ds_row = db.get(DataSourceConfigRow, payload.datasource_id)
+        if not ds_row:
+            raise HTTPException(status_code=404, detail="Datasource not found")
+        ds_mapping = _row_to_mapping(ds_row)
+
+    legs_payload: list[dict[str, Any]] = []
+    for idx, leg in enumerate(payload.legs):
+        try:
+            summary, _ = _resolve_strategy_and_ds(
+                leg.strategy_id, payload.datasource_id, leg.timeframe, store
+            )
+        except HTTPException:
+            raise
+        defaults = {spec.name: spec.default for spec in summary.params}
+        eff_params = {**defaults, **leg.params}
+        label = (leg.label or "").strip() or f"{summary.name} ({leg.timeframe}) #{idx + 1}"
+        legs_payload.append(
+            {
+                "label": label,
+                "strategy_id": summary.id,
+                "strategy_name": summary.name,
+                "code": summary.code,
+                "timeframe": leg.timeframe,
+                "params": eff_params,
+                "weight": leg.weight,
+            }
+        )
+
+    cost = payload.cost_override or INSTRUMENT_PRESETS[payload.instrument].default_cost
+    job_payload = {
+        "mode": "portfolio_simulate",
+        "default_pg_dsn": settings.market_pg_dsn,
+        "datasource": ds_mapping.model_dump(mode="json"),
+        "cost": cost.model_dump(mode="json"),
+        "instrument": payload.instrument,
+        "contract_mode": payload.contract_mode,
+        "contract": payload.contract,
+        "roll_adjust": payload.roll_adjust,
+        "start_time": payload.start_time.isoformat(),
+        "end_time": payload.end_time.isoformat(),
+        "warmup_bars": payload.warmup_bars,
+        "close_on_end": payload.close_on_end,
+        "base_capital": payload.base_capital,
+        "legs": legs_payload,
+    }
+
+    try:
+        output = await run_job_in_subprocess(
+            f"pf_{uuid4().hex[:10]}", job_payload, max(settings.backtest_timeout_sec, 240)
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Portfolio simulation failed: {exc}") from exc
+
+    return output["portfolio"]
