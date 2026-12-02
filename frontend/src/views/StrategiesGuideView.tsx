@@ -122,23 +122,25 @@ const FEATURED_BENCHMARKS: FeaturedBenchmarkRow[] = [
     strategyId: 'builtin_kalman_hurst_regime',
     timeframe: '1h',
     params: {
-      process_noise: 0.02,
-      obs_noise: 1.0,
-      slope_threshold: 0.08,
-      hurst_window: 80,
-      hurst_trend_min: 0.52,
+      hurst_period: 72,
+      process_noise: 0.06,
+      hurst_trend: 0.50,
+      hurst_mr: 0.44,
+      z_trend: 0.6,
+      z_mr: 0.0,
       atr_period: 14,
-      stop_atr: 2.0,
-      trail_atr: 4.5,
+      stop_mult: 4.5,
+      reentry_bars: 10,
       lots: 1,
       risk_pct: 0.0,
     },
-    ret7y: '+119.26%',
+    ret7y: '+119.58%',
     dd7y: '17.03%',
     sharpe7y: '0.73',
-    ret2m: '+24.53% (1h)',
+    ret2m: '+24.48% (1h)',
     multiStart: '近2月 1h #1',
     roleTag: '状态过滤强 · 震荡市少出手',
+    eaFile: 'AuLab_KalmanHurst_XAU_1h.mq5',
   },
   {
     label: 'EMA200 宏观趋势 + 吊灯重入',
@@ -234,6 +236,7 @@ const FEATURED_BENCHMARKS: FeaturedBenchmarkRow[] = [
     ret2m: '+21.67% (15m)',
     multiStart: '12/12 (100%)',
     roleTag: '15m 五维评分过滤 · 夏普 2.93',
+    eaFile: 'AuLab_SmcSweep_XAU_1h.mq5',
   },
   {
     label: 'ADX 状态切换 · 纯趋势突破腿 (#9)',
@@ -263,6 +266,7 @@ const FEATURED_BENCHMARKS: FeaturedBenchmarkRow[] = [
     ret2m: '-2.30% (1h)',
     multiStart: '12/12 (100%)',
     roleTag: '低回撤纯趋势腿 · 12起点全正',
+    eaFile: 'AuLab_AdxRegimeDual_XAU_1h.mq5',
   },
 ];
 
@@ -280,6 +284,7 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
       '基于 ADX 与 DI 差值切换震荡与趋势环境并拆分为两条独立虚拟子腿：ADX 低位震荡期以 Z-score 偏离做均值回归（配 ATR 追踪与时间止损），ADX 高位趋势期顺 EMA 用唐奇安通道突破跟随（配 ATR 吊灯），两条腿汇总为净持仓统一下单。',
     bestFor: '1h 长周期趋势稳健跟踪（推荐设 mr_lots=0 纯趋势腿），或 15m 震荡行情下开启双腿配合。',
     caution: '黄金长周期牛市下逆势均值回归腿期望为负，长线挂机建议设 mr_lots=0 仅保留趋势腿（或维持默认 z_entry=2.4）。',
+    eaFile: 'AuLab_AdxRegimeDual_XAU_1h.mq5',
     benchmark: '7.5Y 1h 双腿调优 +66.24% (12/12) · 纯趋势腿 +101.06% (dd 14.85%, 12/12)',
   },
   builtin_rsrs_keltner_dual: {
@@ -292,10 +297,11 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
   },
   builtin_kalman_hurst_regime: {
     principle:
-      '用一维卡尔曼滤波平滑黄金价格噪音并提取瞬时状态斜率，同时用重标极差法（Hurst 指数 > 0.52）实时判定市场是否处于强持续趋势状态，只在趋势体制成立时顺势进场并用吊灯追踪。',
+      '用二维卡尔曼滤波实时分离黄金趋势水平与速度，同时用滚动重标极差法（Hurst 指数 >= 0.50）实时判定市场是否处于强持续趋势状态，只在趋势体制成立时顺势进场并用吊灯追踪。',
     bestFor: '兼顾长周期趋势与避开无序窄幅震荡市，近年及近期 1h 表现极佳。',
     caution: '15m 级别噪音偏高会让 Hurst 切换变慢，建议优先使用 1h 周期。',
-    benchmark: '7.5Y 1h +119.26% (dd 17.03%) · 近2月 1h #1 (+24.53%, 夏普 3.25)',
+    eaFile: 'AuLab_KalmanHurst_XAU_1h.mq5',
+    benchmark: '7.5Y 1h +119.58% (dd 17.03%) · 近2月 1h #1 (+24.48%, 夏普 3.24)',
   },
   builtin_dual_ma_ema200: {
     principle:

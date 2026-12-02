@@ -24,6 +24,7 @@ input int             InpBrokerBaseUtcOffset   = 2;            // 券商冬季UT
 input bool            InpBrokerFollowsUsDst    = true;         // 券商夏令时是否随美东同步+1h
 input int             InpCloseBeforeMin        = 15;           // 美东17:00前多少分钟开始强平
 input bool            InpBrokerHardStop        = false;        // false=按K线收盘价止损(与回测一致); true=同步服务器硬止损
+input ulong           InpMagicNumber           = 0;            // EA Magic号 (0=Netting单EA管理全仓; >0按Magic隔离)
 input int             InpMaxSpreadPoints       = 80;           // 实盘最大允许点差 (Points, 0=不限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
 
@@ -54,8 +55,8 @@ datetime                g_atrLastBar     = 0;
 string GvKey(const string suffix)
 {
    string env = MQLInfoInteger(MQL_TESTER) ? "Test" : "Live";
-   return StringFormat("AuLab_%s_%I64d_%s_Breakout_%s",
-                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, suffix);
+   return StringFormat("AuLab_%s_%I64d_%s_Breakout_%I64u_%s",
+                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, InpMagicNumber, suffix);
 }
 
 void SaveState()
@@ -236,6 +237,7 @@ bool RecoverTradesToday(const long todayId, int &countOut)
       ulong dt = HistoryDealGetTicket(i);
       if(dt == 0) continue;
       if(HistoryDealGetString(dt, DEAL_SYMBOL) != _Symbol) continue;
+      if(InpMagicNumber > 0 && (ulong)HistoryDealGetInteger(dt, DEAL_MAGIC) != InpMagicNumber) continue;
       if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(dt, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
       if(CalcTradingDayId((datetime)HistoryDealGetInteger(dt, DEAL_TIME)) != todayId) continue;
 
@@ -248,6 +250,13 @@ bool RecoverTradesToday(const long todayId, int &countOut)
    return true;
 }
 
+bool MatchesEaPosition()
+{
+   if(PositionGetString(POSITION_SYMBOL) != _Symbol) return false;
+   if(InpMagicNumber > 0 && (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) return false;
+   return true;
+}
+
 int GetEaPosition(double &avgEntry, datetime &earliestOpen, ulong &posIdent)
 {
    double netVol = 0, wPx = 0, absVol = 0;
@@ -257,7 +266,7 @@ int GetEaPosition(double &avgEntry, datetime &earliestOpen, ulong &posIdent)
    {
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(!MatchesEaPosition()) continue;
 
       double vol = PositionGetDouble(POSITION_VOLUME);
       double px  = PositionGetDouble(POSITION_PRICE_OPEN);
@@ -279,7 +288,7 @@ bool CloseAllEaPositions(const string reason)
    {
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(!MatchesEaPosition()) continue;
       if(!g_trade.PositionClose(ticket))
          PrintFormat("[AuLab Breakout] Close failed #%I64u: %u (%s)", ticket, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
       else
@@ -309,7 +318,7 @@ bool ValidateAndCheckOrder(const ENUM_ORDER_TYPE otype, const int dir, const dou
    ZeroMemory(req); ZeroMemory(res);
    req.action = TRADE_ACTION_DEAL; req.symbol = _Symbol; req.volume = InpLots; req.type = otype;
    req.price = (otype == ORDER_TYPE_BUY) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   req.sl = validSl; req.deviation = InpSlippagePoints;
+   req.sl = validSl; req.magic = InpMagicNumber; req.deviation = InpSlippagePoints;
    req.comment = tag; req.type_filling = g_fillingMode;
    if(!OrderCheck(req, res))
    {
@@ -337,7 +346,7 @@ void SyncHardStop(const int dir, const double rawSl)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !PositionSelectByTicket(t)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(!MatchesEaPosition()) continue;
       double curSL = PositionGetDouble(POSITION_SL), curTP = PositionGetDouble(POSITION_TP);
       if(freezeDist > 0 && curSL > 0 && MathAbs(refPx - curSL) <= freezeDist) continue;
       if(MathAbs(curSL - sl) <= pt * 2.0) continue;
@@ -363,6 +372,7 @@ int OnInit()
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
       return INIT_FAILED;
 
+   if(InpMagicNumber > 0) g_trade.SetExpertMagicNumber(InpMagicNumber);
    g_trade.SetDeviationInPoints(InpSlippagePoints);
    g_trade.SetTypeFilling(g_fillingMode);
 
