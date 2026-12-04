@@ -560,6 +560,119 @@ def _extract_overlays_and_hints(
             elif is_forming_bar and now_short and not prev_short:
                 forming_hint = "盘中四合1/2/3首次三线同向转空，等待收盘确认「机器人 v4.1 空」"
 
+    elif strategy_id == "builtin_range_filter_pullback":
+        bb_p = max(5, int(params.get("bb_period", 21)))
+        bb_m = float(params.get("bb_mult", 1.0))
+        atr1_p = max(2, int(params.get("atr1_period", 5)))
+        rf_p = max(2, int(params.get("rf_period", 20)))
+        rf_m = float(params.get("rf_mult", 3.5))
+        macro_p = max(10, int(params.get("macro_ema", 200)))
+        pull_atr = float(params.get("pullback_atr", 0.5))
+        sl_mult = float(params.get("trail_atr", 5.0))
+
+        bb_mid = close.rolling(bb_p, min_periods=bb_p).mean().to_numpy(dtype=float)
+        bb_std = close.rolling(bb_p, min_periods=bb_p).std(ddof=0).to_numpy(dtype=float)
+        atr1_arr = _wilder_atr(ordered, atr1_p).to_numpy(dtype=float)
+        o_arr = ordered["open"].to_numpy(dtype=float)
+        c_arr = close.to_numpy(dtype=float)
+        h_arr = ordered["high"].to_numpy(dtype=float)
+        l_arr = ordered["low"].to_numpy(dtype=float)
+        n_bars = len(ordered)
+
+        l1 = np.full(n_bars, np.nan, dtype=float)
+        l2 = np.full(n_bars, np.nan, dtype=float)
+        d2_arr = np.zeros(n_bars, dtype=int)
+
+        a1 = 2.0 / (rf_p + 1.0)
+        a2 = 2.0 / (rf_p * 2.0)
+        inited = False
+        avrng2 = smrng2 = 0.0
+        cur_l1 = cur_l2 = 0.0
+        cur_d2 = 0
+
+        for idx in range(1, n_bars):
+            if np.isnan(bb_mid[idx]) or np.isnan(bb_std[idx]) or np.isnan(atr1_arr[idx]):
+                continue
+            c = c_arr[idx]
+            h = h_arr[idx]
+            lo = l_arr[idx]
+            diff = abs(c - c_arr[idx - 1])
+            a1v = max(1e-9, atr1_arr[idx])
+            top = bb_mid[idx] + bb_m * bb_std[idx]
+            bot = bb_mid[idx] - bb_m * bb_std[idx]
+
+            if not inited:
+                cur_l1 = (lo - a1v) if c >= bb_mid[idx] else (h + a1v)
+                avrng2 = smrng2 = diff
+                cur_l2 = c
+                inited = True
+            else:
+                prev1 = cur_l1
+                if c > top:
+                    cur_l1 = max(prev1, lo - a1v)
+                elif c < bot:
+                    cur_l1 = min(prev1, h + a1v)
+
+                avrng2 = a1 * diff + (1.0 - a1) * avrng2
+                smrng2 = a2 * avrng2 + (1.0 - a2) * smrng2
+                rf_rng = smrng2 * rf_m
+                prev2 = cur_l2
+                if c > prev2:
+                    cur_l2 = prev2 if (c - rf_rng) < prev2 else (c - rf_rng)
+                else:
+                    cur_l2 = prev2 if (c + rf_rng) > prev2 else (c + rf_rng)
+                if cur_l2 > prev2 + 1e-12:
+                    cur_d2 = 1
+                elif cur_l2 < prev2 - 1e-12:
+                    cur_d2 = -1
+
+            l1[idx], l2[idx] = cur_l1, cur_l2
+            d2_arr[idx] = cur_d2
+
+        ema_macro = close.ewm(span=macro_p, adjust=False).mean()
+        overlays.extend(
+            [
+                LiveOverlaySeries(
+                    name=f"RangeFilter({rf_p},{rf_m})",
+                    color="#3b82f6",
+                    points=_series_to_points(ts_unix, pd.Series(l2, index=ordered.index), min_time),
+                ),
+                LiveOverlaySeries(
+                    name=f"BB-ATR快阶梯({bb_p},{atr1_p})",
+                    color="#f59e0b",
+                    points=_series_to_points(ts_unix, pd.Series(l1, index=ordered.index), min_time),
+                ),
+                LiveOverlaySeries(
+                    name=f"宏观EMA({macro_p})",
+                    color="#a855f7",
+                    line_style="dashed",
+                    points=_series_to_points(ts_unix, ema_macro, min_time),
+                ),
+            ]
+        )
+        if n_bars >= 2 and inited:
+            tol = pull_atr * last_atr
+            m_last = float(ema_macro.iloc[-1])
+            d2_last = int(d2_arr[-1])
+            dir_txt = "多头" if d2_last > 0 else ("空头" if d2_last < 0 else "中性")
+            hints.append(
+                f"RF主阶梯({dir_txt}): {cur_l2:.2f} | 快阶梯: {cur_l1:.2f} | EMA({macro_p}): {m_last:.2f}"
+            )
+            if is_forming_bar:
+                c_now, o_now, h_now, lo_now = c_arr[-1], o_arr[-1], h_arr[-1], l_arr[-1]
+                if d2_last == 1 and c_now > m_last and c_now > cur_l2 and (lo_now <= cur_l1 + tol or lo_now <= cur_l2 + tol):
+                    forming_hint = (
+                        "盘中回踩多头阶梯支撑并收阳企稳，等待收盘确认做多"
+                        if c_now > o_now
+                        else "盘中触及多头阶梯支撑带，关注收盘能否转阳确认"
+                    )
+                elif d2_last == -1 and c_now < m_last and c_now < cur_l2 and (h_now >= cur_l1 - tol or h_now >= cur_l2 - tol):
+                    forming_hint = (
+                        "盘中反抽空头阶梯阻力并收阴受阻，等待收盘确认做空"
+                        if c_now < o_now
+                        else "盘中触及空头阶梯阻力带，关注收盘能否转阴确认"
+                    )
+
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])
         ema_macro = close.ewm(span=macro_p, adjust=False).mean()

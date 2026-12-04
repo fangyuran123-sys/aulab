@@ -552,6 +552,14 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
     caution: '采用收盘确认止损可有效避开插针洗盘，但在极端跳空行情下实际出场价可能略低于止损线。',
     benchmark: '6.5Y 1h +19.36% (dd 7.97%, 夏普 0.58, PF 1.33)',
   },
+  builtin_range_filter_pullback: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 剥离「小科比7合1」冗余包装后的专业重构版：以 Range Filter(20,3.5) + EMA(200) 锚定主趋势方向，摒弃滞后追高，等待价格回踩触碰动态阶梯支撑/阻力带（BB-ATR / Range Filter ± 0.5 ATR）并收阳/收阴企稳后右侧入场，配 0.25%/ATR 动态风控定仓与 5.0 ATR 收盘吊灯追踪止盈。',
+    bestFor: '1h 黄金趋势中段回踩接力（6.5Y 收益 +90.1%，2020–2025 前6年 +71.9%，近期实盘 OOS +3.54% PF 2.19，与 Top 3 相关性仅 0.56）。',
+    caution: '极端单边逼空不回踩时可能踏空，属于「放弃追高、换取高盈亏比与低相关」的典型右侧回踩框架。',
+    eaFile: 'AuLab_RangeFilterPullback_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 6.5Y 1h +90.1% (dd 15.5%, 夏普 0.84, RM 5.81x, PF 1.36) · OOS +3.54% (PF 2.19)',
+  },
 };
 
 const CATEGORIES = ['全部', '趋势跟踪', '日内突破', '均值回归'] as const;

@@ -1196,3 +1196,58 @@ def test_atr_unit_size_caps_by_available_margin() -> None:
     assert not any("Order Margin" in line for line in logs)
     assert len(res.executions) == 2
     assert res.executions[0].size == 47.0
+
+
+def test_range_filter_pullback_strategy_sandbox_and_execution() -> None:
+    """Professionally refactored Range Filter Pullback strategy passes sandbox, executes, and leaves Kobe7in1 intact."""
+    from aulab.strategies.builtin import range_filter_pullback
+
+    discovered = discover_builtin_strategies()
+    assert "builtin_kobe_7in1" in discovered
+    assert "builtin_range_filter_pullback" in discovered
+
+    code = inspect.getsource(range_filter_pullback)
+    loaded_cls = load_strategy_class(code)
+    assert loaded_cls.strategy_id == "builtin_range_filter_pullback"
+
+    # Build a synthetic trending + periodic pullback series so pullback-bounce triggers cleanly.
+    base = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+    rows = []
+    px = 3200.0
+    for i in range(420):
+        # Smooth upward trend with shallow dip-and-bounce every 20 bars, then downward phase.
+        if i < 280:
+            if i % 20 == 12:
+                o, lo, c, h = px, px - 22.0, px + 4.0, px + 6.0
+            else:
+                o, c = px, px + 2.5
+                lo, h = min(o, c) - 3.0, max(o, c) + 3.0
+        else:
+            if i % 20 == 12:
+                o, h, c, lo = px, px + 22.0, px - 4.0, px - 6.0
+            else:
+                o, c = px, px - 3.0
+                lo, h = min(o, c) - 3.0, max(o, c) + 3.0
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": o,
+                "high": h,
+                "low": lo,
+                "close": c,
+                "volume": 200.0,
+            }
+        )
+        px = c
+
+    df = pd.DataFrame(rows)
+    res, _, logs = run_backtest_from_df(
+        df,
+        loaded_cls,
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        close_on_end=True,
+    )
+    assert not any("Order Margin" in line for line in logs)
+    assert len(res.trades) >= 1

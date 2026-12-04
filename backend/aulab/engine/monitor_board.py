@@ -55,6 +55,7 @@ _STRATEGY_ARCHETYPE_MAP: dict[str, str] = {
     "builtin_dual_ma_chandelier_reentry": "macro_trend",
     "builtin_dual_ma_split_exit": "macro_trend",
     "builtin_kobe_7in1": "macro_trend",
+    "builtin_range_filter_pullback": "liquidity_sweep",
     "builtin_smc_sweep": "liquidity_sweep",
     "builtin_hawkes_exhaustion": "liquidity_sweep",
     "builtin_chan_zhongshu": "liquidity_sweep",

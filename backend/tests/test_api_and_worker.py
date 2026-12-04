@@ -228,6 +228,13 @@ def test_ea_list_and_download_validation(tmp_path: Path) -> None:
         assert prev.status_code == 200
         assert prev.json()["magic"] == 202603
 
+        rf_h = client.get("/api/ea/download/AuLab_RangeFilterPullback_XAU_1h.mq5?mode=hedging")
+        assert rf_h.status_code == 200
+        assert "InpMagicNumber           = 202617;" in rf_h.text
+        rf_n = client.get("/api/ea/download/AuLab_RangeFilterPullback_XAU_1h.mq5?mode=netting")
+        assert rf_n.status_code == 200
+        assert "InpMagicNumber           = 0;" in rf_n.text
+
         assert client.get("/api/ea/download/not_an_ea.txt").status_code == 400
         assert client.get("/api/ea/download/nonexistent_ea.mq5").status_code == 404
         # Legacy single-engine EAs without InpMagicNumber must reject ?mode=hedging.

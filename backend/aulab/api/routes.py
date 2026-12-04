@@ -1592,6 +1592,15 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
         "recommended": False,
         "summary": "全库绝对收益第 1（+213.7% / 回撤 48.6%）· 无宏观过滤双向猛攻 + 0.50%/ATR 高弹性动态复利定仓 + 4 ATR 吊灯止损，适合模拟盘极限激进测试。",
     },
+    "AuLab_RangeFilterPullback_XAU_1h.mq5": {
+        "strategy_id": "builtin_range_filter_pullback",
+        "title": "Range Filter 阶梯回踩趋势 (双通道全过)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202617,
+        "recommended": True,
+        "summary": "小科比7合1 专业重构版（🚀 双通道全过 DUAL_PASS · 6.5Y 夏普 0.84 / +90.1% / RM 5.81x / OOS PF 2.19）· Range Filter(20,3.5)+EMA(200) 锚定主趋势，等回踩动态阶梯支撑企稳入场 + 0.25%/ATR 定仓 + 5 ATR 吊灯追踪。",
+    },
 }
 
 _MAGIC_INPUT_RE = re.compile(
