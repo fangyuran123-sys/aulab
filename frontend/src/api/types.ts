@@ -345,7 +345,7 @@ export interface LiveChartRequestPayload {
   datasource_id: string;
   instrument: InstrumentCode;
   contract?: string | null;
-  timeframe: '1m' | '5m' | '15m' | '1h';
+  timeframe: '1m' | '5m' | '15m' | '30m' | '1h';
   strategy_id: string;
   params: Record<string, number | boolean | string>;
   lookback_days: number;
@@ -506,8 +506,9 @@ export interface ArenaRunDetail {
 
 export interface LiveChartPreset {
   strategy_id: string;
-  timeframe: '1m' | '5m' | '15m' | '1h';
+  timeframe: '1m' | '5m' | '15m' | '30m' | '1h';
   params: Record<string, number | boolean | string>;
+  datasource_id?: string;
 }
 
 export interface PortfolioSavedLegPayload {
@@ -619,4 +620,184 @@ export interface SweepTrialAiAudit {
 export interface SweepAiAuditResponse {
   model: string;
   audits: SweepTrialAiAudit[];
+}
+
+export interface EaCatalogItem {
+  filename: string;
+  strategy_id: string;
+  title: string;
+  category: string;
+  timeframe: string;
+  recommended: boolean;
+  summary: string;
+  size_bytes: number;
+  supports_hedging: boolean;
+  has_dark_hud: boolean;
+  hedging_magic: number;
+  hedging_download_url: string;
+  netting_download_url: string;
+  raw_download_url: string;
+  arena_rank?: number | null;
+  arena_total?: number | null;
+  sharpe?: number | null;
+  total_return_pct?: number | null;
+  max_drawdown_pct?: number | null;
+  ret_mdd?: number | null;
+  profit_factor?: number | null;
+  win_rate_pct?: number | null;
+  total_trades?: number | null;
+}
+
+export interface EaPreviewResponse {
+  filename: string;
+  mode: 'hedging' | 'netting' | 'raw';
+  magic: number;
+  source: string;
+}
+
+export interface MonitorTileItem {
+  rank: number;
+  tier: 'S' | 'A' | 'B' | 'C';
+  pinned?: boolean;
+  composite_score: number;
+  strategy_id: string;
+  strategy_name: string;
+  archetype: string;
+  archetype_label: string;
+  timeframe: string;
+  params: Record<string, number | boolean | string>;
+  sharpe: number;
+  total_return_pct: number;
+  max_drawdown_pct: number;
+  ret_mdd: number;
+  position_state: 'LONG' | 'SHORT' | 'FLAT';
+  entry_price?: number | null;
+  unrealized_pts?: number | null;
+  unrealized_pct?: number | null;
+  bars_held: number;
+  suggested_sl?: number | null;
+  last_action?: 'BUY' | 'SELL' | 'CLOSE' | null;
+  last_action_time?: string | null;
+  last_action_reason: string;
+  is_fresh_signal: boolean;
+  forming_hint?: string | null;
+  has_ea: boolean;
+}
+
+export interface MonitorArchetypeSummary {
+  key: string;
+  label: string;
+  long_count: number;
+  short_count: number;
+  flat_count: number;
+  total_count: number;
+  bias: 'BULLISH' | 'BEARISH' | 'MIXED' | 'NEUTRAL';
+  insight: string;
+}
+
+export interface MonitorTransitionEvent {
+  timestamp: string;
+  strategy_id: string;
+  strategy_name: string;
+  tier: 'S' | 'A' | 'B' | 'C';
+  timeframe: string;
+  action: 'BUY' | 'SELL' | 'CLOSE';
+  price: number;
+  reason: string;
+  params: Record<string, number | boolean | string>;
+}
+
+export interface MonitorPriceCluster {
+  side: 'LONG' | 'SHORT';
+  count: number;
+  min_price: number;
+  max_price: number;
+  median_price: number;
+  distance_pts: number;
+}
+
+export interface MonitorScoutItem {
+  strategy_id: string;
+  strategy_name: string;
+  short_label: string;
+  timeframe: '15m' | '30m';
+  position_state: 'LONG' | 'SHORT' | 'FLAT';
+  entry_price?: number | null;
+  unrealized_pts?: number | null;
+  bars_held: number;
+  last_action_time?: string | null;
+  is_fresh_signal: boolean;
+  params: Record<string, number | boolean | string>;
+}
+
+export interface MonitorShortTermRadar {
+  available: boolean;
+  note: string;
+  long_count: number;
+  short_count: number;
+  flat_count: number;
+  total_count: number;
+  short_bias: 'BULLISH' | 'BEARISH' | 'MIXED' | 'NEUTRAL';
+  alignment_code:
+    | 'RESONANCE_BULL'
+    | 'RESONANCE_BEAR'
+    | 'EARLY_PULLBACK'
+    | 'EARLY_BOUNCE'
+    | 'EARLY_BREAKOUT'
+    | 'WAIT';
+  alignment_label: string;
+  diagnosis: string;
+  scouts: MonitorScoutItem[];
+}
+
+export interface MonitorMarketSummary {
+  total_count: number;
+  long_count: number;
+  short_count: number;
+  flat_count: number;
+  weighted_consensus: number;
+  regime_code: 'STRONG_BULL' | 'BULL_BIAS' | 'MIXED_CHOP' | 'BEAR_BIAS' | 'STRONG_BEAR';
+  regime_label: string;
+  s_tier_total: number;
+  s_tier_long: number;
+  s_tier_short: number;
+  s_tier_flat: number;
+  avg_bars_held: number;
+  crowding_level: 'FRESH' | 'HEALTHY' | 'CROWDED' | 'IDLE';
+  crowding_label: string;
+  holding_count: number;
+  profitable_count: number;
+  archetypes: MonitorArchetypeSummary[];
+  long_sl_cluster?: MonitorPriceCluster | null;
+  short_sl_cluster?: MonitorPriceCluster | null;
+  forming_alert_count: number;
+  recent_transitions: MonitorTransitionEvent[];
+  takeaways: string[];
+  short_term_radar?: MonitorShortTermRadar | null;
+}
+
+export interface MonitorBoardResponse {
+  datasource_id: string;
+  instrument: InstrumentCode;
+  contract: string;
+  server_time: string;
+  latest_bar_time: string;
+  bar_close_time: string;
+  last_price: number;
+  change_24h_pct?: number | null;
+  atr_value: number;
+  arena_id?: string | null;
+  cached: boolean;
+  tiles: MonitorTileItem[];
+  summary: MonitorMarketSummary;
+}
+
+export interface MonitorAiReviewResponse {
+  model: string;
+  latency_ms: number;
+  regime_choice?: string | null;
+  regime_confidence?: number | null;
+  action_prob?: number | null;
+  conviction_score?: number | null;
+  summary: string;
 }

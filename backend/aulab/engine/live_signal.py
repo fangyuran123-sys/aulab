@@ -428,6 +428,138 @@ def _extract_overlays_and_hints(
             if is_forming_bar and ratio_v >= float(params.get("breakout_vol_ratio", 0.9)) and (er_v is None or er_v >= float(params.get("er_min", 0.32))):
                 forming_hint = f"波动率聚类且趋势效率达标 (RV比={ratio_v:.2f})，关注通道突破收盘确认"
 
+    elif strategy_id == "builtin_kobe_7in1":
+        bb_p = int(params.get("bb_period", 21))
+        bb_m = float(params.get("bb_mult", 1.0))
+        atr1_p = int(params.get("atr1_period", 5))
+        atr1_m = float(params.get("atr1_mult", 1.0))
+        rf_p = max(2, int(params.get("rf_period", 20)))
+        rf_m = float(params.get("rf_mult", 3.5))
+        rf3_p = max(2, int(params.get("rf3_period", 14)))
+        rf3_m = float(params.get("rf3_mult", 2.618))
+        rf3_av = max(1, int(params.get("rf3_av_samples", 2)))
+        ema_p = int(params.get("ema_filter_period", 0))
+        if float(params.get("trail_atr", 0.0)) > 0:
+            sl_mult = float(params["trail_atr"])
+        elif float(params.get("stop_atr", 0.0)) > 0:
+            sl_mult = float(params["stop_atr"])
+
+        c_arr = close.to_numpy(dtype=float)
+        h_arr = ordered["high"].astype(float).to_numpy()
+        l_arr = ordered["low"].astype(float).to_numpy()
+        bb_mid = close.rolling(bb_p).mean().to_numpy(dtype=float)
+        bb_std = close.rolling(bb_p).std(ddof=0).to_numpy(dtype=float)
+        atr1_arr = (_wilder_atr(ordered, atr1_p) * atr1_m).to_numpy(dtype=float)
+
+        n_bars = len(c_arr)
+        l1 = np.full(n_bars, np.nan)
+        l2 = np.full(n_bars, np.nan)
+        l3 = np.full(n_bars, np.nan)
+        d1_arr = np.zeros(n_bars, dtype=int)
+        d2_arr = np.zeros(n_bars, dtype=int)
+        d3_arr = np.zeros(n_bars, dtype=int)
+
+        a1 = 2.0 / (rf_p + 1.0)
+        a2 = 2.0 / (rf_p * 2.0)
+        a3_1 = 2.0 / (rf3_p + 1.0)
+        a3_2 = 2.0 / (rf3_p * 2.0)
+        a3_av = 2.0 / (rf3_av + 1.0)
+        inited = False
+        cur_l1 = cur_l2 = cur_raw3 = cur_l3 = 0.0
+        avrng2 = smrng2 = avrng3 = smrng3 = 0.0
+        cur_d1 = cur_d2 = cur_d3 = 0
+
+        for idx in range(1, n_bars):
+            if np.isnan(bb_mid[idx]) or np.isnan(bb_std[idx]) or np.isnan(atr1_arr[idx]):
+                continue
+            c = c_arr[idx]
+            h = h_arr[idx]
+            lo = l_arr[idx]
+            diff = abs(c - c_arr[idx - 1])
+            a1v = max(1e-9, atr1_arr[idx])
+            top = bb_mid[idx] + bb_m * bb_std[idx]
+            bot = bb_mid[idx] - bb_m * bb_std[idx]
+
+            if not inited:
+                cur_d1 = 1 if c >= bb_mid[idx] else -1
+                cur_l1 = (lo - a1v) if cur_d1 > 0 else (h + a1v)
+                avrng2 = smrng2 = diff
+                avrng3 = smrng3 = diff
+                cur_l2 = c
+                cur_raw3 = c
+                cur_l3 = c
+                inited = True
+            else:
+                prev1 = cur_l1
+                if c > top:
+                    cur_l1 = max(prev1, lo - a1v)
+                elif c < bot:
+                    cur_l1 = min(prev1, h + a1v)
+                if cur_l1 > prev1 + 1e-12:
+                    cur_d1 = 1
+                elif cur_l1 < prev1 - 1e-12:
+                    cur_d1 = -1
+
+                avrng2 = a1 * diff + (1.0 - a1) * avrng2
+                smrng2 = a2 * avrng2 + (1.0 - a2) * smrng2
+                rf2_rng = smrng2 * rf_m
+                prev2 = cur_l2
+                if c > prev2:
+                    cur_l2 = prev2 if (c - rf2_rng) < prev2 else (c - rf2_rng)
+                else:
+                    cur_l2 = prev2 if (c + rf2_rng) > prev2 else (c + rf2_rng)
+                if cur_l2 > prev2 + 1e-12:
+                    cur_d2 = 1
+                elif cur_l2 < prev2 - 1e-12:
+                    cur_d2 = -1
+
+                avrng3 = a3_1 * diff + (1.0 - a3_1) * avrng3
+                smrng3 = a3_2 * avrng3 + (1.0 - a3_2) * smrng3
+                rf3_rng = smrng3 * rf3_m
+                prev_raw3 = cur_raw3
+                if c > prev_raw3:
+                    cur_raw3 = prev_raw3 if (c - rf3_rng) < prev_raw3 else (c - rf3_rng)
+                else:
+                    cur_raw3 = prev_raw3 if (c + rf3_rng) > prev_raw3 else (c + rf3_rng)
+                prev3 = cur_l3
+                if abs(cur_raw3 - prev_raw3) > 1e-12:
+                    cur_l3 = a3_av * cur_raw3 + (1.0 - a3_av) * prev3
+                if cur_l3 > prev3 + 1e-12:
+                    cur_d3 = 1
+                elif cur_l3 < prev3 - 1e-12:
+                    cur_d3 = -1
+
+            l1[idx], l2[idx], l3[idx] = cur_l1, cur_l2, cur_l3
+            d1_arr[idx], d2_arr[idx], d3_arr[idx] = cur_d1, cur_d2, cur_d3
+
+        overlays.extend(
+            [
+                LiveOverlaySeries(name=f"四合1 BB({bb_p})+ATR({atr1_p})", color="#f59e0b", points=_series_to_points(ts_unix, pd.Series(l1, index=ordered.index), min_time)),
+                LiveOverlaySeries(name=f"四合2 RangeFilter({rf_p},{rf_m})", color="#3b82f6", points=_series_to_points(ts_unix, pd.Series(l2, index=ordered.index), min_time)),
+                LiveOverlaySeries(name=f"四合3 DW-RF({rf3_p},{rf3_m})", color="#a855f7", line_style="dashed", points=_series_to_points(ts_unix, pd.Series(l3, index=ordered.index), min_time)),
+            ]
+        )
+        if ema_p > 0:
+            ema_line = close.ewm(span=ema_p, adjust=False).mean()
+            overlays.append(
+                LiveOverlaySeries(name=f"科比1 EMA({ema_p})", color="#10b981", line_style="dashed", points=_series_to_points(ts_unix, ema_line, min_time))
+            )
+        if n_bars >= 2 and inited:
+            def _dir_tag(val: int) -> str:
+                return "多" if val > 0 else ("空" if val < 0 else "平")
+
+            hints.append(
+                f"三线方向: 四合1={_dir_tag(int(d1_arr[-1]))} / 四合2={_dir_tag(int(d2_arr[-1]))} / 四合3={_dir_tag(int(d3_arr[-1]))}"
+            )
+            now_long = d1_arr[-1] == 1 and d2_arr[-1] == 1 and d3_arr[-1] == 1
+            prev_long = d1_arr[-2] == 1 and d2_arr[-2] == 1 and d3_arr[-2] == 1
+            now_short = d1_arr[-1] == -1 and d2_arr[-1] == -1 and d3_arr[-1] == -1
+            prev_short = d1_arr[-2] == -1 and d2_arr[-2] == -1 and d3_arr[-2] == -1
+            if is_forming_bar and now_long and not prev_long:
+                forming_hint = "盘中四合1/2/3首次三线同向转多，等待收盘确认「机器人 v4.1 多」"
+            elif is_forming_bar and now_short and not prev_short:
+                forming_hint = "盘中四合1/2/3首次三线同向转空，等待收盘确认「机器人 v4.1 空」"
+
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])
         ema_macro = close.ewm(span=macro_p, adjust=False).mean()

@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>100% 字节级拆解万元“7合1”指标：连开源默认参数 2.618 都没改，不给源码卖一万？</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-light: #f6f8fb;
+      --bg-dark: #0d1117;
+      --surface-light: #ffffff;
+      --surface-dark: #161b22;
+      --surface-muted-light: #f1f5f9;
+      --surface-muted-dark: #1c232d;
+      --text-light: #17202a;
+      --text-dark: #e6edf3;
+      --muted-light: #57606a;
+      --muted-dark: #9aa6b2;
+      --border-light: #d8dee4;
+      --border-dark: #2c3542;
+      --accent-light: #b45309;
+      --accent-dark: #f59e0b;
+      --accent-bg-light: #fef3c7;
+      --accent-bg-dark: #2d220d;
+      --ok-light: #15803d;
+      --ok-dark: #4ade80;
+      --ok-bg-light: #dcfce7;
+      --ok-bg-dark: #132a1c;
+      --warn-light: #b91c1c;
+      --warn-dark: #f87171;
+      --code-bg-light: #eef2f6;
+      --code-bg-dark: #212834;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-muted: var(--surface-muted-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --border: var(--border-light);
+      --accent: var(--accent-light);
+      --accent-bg: var(--accent-bg-light);
+      --ok: var(--ok-light);
+      --ok-bg: var(--ok-bg-light);
+      --warn: var(--warn-light);
+      --code-bg: var(--code-bg-light);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-muted: var(--surface-muted-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --border: var(--border-dark);
+        --accent: var(--accent-dark);
+        --accent-bg: var(--accent-bg-dark);
+        --ok: var(--ok-dark);
+        --ok-bg: var(--ok-bg-dark);
+        --warn: var(--warn-dark);
+        --code-bg: var(--code-bg-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-muted: light-dark(var(--surface-muted-light), var(--surface-muted-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-bg: light-dark(var(--accent-bg-light), var(--accent-bg-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --ok-bg: light-dark(var(--ok-bg-light), var(--ok-bg-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+      }
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: clamp(1rem, 3vw, 2.5rem) clamp(0.75rem, 3vw, 1.5rem);
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+      font-size: clamp(0.97rem, 0.94rem + 0.22vw, 1.05rem);
+      line-height: 1.72;
+      overflow-wrap: break-word;
+    }
+
+    main {
+      max-inline-size: 74ch;
+      margin-inline: auto;
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: clamp(1.25rem, 4vw, 2.75rem);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.04);
+    }
+
+    header {
+      padding-block-end: 1.35rem;
+      margin-block-end: 1.75rem;
+      border-block-end: 1px solid var(--border);
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-block-end: 0.85rem;
+    }
+
+    .eyebrow {
+      display: inline-block;
+      padding: 0.2rem 0.7rem;
+      border-radius: 999px;
+      background-color: var(--accent-bg);
+      color: var(--accent);
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+
+    .eyebrow.ok {
+      background-color: var(--ok-bg);
+      color: var(--ok);
+    }
+
+    h1 {
+      margin: 0 0 0.75rem;
+      font-size: clamp(1.42rem, 1.15rem + 1.35vw, 2.05rem);
+      line-height: 1.32;
+      text-wrap: balance;
+    }
+
+    .meta {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    h2 {
+      margin: 2.2rem 0 0.9rem;
+      font-size: clamp(1.14rem, 1.04rem + 0.45vw, 1.34rem);
+      line-height: 1.4;
+      padding-inline-start: 0.7rem;
+      border-inline-start: 4px solid var(--accent);
+    }
+
+    p {
+      margin: 0 0 1rem;
+      text-wrap: pretty;
+    }
+
+    .callout {
+      margin: 1.25rem 0 1.5rem;
+      padding: 1rem 1.2rem;
+      background-color: var(--surface-muted);
+      border-inline-start: 4px solid var(--accent);
+      border-radius: 0 10px 10px 0;
+    }
+
+    .callout p {
+      margin: 0;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 0.75rem;
+      margin: 1.25rem 0 1.5rem;
+    }
+
+    .kpi-card {
+      padding: 0.9rem 1rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background-color: var(--surface-muted);
+    }
+
+    .kpi-label {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-block-end: 0.25rem;
+    }
+
+    .kpi-value {
+      font-size: 1.28rem;
+      font-weight: 800;
+      line-height: 1.2;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kpi-value.ok {
+      color: var(--ok);
+    }
+
+    .kpi-value.warn {
+      color: var(--warn);
+    }
+
+    .kpi-sub {
+      margin-block-start: 0.2rem;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .component-list {
+      list-style: none;
+      padding: 0;
+      margin: 1rem 0 0;
+      display: grid;
+      gap: 0.85rem;
+    }
+
+    .component-item {
+      padding: 1rem 1.15rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background-color: var(--surface-muted);
+    }
+
+    .component-item h3 {
+      margin: 0 0 0.45rem;
+      font-size: 1rem;
+      line-height: 1.4;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .tag-exact {
+      font-size: 0.74rem;
+      font-weight: 700;
+      padding: 0.1rem 0.5rem;
+      border-radius: 999px;
+      background-color: var(--ok-bg);
+      color: var(--ok);
+    }
+
+    .component-item ul {
+      margin: 0;
+      padding-inline-start: 1.2rem;
+    }
+
+    .component-item li + li {
+      margin-block-start: 0.35rem;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin: 1rem 0 1.25rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th,
+    td {
+      padding: 0.65rem 0.8rem;
+      border-block-end: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    th {
+      background-color: var(--surface-muted);
+      font-weight: 700;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    tr:last-child td {
+      border-block-end: none;
+    }
+
+    tr.highlight td {
+      background-color: var(--accent-bg);
+      font-weight: 600;
+    }
+
+    .num {
+      text-align: right;
+    }
+
+    .pos {
+      color: var(--ok);
+      font-weight: 700;
+    }
+
+    .neg {
+      color: var(--warn);
+      font-weight: 700;
+    }
+
+    .playbook {
+      margin: 0.75rem 0 0;
+      padding-inline-start: 1.25rem;
+    }
+
+    .playbook li + li {
+      margin-block-start: 0.7rem;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.86em;
+      padding: 0.12em 0.38em;
+      border-radius: 5px;
+      background-color: var(--code-bg);
+    }
+
+    pre {
+      margin: 1rem 0 1.25rem;
+      padding: 1rem 1.15rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background-color: var(--code-bg);
+      overflow-x: auto;
+      font-size: 0.84rem;
+      line-height: 1.55;
+    }
+
+    pre code {
+      padding: 0;
+      background: transparent;
+      font-size: inherit;
+    }
+
+    footer {
+      margin-block-start: 2.2rem;
+      padding-block-start: 1rem;
+      border-block-start: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <header>
+        <div class="badge-row">
+          <span class="eyebrow">指标拆解 · 100% 实证还原</span>
+          <span class="eyebrow ok">5,138 根 K 线 · 130 / 130 零漏零误</span>
+        </div>
+        <h1>100% 字节级拆解万元“7合1”指标：连免费开源默认参数 <code>2.618</code> 都没改，不给源码卖一万？</h1>
+        <p class="meta">
+          实证样本：TradingView <code>FX_IDC:XAUUSD 30m</code> 导出 CSV（5,138 根 K 线 · 31 列字段 · 2026-06-26 至 2026-12-01） ·
+          历史回测：<code>XAUUSD 1h</code> 7.5 年（2019-01 至 2026-06）+ 近两月实时盘面（2026-09 至 2026-12）
+        </p>
+      </header>
+
+      <section>
+        <p>
+          市场上有一类很火的“高阶多合一指标”：打着“七重算法融合”“机器人 v4.1 机构级信号”的旗号，配合直播复盘挑行情截图，<strong>不给源码，仅开 TradingView 邀请权限，买断价却要 10,000 元</strong>。
+        </p>
+        <p>
+          我们直接拿到这套“7合1”在 TradingView 上导出的真实历史数据（<code>FX_IDC:XAUUSD 30m</code>，5,138 根 K 线、31 列字段），不看一行源码，纯靠数学反推并放进独立回测引擎逐根对账。结果比想象的更荒诞：
+        </p>
+        <div class="callout">
+          <p>
+            <strong>彻底看穿了——所谓万元“7合1”与“机器人 v4.1”，核心不过是 3 个 TradingView 开源区免费指标改名拼盘；其中“四合3”连原作者的默认参数（黄金比例倍数 <code>2.618</code>、平滑样本 <code>2</code>）都原封不动照搬。</strong>
+          </p>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">四合1 / 四合2 / 四合3 中位误差</div>
+            <div class="kpi-value ok">0.000000</div>
+            <div class="kpi-sub">5,138 根全量对账达浮点零误差</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">机器人 v4.1 逐根信号命中</div>
+            <div class="kpi-value ok">130 / 130</div>
+            <div class="kpi-sub">67多 + 63空，0 漏报 0 误报</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">7.5 年黄金 1h 真实排位</div>
+            <div class="kpi-value">第 10 / 23 名</div>
+            <div class="kpi-sub">中游水平，远非“圣杯”</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">近 2 月真实盘面 1h 表现</div>
+            <div class="kpi-value warn">+2.72%</div>
+            <div class="kpi-sub">同期最大回撤高达 15.21%</div>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>一、逐列剥皮：“7合1” 里面到底藏了什么？</h2>
+        <p>把 CSV 里的每一条线和买卖信号逐根反推，所有神秘名词背后全是零门槛的公开公式：</p>
+
+        <ol class="component-list">
+          <li class="component-item">
+            <h3>1. 三条“科比均线”：最普通的 EMA 换了个马甲 <span class="tag-exact">100% 还原</span></h3>
+            <ul>
+              <li><code>科比1趋势线</code>：本周期的 <code>EMA(60)</code>。</li>
+              <li><code>另一周期小科比1</code>：15 分钟周期的 <code>EMA(60)</code>。</li>
+              <li><code>5分钟EMA200</code>：5 分钟周期的 <code>EMA(200)</code>。</li>
+            </ul>
+          </li>
+
+          <li class="component-item">
+            <h3>2. “四合1”：布林带轨外突破 + ATR 阶梯跟踪 <span class="tag-exact">最大误差 0.0 · 115/115 买卖点全中</span></h3>
+            <ul>
+              <li>用 <code>BB(21, 1.0)</code>（21 周期、1 倍标准差布林带）触发方向更新：收盘站上布林上轨时，跟踪线上移至 <code>max(prev, low - ATR(5))</code>；收盘跌破布林下轨时，跟踪线下移至 <code>min(prev, high + ATR(5))</code>；价格在上下轨之间时<strong>保持走平</strong>。</li>
+              <li>跟踪线台阶由跌转升即标“买入”，由升转跌即标“卖出”。5,138 根 K 线对账，58 买 + 57 卖共 115 个买卖点 <strong>100% 精确重合</strong>，最大数值误差 <code>0.00000000</code>。</li>
+            </ul>
+          </li>
+
+          <li class="component-item">
+            <h3>3. “四合2”：开源 Range Filter <span class="tag-exact">中位误差 0.00000000</span></h3>
+            <ul>
+              <li>TradingView 开源社区最常见的免费脚本 <strong>Range Filter</strong>（平滑区间过滤）：周期 <code>20</code>、平滑窗口 <code>39</code>、倍数 <code>3.5</code>。</li>
+            </ul>
+          </li>
+
+          <li class="component-item">
+            <h3>4. “四合3”：原封不动照搬 DonovanWall 开源 <code>Range Filter [DW]</code> <span class="tag-exact">中位误差 0.00000000</span></h3>
+            <ul>
+              <li>这条线因为偶尔在价格上涨时轻微下移，曾让不少人误以为藏了“独家滞后算法”。</li>
+              <li>数学反演结果令人哭笑不得：它就是 TradingView 开源神作 <strong>DonovanWall <code>Range Filter [DW]</code></strong>，勾选自带开关 <code>Average Filter Changes</code>（条件平滑 <code>Cond_EMA</code>）。</li>
+              <li><strong>卖家甚至连原作者脚本里的默认值——黄金比例倍数 <code>2.618</code> 与平滑样本数 <code>2</code>——都没改</strong>，只是把周期改成 <code>14</code>，改个名就叫“四合3”。</li>
+            </ul>
+          </li>
+
+          <li class="component-item">
+            <h3>5. “机器人 v4.1 多 / 空”：没有 AI，就是一行 <code>and</code> <span class="tag-exact">130 / 130 精确同根</span></h3>
+            <ul>
+              <li>没有任何机器学习或 AI 模型——只要 <strong>四合1、四合2、四合3</strong> 三条阶梯线的方向<strong>首次同时转多</strong>就画“机器人 v4.1 多”，<strong>首次同时转空</strong>就画“机器人 v4.1 空”。</li>
+              <li>把上面三条开源公式放进独立回测引擎跑满 5,138 根 K 线（跳过开头 60 根指标预热）：<strong>多头 67/67、空头 63/63，130 个信号零漏报、零误报，100.0% 精确命中同一根 K 线</strong>。</li>
+            </ul>
+          </li>
+
+          <li class="component-item">
+            <h3>6. “四合4” 与其余满屏箭头：教科书指标叠罗汉</h3>
+            <ul>
+              <li><strong>布林带</strong>：标准 <code>BB(20, 2.0)</code>；收盘跌回上轨内侧记 <code>high[1]</code> 为压力位，涨回下轨内侧记 <code>low[1]</code> 为支撑位。</li>
+              <li><strong>上下轨突破</strong>：24 周期高低点通道的 <code>0.764 / 0.236</code> 分位穿越（等价于 <code>Stoch(24, 1)</code>）。</li>
+              <li><strong>反转做多 / 做空</strong>：在上述突破上叠加基础<strong>看涨 / 看跌吞没 K 线</strong>，其余买卖信号则围绕 <code>EMA(60)</code> 与 <code>RSI(14)</code> 做顺势或超买超卖过滤。</li>
+            </ul>
+          </li>
+        </ol>
+      </section>
+
+      <section>
+        <h2>二、实证对账：逐根 K 线 100% 还原证据</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>原版指标列名</th>
+                <th>真实公开公式</th>
+                <th class="num">与 TV 中位误差</th>
+                <th class="num">信号命中率</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>【四合1】趋势线 / 买卖</code></td>
+                <td><code>BB(21, 1.0)</code> 轨外 + <code>ATR(5)</code> 阶梯跟踪</td>
+                <td class="num pos">0.00000000</td>
+                <td class="num pos">115 / 115 (100%)</td>
+              </tr>
+              <tr>
+                <td><code>【四合2】指示器</code></td>
+                <td>开源 <code>Range Filter(20, 3.5)</code></td>
+                <td class="num pos">0.00000000</td>
+                <td class="num pos">100%</td>
+              </tr>
+              <tr>
+                <td><code>【四合3】指示器</code></td>
+                <td>DonovanWall <code>Range Filter [DW](14, 2.618, Cond_EMA=2)</code></td>
+                <td class="num pos">0.00000000</td>
+                <td class="num pos">100%</td>
+              </tr>
+              <tr class="highlight">
+                <td><code>机器人v4.1多 / 空</code></td>
+                <td>四合1 / 2 / 3 方向<strong>首次同时转多或转空</strong></td>
+                <td class="num">—</td>
+                <td class="num pos">130 / 130 (100%)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>核心“机器人 v4.1”全套算法，其实只需要不到 20 行逻辑：</p>
+        <pre><code>// 1. 四合1：BB(21, 1.0) + ATR(5) 阶梯跟踪（轨内走平）
+s1 := close &gt; bb_upper ? max(s1[1], low - atr5) :
+      close &lt; bb_lower ? min(s1[1], high + atr5) : s1[1]
+
+// 2. 四合2：开源 Range Filter (per=20, mult=3.5)
+s2 := range_filter(close, per=20, mult=3.5)
+
+// 3. 四合3：DonovanWall Range Filter [DW] (per=14, mult=2.618, 默认 Cond_EMA n=2)
+raw3 := range_filter(close, per=14, mult=2.618)
+s3   := raw3 != raw3[1] ? (2/3) * raw3 + (1/3) * s3[1] : s3[1]
+
+// 4. 机器人 v4.1：三线方向首次同向亮灯（没有任何 AI）
+robot_long  := (dir1 == 1 and dir2 == 1 and dir3 == 1) and not all_long[1]
+robot_short := (dir1 == -1 and dir2 == -1 and dir3 == -1) and not all_short[1]</code></pre>
+      </section>
+
+      <section>
+        <h2>三、放进 7.5 年历史回测：它真实到底是什么水平？</h2>
+        <p>
+          我们不靠嘴黑，直接把 100% 精确还原的“机器人 v4.1”放进统一实盘口径（<strong>XAUUSD 1h · 初始资金 $10,000 · 固定 0.04 手 · 1.5 bps 滑点 · Next-Bar Open 严格防未来函数撮合</strong>），与开源可改的免费策略同台跑 7.5 年全周期与近两个月真实盘面：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>策略（XAUUSD 1h，统一 0.04 手）</th>
+                <th class="num">7.5 年收益</th>
+                <th class="num">7.5 年最大回撤</th>
+                <th class="num">7.5 年 Sharpe</th>
+                <th class="num">近 2 月实盘</th>
+                <th class="num">近 2 月回撤</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>SMC 流动性扫荡（开源免费）</td>
+                <td class="num pos">+115.71%</td>
+                <td class="num pos">12.55%</td>
+                <td class="num pos">0.83</td>
+                <td class="num pos">+20.24%</td>
+                <td class="num pos">5.81%</td>
+              </tr>
+              <tr>
+                <td>Kalman + Hurst 状态切换（开源免费）</td>
+                <td class="num pos">+119.58%</td>
+                <td class="num">17.03%</td>
+                <td class="num">0.73</td>
+                <td class="num pos">+23.40%</td>
+                <td class="num">12.91%</td>
+              </tr>
+              <tr>
+                <td>ADX 纯趋势突破腿（开源免费）</td>
+                <td class="num pos">+102.53%</td>
+                <td class="num">14.85%</td>
+                <td class="num pos">0.83</td>
+                <td class="num">-1.80%</td>
+                <td class="num">13.09%</td>
+              </tr>
+              <tr class="highlight">
+                <td>万元“7合1” 机器人 v4.1（100% 还原）</td>
+                <td class="num">+95.21%</td>
+                <td class="num">17.19%</td>
+                <td class="num">0.58</td>
+                <td class="num">+2.72%</td>
+                <td class="num neg">15.21%</td>
+              </tr>
+              <tr>
+                <td>万元“7合1” + 科比1 EMA60 过滤</td>
+                <td class="num">+76.97%</td>
+                <td class="num">18.27%</td>
+                <td class="num">0.48</td>
+                <td class="num">+8.15%</td>
+                <td class="num">11.90%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          客观地说，精确还原后的“7合1”<strong>并非完全无效</strong>——在 2019~2026 黄金长牛里，任何中低频顺势跟踪都能吃到大波段，它排在 23 套测试策略的<strong>第 10 名左右（中上游）</strong>。但问题在于：它<strong>既没有超越公开免费策略的超额 Alpha，在近两个月高波动震荡市里更是只赚了 +2.72% 却回撤了 15.21%</strong>，离“万元神器”差了十万八千里。
+        </p>
+      </section>
+
+      <section>
+        <h2>四、为什么“不给源码买断一万”是典型的信息差收割？</h2>
+        <ol class="playbook">
+          <li>
+            <strong>没有源码根本不是“买断”，而是“随时可拔网线的租授权”：</strong>
+            TradingView 的 Invite-only（仅受邀）闭源脚本，控制权完全在卖家账号手里。对方删脚本、被封号、改条款或跑路，你花一万块买的权限立刻归零；更谈不上自己做多年历史回测、审计是否重绘、改风控参数或对接 MT5 EA 自动交易。
+          </li>
+          <li>
+            <strong>零研发成本的开源改名套壳：</strong>
+            把免费公开的 <code>EMA60</code>、<code>BB(21,1)+ATR(5)</code>、<code>Range Filter</code> 改名包装成“科比趋势线”“四合1/2/3”“机器人 v4.1”，连 DonovanWall 的默认参数 <code>2.618</code> 和 <code>2</code> 都懒得改。拿别人开源免费分享的公式贴个牌卖一万，收的 100% 是信息差税。
+          </li>
+          <li>
+            <strong>指标叠罗汉 + 直播幸存者偏差：</strong>
+            把七八套趋势线与反转箭头全堆在一张图上，行情走完后总有某个子信号刚好踩在拐点。直播复盘时只放大走得漂亮的那一段大单边，绝口不提长周期 865 笔交易的反复磨耗和 17%+ 的连续回撤，情绪价值一拉满，普通散户就容易上头买单。
+          </li>
+        </ol>
+      </section>
+
+      <section>
+        <h2>五、写在最后</h2>
+        <p>
+          布林带、ATR、EMA、Range Filter 本身都是经过市场长期检验的优秀工具，在 TradingView 开源库里<strong>全部免费且代码透明</strong>。真正该警惕的，是把几十行公开公式套上黑盒外壳、不给源码却喊价 10,000 元的“卖水镰刀”。
+        </p>
+        <p>
+          对交易者来说，永远记住一条铁律：<strong>任何不敢亮逻辑、不给做多年样本外回测、只靠截图和神秘命名卖高价的“闭源圣杯”，连一分钱的智商税都不要交。</strong>
+        </p>
+      </section>
+
+      <footer>
+        说明：本文所有公式反推均基于 TradingView 实际导出 CSV（5,138 根 30m K 线，2026-06-26 至 2026-12-01）逐根校验，三条趋势线中位误差 0.00000000，四合1 买卖点 115/115、机器人 v4.1 信号 130/130 精确复现（0 漏报 0 误报）；历史回测基于独立撮合引擎严格按 Next-Bar Open + 滑点口径测算，仅作技术原理拆解与交易科普参考。
+      </footer>
+    </article>
+  </main>
+</body>
+</html>

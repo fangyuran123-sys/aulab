@@ -33,6 +33,8 @@ input int             InpReentryBars           = 10;           // Keltner 吊灯
 input bool            InpBrokerHardStop        = false;        // false=按K线收盘触发出场(与回测一致); true=同步吊灯服务端硬止损
 input int             InpMaxSpreadPoints       = 80;           // 实盘最大允许点差 (Points, 0=不限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
+input ulong           InpMagicNumber           = 202601;       // EA Magic号 (0=净持仓全仓; >0=锁仓按Magic隔离)
+input bool            InpShowDashboard         = true;         // 显示图表暗色状态面板 (false=简洁文字)
 
 //--- Global state
 CTrade                  g_trade;
@@ -76,8 +78,8 @@ double                  g_lastR2         = 0.0;
 string GvKey(const string suffix)
 {
    string env = MQLInfoInteger(MQL_TESTER) ? "Test" : "Live";
-   return StringFormat("AuLab_%s_%I64d_%s_DualRK_%s",
-                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, suffix);
+   return StringFormat("AuLab_%s_%I64d_%s_DualRK_%I64u_%s",
+                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, InpMagicNumber, suffix);
 }
 
 void SaveState()
@@ -417,6 +419,13 @@ bool UpdateRsrs(const datetime barOpenTime, double &scoreOut)
 //+------------------------------------------------------------------+
 //| Net position inspection & target synchronization                 |
 //+------------------------------------------------------------------+
+bool IsOwnPosition()
+{
+   if(PositionGetString(POSITION_SYMBOL) != _Symbol) return false;
+   if(InpMagicNumber > 0 && (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) return false;
+   return true;
+}
+
 double GetNetPosition()
 {
    double netVol = 0.0;
@@ -424,12 +433,25 @@ double GetNetPosition()
    {
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(!IsOwnPosition()) continue;
       double vol = PositionGetDouble(POSITION_VOLUME);
       ENUM_POSITION_TYPE pt = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       netVol += (pt == POSITION_TYPE_BUY) ? vol : -vol;
    }
    return NormalizeLots(netVol);
+}
+
+double GetFloatingPnl()
+{
+   double pnl = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+      if(!IsOwnPosition()) continue;
+      pnl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return pnl;
 }
 
 bool CloseAllSymbolPositions(const string reason)
@@ -438,7 +460,7 @@ bool CloseAllSymbolPositions(const string reason)
    {
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(!IsOwnPosition()) continue;
       if(!g_trade.PositionClose(ticket))
          PrintFormat("[AuLab Dual] Close failed #%I64u: %u (%s)", ticket, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
       else
@@ -455,7 +477,7 @@ bool TrimSymbolPositions(const double trimLots, const string reason)
    {
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(!IsOwnPosition()) continue;
       double posVol = PositionGetDouble(POSITION_VOLUME);
       double stepVol = NormalizeLots(MathMin(posVol, rem));
       if(stepVol >= posVol - 1e-6)
@@ -482,7 +504,7 @@ bool OpenNetDelta(const int dir, const double lots, const string tag)
    ZeroMemory(req); ZeroMemory(res);
    req.action = TRADE_ACTION_DEAL; req.symbol = _Symbol; req.volume = lots; req.type = otype;
    req.price = (dir > 0) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   req.deviation = InpSlippagePoints; req.comment = tag; req.type_filling = g_fillingMode;
+   req.magic = InpMagicNumber; req.deviation = InpSlippagePoints; req.comment = tag; req.type_filling = g_fillingMode;
    if(!OrderCheck(req, res))
    { PrintFormat("[AuLab Dual] OrderCheck blocked %.2f: %u (%s)", lots, res.retcode, res.comment); return false; }
 
@@ -558,7 +580,7 @@ void SyncBrokerHardStop(const double netPos)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !PositionSelectByTicket(t)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(!IsOwnPosition()) continue;
       double curSL = PositionGetDouble(POSITION_SL), curTP = PositionGetDouble(POSITION_TP);
       if(freezeDist > 0 && curSL > 0 && MathAbs(refPx - curSL) <= freezeDist) continue;
       if(MathAbs(curSL - sl) <= pt * 2.0) continue;
@@ -658,6 +680,7 @@ int OnInit()
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
       return INIT_FAILED;
 
+   if(InpMagicNumber > 0) g_trade.SetExpertMagicNumber(InpMagicNumber);
    g_trade.SetDeviationInPoints(InpSlippagePoints);
    g_trade.SetTypeFilling(g_fillingMode);
 
@@ -724,34 +747,136 @@ string FormatCountdown(const datetime curBarOpen)
    return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
 }
 
+string HudPrefix()
+{
+   return StringFormat("AuLabDualRK_%I64u_", InpMagicNumber);
+}
+
+void UpsertHudBg(const string name, const int x, const int y, const int w, const int h)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 0);
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, C'18,23,32');
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, C'58,74,98');
+}
+
+void UpsertHudLabel(const string name, const int x, const int y, const string text, const color clr, const int fontSize = 9, const bool bold = false)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 1);
+      ObjectSetString(0, name, OBJPROP_FONT, bold ? "Microsoft YaHei Bold" : "Microsoft YaHei");
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+}
+
 void RenderStatusComment(const double actualNet)
 {
    if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   string pfx = HudPrefix();
    datetime curOpen = iTime(_Symbol, InpTimeframe, 0);
    string cd = FormatCountdown(curOpen);
    long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   bool isHedgeAcct = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
+   string modeTag = (InpMagicNumber > 0) ? StringFormat("锁仓隔离 Magic:%I64u", InpMagicNumber) : (isHedgeAcct ? "⚠锁仓账Magic=0" : "净持仓模式");
+
+   if(!InpShowDashboard)
+   {
+      ObjectsDeleteAll(0, pfx);
+      Comment(StringFormat("AuLab RSRS+Keltner %s (%s) | %s | 净仓: %.2f | 现价: %.2f | 倒计时: %s",
+                           _Symbol, EnumToString(InpTimeframe), modeTag, actualNet, bid, cd));
+      return;
+   }
+
+   Comment("");
+   UpsertHudBg(pfx + "Bg", 14, 24, 465, 174);
+   UpsertHudLabel(pfx + "Title", 26, 32,
+                  StringFormat("AuLab RSRS+Keltner 双引擎  |  %s · %s  |  %s",
+                               _Symbol, EnumToString(InpTimeframe), modeTag),
+                  clrWhite, 9, true);
 
    if(!g_atrReady || !g_rsrsReady || g_lastMidPx <= 0.0)
    {
       int minWarmup = MathMax(InpRsrsPeriod + InpRsrsHistory, MathMax(InpKeltnerPeriod, MathMax(InpRsrsAtrPeriod, InpKeltnerAtrPeriod) + 1)) + 1;
-      Comment(StringFormat("AuLab 双引擎 %s (%s) | 运行中 (等待/预热K线: %d/%d)\n实际净仓: %.2f 手 | 现价: %.2f | 点差: %d | 距收盘: %s",
-                           _Symbol, EnumToString(InpTimeframe), iBars(_Symbol, InpTimeframe), minWarmup, actualNet, bid, spread, cd));
+      UpsertHudLabel(pfx + "R1", 26, 58, StringFormat("状态: 正在预热历史 K 线 (%d / %d)...", iBars(_Symbol, InpTimeframe), minWarmup), clrGold, 9, true);
+      UpsertHudLabel(pfx + "R2", 26, 82, StringFormat("当前净仓: %.2f 手  |  现价: %.2f", actualNet, bid), clrSilver, 9);
+      UpsertHudLabel(pfx + "R3", 26, 106, StringFormat("点差: %d/%d  |  K线倒计时: %s", spread, InpMaxSpreadPoints, cd), clrSilver, 9);
+      ChartRedraw(0);
       return;
    }
 
    double halfW = g_atrKeltner * InpChannelMult;
+   double kcLo = g_lastMidPx - halfW;
+   double kcHi = g_lastMidPx + halfW;
    string scoreStr = (g_lastRsrsScore == EMPTY_VALUE || !MathIsValidNumber(g_lastRsrsScore)) ? "N/A" : StringFormat("%+.3f", g_lastRsrsScore);
-   Comment(StringFormat("AuLab 双引擎 %s (%s) | 运行中\n实际净仓: %.2f 手 (RSRS=%d | Keltner=%d)\nRSRS评分: %s (阈值 ±%.2f | R2=%.2f)\nKeltner通道: [%.2f ~ %.2f] | 现价: %.2f\n点差: %d/%d pts | 距下根收盘: %s",
-                        _Symbol, EnumToString(InpTimeframe), actualNet, g_rPos, g_kPos,
-                        scoreStr, InpRsrsThreshold, g_lastR2,
-                        g_lastMidPx - halfW, g_lastMidPx + halfW, bid,
-                        spread, InpMaxSpreadPoints, cd));
+
+   string dirText = (actualNet > 1e-6) ? StringFormat("引擎状态: 多头持仓 (RSRS=%d | Keltner=%d)", g_rPos, g_kPos)
+                  : ((actualNet < -1e-6) ? StringFormat("引擎状态: 空头持仓 (RSRS=%d | Keltner=%d)", g_rPos, g_kPos)
+                                         : StringFormat("引擎状态: 空仓待机 (RSRS=%d | Keltner=%d)", g_rPos, g_kPos));
+   color dirClr = (actualNet > 1e-6) ? clrMediumSeaGreen : ((actualNet < -1e-6) ? clrTomato : clrLightSteelBlue);
+   UpsertHudLabel(pfx + "R1", 26, 56, dirText, dirClr, 9, true);
+
+   if(MathAbs(actualNet) > 1e-6)
+   {
+      double pnl = GetFloatingPnl();
+      UpsertHudLabel(pfx + "R2", 26, 78,
+                     StringFormat("净持仓: %s %.2f手  |  浮盈: %+.2f USD  |  现价: %.2f",
+                                  actualNet > 0 ? "多" : "空", MathAbs(actualNet), pnl, bid),
+                     pnl >= 0 ? clrMediumSeaGreen : clrTomato, 9, true);
+   }
+   else
+   {
+      UpsertHudLabel(pfx + "R2", 26, 78,
+                     StringFormat("净持仓: 空仓 0.00手  |  现价: %.2f (等待 RSRS/Keltner 触发)", bid),
+                     clrGainsboro, 9);
+   }
+
+   UpsertHudLabel(pfx + "R3", 26, 100,
+                  StringFormat("RSRS 评分: %s (阈值 ±%.2f | R2=%.2f)  |  ATR(K): %.2f",
+                               scoreStr, InpRsrsThreshold, g_lastR2, g_atrKeltner),
+                  clrDeepSkyBlue, 9);
+
+   string stopInfo = (g_kPos != 0 && g_kPeakClose > 0)
+      ? StringFormat("  |  K吊灯: %.2f", (g_kPos > 0) ? (g_kPeakClose - g_atrKeltner * InpStopMult) : (g_kPeakClose + g_atrKeltner * InpStopMult))
+      : "";
+   UpsertHudLabel(pfx + "R4", 26, 122,
+                  StringFormat("Keltner 通道: [%.2f ~ %.2f]%s", kcLo, kcHi, stopInfo),
+                  clrOrange, 9);
+
+   UpsertHudLabel(pfx + "R5", 26, 144,
+                  StringFormat("点差: %d/%d  |  K线倒计时: %s  |  配置: %.2f+%.2f手",
+                               spread, InpMaxSpreadPoints, cd, InpRsrsLots, InpKeltnerLots),
+                  (InpMaxSpreadPoints > 0 && spread > InpMaxSpreadPoints) ? clrTomato : clrSilver, 9);
+   ChartRedraw(0);
 }
 
 void OnDeinit(const int reason)
 {
    if(g_initialized && reason != REASON_INITFAILED) SaveState();
+   ObjectsDeleteAll(0, HudPrefix());
    Comment("");
 }
 

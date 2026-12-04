@@ -1,0 +1,154 @@
+//@version=6
+// AuLab sweep 42137e856191431ab4faaf80ec7e1a14, first eligible IS Sharpe result.
+// Fixed-tick slippage approximates the sweep at XAUUSD 3500 with a 0.01 tick.
+strategy("AuLab SMC 流动性扫荡 · XAUUSD 1H", overlay = true, initial_capital = 10000, currency = currency.USD,
+     margin_long = 5, margin_short = 5, commission_type = strategy.commission.percent, commission_value = 0,
+     slippage = 53, process_orders_on_close = false)
+
+sweepLb = input.int(10, "扫荡回看根数", minval = 2)
+fastPeriod = input.int(15, "快 EMA 周期", minval = 2)
+slowPeriod = input.int(50, "慢 EMA 周期", minval = 2)
+useFvg = input.bool(true, "启用 FVG")
+minGapAtr = input.float(0.25, "FVG 最小缺口 ATR", minval = 0)
+fvgMaxAge = input.int(24, "FVG 有效根数", minval = 1, maxval = 100)
+minFvgScore = input.int(0, "FVG 最低评分", minval = 0, maxval = 100)
+useKillzone = input.bool(false, "限制入场时段（UTC）")
+stopAtr = input.float(2, "初始出场 ATR 倍数", minval = 0.1)
+beAtr = input.float(1.5, "保本 ATR 倍数（0 = 关闭）", minval = 0)
+trailAtr = input.float(5.5, "吊灯 ATR 倍数", minval = 0.1)
+atrPeriod = input.int(14, "ATR 周期", minval = 2)
+fixedOz = input.float(4, "固定仓位（盎司）", minval = 0.01)
+riskPct = input.float(0, "每 ATR 权益占比 %（0 = 固定仓位）", minval = 0, step = 0.05)
+showFvg = input.bool(true, "显示最新有效 FVG")
+showPanel = input.bool(true, "显示状态")
+
+type Gap
+    int direction
+    float top
+    float bottom
+    int born
+    float baseScore
+
+atr = ta.atr(atrPeriod)
+fastEma = ta.ema(close, fastPeriod)
+slowEma = ta.ema(close, slowPeriod)
+swingHigh = ta.highest(high[1], sweepLb)
+swingLow = ta.lowest(low[1], sweepLb)
+isHourly = timeframe.in_seconds() == 3600
+side = int(math.sign(strategy.position_size))
+bias = fastEma > slowEma and close > slowEma ? 1 : fastEma < slowEma and close < slowEma ? -1 : 0
+sweep = low < swingLow and close > swingLow and close > open ? 1 :
+     high > swingHigh and close < swingHigh and close < open ? -1 : 0
+utcMinute = hour(time, "UTC") * 60 + minute(time, "UTC")
+sessionPass = not useKillzone or (utcMinute >= 420 and utcMinute <= 660) or (utcMinute >= 750 and utcMinute <= 1020)
+qty = (riskPct > 0 and atr > 0 ? math.max(1, math.floor(strategy.equity * riskPct / (100 * atr * 4))) * 4 : fixedOz) / syminfo.pointvalue
+
+var array<Gap> gaps = array.new<Gap>()
+var int lastSweep = 0
+var int lastSweepBar = na
+var float initialExit = na
+var float anchor = na
+var string lastSignal = "—"
+
+if side == 0
+    anchor := na
+else if side != nz(side[1])
+    anchor := side > 0 ? high : low
+else
+    anchor := side > 0 ? math.max(anchor, high) : math.min(anchor, low)
+entryPrice = strategy.position_avg_price
+float exitLine = side > 0 ? math.max(initialExit, anchor - atr * trailAtr) :
+     side < 0 ? math.min(initialExit, anchor + atr * trailAtr) : na
+if side != 0 and beAtr > 0 and side * (anchor - entryPrice) >= atr * beAtr
+    exitLine := side > 0 ? math.max(exitLine, entryPrice) : math.min(exitLine, entryPrice)
+
+ready = isHourly and barstate.isconfirmed and not na(swingHigh) and bar_index >= math.max(fastPeriod, slowPeriod) - 1 and atr > 0
+exitSignal = ready and side != 0 and side * (close - exitLine) <= 0
+int entryDir = 0
+string entryReason = ""
+if exitSignal
+    strategy.close_all(comment = "ATR 出场")
+    lastSignal := "平仓 · ATR"
+else if ready
+    if sweep != 0
+        lastSweep := sweep
+        lastSweepBar := bar_index
+
+    if useFvg
+        int gapDir = low > high[2] and low - high[2] >= atr * minGapAtr and close[1] > open[1] ? 1 :
+             high < low[2] and low[2] - high >= atr * minGapAtr and close[1] < open[1] ? -1 : 0
+        if gapDir != 0
+            float top = gapDir > 0 ? low : low[2]
+            float bottom = gapDir > 0 ? high[2] : high
+            float gapScore = math.min(25, math.max(5, 25 * (top - bottom) / (1.2 * atr)))
+            float bodyRatio = math.abs(close[1] - open[1]) / math.max(1e-9, high[1] - low[1])
+            float bodyScore = math.min(20, math.max(0, (bodyRatio - 0.30) / 0.55 * 20))
+            bool alignedZone = gapDir * (top + bottom - swingHigh - swingLow) <= 0
+            bool confluence = gapDir * (close[2] - open[2]) < 0 or
+                 (gapDir == lastSweep and bar_index - lastSweepBar <= 3)
+            array.push(gaps, Gap.new(gapDir, top, bottom, bar_index,
+                 gapScore + bodyScore + (alignedZone ? 10 : 0) + (confluence ? 10 : 0)))
+
+    bool canEnter = sessionPass and side == 0 and qty > 0
+    if canEnter and bias != 0 and sweep == bias
+        entryDir := sweep
+        entryReason := "流动性扫荡"
+        initialExit := sweep > 0 ? low - atr * stopAtr : high + atr * stopAtr
+
+    if useFvg and sessionPass
+        int i = 0
+        while i < array.size(gaps)
+            Gap zone = array.get(gaps, i)
+            int age = bar_index - zone.born
+            bool dropZone = age > fvgMaxAge or (zone.direction > 0 ? close < zone.bottom : close > zone.top)
+            if not dropZone and canEnter and entryDir == 0 and age > 0 and zone.direction == bias
+                float score = zone.baseScore + 20 + (1.0 - float(age) / fvgMaxAge) * 15
+                bool touched = bias > 0 ? low <= zone.top and close > open : high >= zone.bottom and close < open
+                if touched and score >= minFvgScore
+                    entryDir := bias
+                    entryReason := "FVG 回踩"
+                    initialExit := bias > 0 ? math.min(zone.bottom, low) - atr * stopAtr :
+                         math.max(zone.top, high) + atr * stopAtr
+                    dropZone := true
+            if dropZone
+                array.remove(gaps, i)
+            else
+                i += 1
+
+    if entryDir != 0
+        if entryDir > 0
+            strategy.entry("多", strategy.long, qty = qty, comment = entryReason)
+        else
+            strategy.entry("空", strategy.short, qty = qty, comment = entryReason)
+        lastSignal := (entryDir > 0 ? "开多 · " : "开空 · ") + entryReason
+
+if entryDir != 0 or exitSignal
+    alert(syminfo.tickerid + " · " + lastSignal, alert.freq_once_per_bar_close)
+
+plot(exitLine, "收盘出场线", color.orange, 2, plot.style_linebr)
+plot(swingHigh, "扫荡上沿", display = display.none)
+plot(swingLow, "扫荡下沿", display = display.none)
+plotshape(entryDir > 0, "开多信号", shape.triangleup, location.belowbar, color.teal, size = size.tiny, textcolor = chart.fg_color, text = "多")
+plotshape(entryDir < 0, "开空信号", shape.triangledown, location.abovebar, color.red, size = size.tiny, textcolor = chart.fg_color, text = "空")
+plotshape(exitSignal, "平仓信号", shape.xcross, location.abovebar, color.orange, size = size.tiny, textcolor = chart.fg_color, text = "平")
+
+var box currentZone = na
+if barstate.islast
+    box.delete(currentZone)
+    currentZone := na
+    if isHourly and showFvg and useFvg
+        int i = array.size(gaps) - 1
+        while i >= 0
+            Gap zone = array.get(gaps, i)
+            if bar_index - zone.born <= fvgMaxAge and (zone.direction > 0 ? close >= zone.bottom : close <= zone.top)
+                color zoneColor = zone.direction > 0 ? color.teal : color.red
+                currentZone := box.new(zone.born, zone.top, bar_index + 1, zone.bottom,
+                     border_color = color.new(zoneColor, 50), bgcolor = color.new(zoneColor, 88))
+                break
+            i -= 1
+
+var table panel = table.new(position.top_right, 1, 3, bgcolor = #18232eea)
+if showPanel and barstate.islast
+    table.cell(panel, 0, 0, syminfo.tickerid + " · " + timeframe.period, text_color = color.white)
+    table.cell(panel, 0, 1, not isHourly ? "请切换到 1 小时" : side > 0 ? "模拟多仓" : side < 0 ? "模拟空仓" : not sessionPass ? "入场时段外" : "等待扫荡或 FVG 回踩", text_color = color.white)
+    table.cell(panel, 0, 2, "最近信号  " + lastSignal, text_color = color.white)

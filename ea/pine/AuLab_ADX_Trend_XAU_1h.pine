@@ -1,0 +1,74 @@
+//@version=6
+// AuLab sweep 8291ddabd0ba4999b479e4aff109aaf1. The winning preset disables the mean-reversion leg.
+// Fixed-tick slippage approximates the sweep at XAUUSD 3500 with a 0.01 tick.
+strategy("AuLab ADX 趋势突破 · XAUUSD 1H", overlay = true, initial_capital = 10000, currency = currency.USD,
+     margin_long = 5, margin_short = 5, commission_type = strategy.commission.percent, commission_value = 0,
+     slippage = 53, process_orders_on_close = false)
+
+adxPeriod = input.int(14, "ADX / DMI 周期", minval = 2)
+adxMin = input.float(25, "趋势 ADX 下限", minval = 0)
+diMin = input.float(5, "最小 DI 差", minval = 0)
+emaPeriod = input.int(50, "趋势 EMA 周期", minval = 2)
+donchianPeriod = input.int(30, "唐奇安突破周期", minval = 2)
+atrPeriod = input.int(14, "ATR 周期", minval = 2)
+trailAtr = input.float(5.5, "吊灯 ATR 倍数", minval = 0.1)
+maxHold = input.int(36, "无盈利退出根数（0 = 关闭）", minval = 0)
+positionOz = input.float(4, "固定仓位（盎司）", minval = 0.01)
+showPanel = input.bool(true, "显示状态")
+
+[plusDi, minusDi, adx] = ta.dmi(adxPeriod, adxPeriod)
+ema = ta.ema(close, emaPeriod)
+atr = ta.atr(atrPeriod)
+upper = ta.highest(high[1], donchianPeriod)
+lower = ta.lowest(low[1], donchianPeriod)
+side = int(math.sign(strategy.position_size))
+isHourly = timeframe.in_seconds() == 3600
+
+var float anchor = na
+var float virtualEntry = na
+var int held = 0
+var string lastSignal = "—"
+if side == 0
+    anchor := na
+    held := 0
+else if side != nz(side[1])
+    anchor := side > 0 ? high : low
+    virtualEntry := open
+    held := 1
+else
+    anchor := side > 0 ? math.max(anchor, high) : math.min(anchor, low)
+    held += 1
+exitLine = side != 0 ? anchor - side * atr * trailAtr : na
+timeExit = side != 0 and maxHold > 0 and held >= maxHold and (close - virtualEntry) * side <= 0
+adxPass = adx >= adxMin and math.abs(plusDi - minusDi) >= diMin
+ready = isHourly and barstate.isconfirmed and not na(adx) and not na(upper) and bar_index >= emaPeriod - 1 and atr > 0
+longSignal = ready and side == 0 and adxPass and plusDi > minusDi and close > ema and close > upper
+shortSignal = ready and side == 0 and adxPass and minusDi > plusDi and close < ema and close < lower
+exitSignal = ready and side != 0 and (timeExit or side * (close - exitLine) <= 0)
+qty = positionOz / syminfo.pointvalue
+if exitSignal
+    strategy.close_all(comment = timeExit ? "持仓超时且无盈利" : "吊灯出场")
+    lastSignal := timeExit ? "平仓 · 超时无盈利" : "平仓 · 吊灯"
+else if longSignal
+    strategy.entry("多", strategy.long, qty = qty)
+    lastSignal := "开多 · 趋势突破"
+else if shortSignal
+    strategy.entry("空", strategy.short, qty = qty)
+    lastSignal := "开空 · 趋势突破"
+
+if longSignal or shortSignal or exitSignal
+    alert(syminfo.tickerid + " · " + lastSignal, alert.freq_once_per_bar_close)
+
+plot(isHourly ? upper : na, "唐奇安上轨", color.new(color.teal, 35))
+plot(isHourly ? lower : na, "唐奇安下轨", color.new(color.teal, 35))
+plot(ema, "趋势 EMA", display = display.none)
+plot(exitLine, "收盘出场线", color.orange, 2, plot.style_linebr)
+plotshape(longSignal, "开多信号", shape.triangleup, location.belowbar, color.teal, size = size.tiny, textcolor = chart.fg_color, text = "多")
+plotshape(shortSignal, "开空信号", shape.triangledown, location.abovebar, color.red, size = size.tiny, textcolor = chart.fg_color, text = "空")
+plotshape(exitSignal, "平仓信号", shape.xcross, location.abovebar, color.orange, size = size.tiny, textcolor = chart.fg_color, text = "平")
+
+var table panel = table.new(position.top_right, 1, 3, bgcolor = #18232eea)
+if showPanel and barstate.islast
+    table.cell(panel, 0, 0, syminfo.tickerid + " · " + timeframe.period, text_color = color.white)
+    table.cell(panel, 0, 1, not isHourly ? "请切换到 1 小时" : side > 0 ? "模拟多仓" : side < 0 ? "模拟空仓" : adxPass ? "等待趋势突破" : "ADX / DI 未达标", text_color = color.white)
+    table.cell(panel, 0, 2, "最近信号  " + lastSignal, text_color = color.white)

@@ -32,102 +32,9 @@ type AudioWindow = Window & { webkitAudioContext?: typeof AudioContext };
 const QUICK_PRESETS: Array<{
   label: string;
   strategyId: string;
-  timeframe: '1m' | '5m' | '15m' | '1h';
+  timeframe: '1m' | '5m' | '15m' | '30m' | '1h';
   params: Record<string, number | boolean | string>;
 }> = [
-  {
-    label: 'Keltner 通道主力 (1h)',
-    strategyId: 'builtin_keltner_breakout',
-    timeframe: '1h',
-    params: {
-      period: 20,
-      atr_period: 15,
-      channel_mult: 2.75,
-      stop_mult: 5.5,
-      reentry_bars: 10,
-      lots: 1,
-      risk_pct: 0.0,
-    },
-  },
-  {
-    label: 'RSRS 多空择时 (1h)',
-    strategyId: 'builtin_rsrs_timing',
-    timeframe: '1h',
-    params: {
-      period: 18,
-      history: 200,
-      threshold: 0.55,
-      atr_period: 14,
-      atr_stop_mult: 4.5,
-      lots: 1,
-      risk_pct: 0.0,
-    },
-  },
-  {
-    label: '日内突破通道 (15m)',
-    strategyId: 'builtin_intraday_breakout_atr',
-    timeframe: '15m',
-    params: {
-      lookback: 12,
-      max_trades_per_day: 1,
-      close_before_min: 15,
-      atr_period: 14,
-      atr_stop_mult: 2.5,
-      breakeven_atr: 2.0,
-      breakeven_offset: 1.0,
-      trail_atr: 0.0,
-      lots: 1,
-    },
-  },
-  {
-    label: 'EMA200 宏观趋势 (1h)',
-    strategyId: 'builtin_dual_ma_ema200',
-    timeframe: '1h',
-    params: {
-      fast_period: 10,
-      slow_period: 40,
-      ema_filter_period: 200,
-      reentry_lookback: 10,
-      cooldown_bars: 2,
-      atr_period: 14,
-      chandelier_mult: 3.5,
-      breakeven_atr: 1.5,
-      lots: 1,
-    },
-  },
-  {
-    label: '高胜率 RSI+布林回归 (15m)',
-    strategyId: 'builtin_rsi_bb_reversion',
-    timeframe: '15m',
-    params: {
-      bb_period: 20,
-      bb_dev: 1.5,
-      rsi_period: 14,
-      rsi_oversold: 40,
-      rsi_overbought: 60,
-      trend_ema_period: 120,
-      atr_period: 14,
-      tp_atr_mult: 1.2,
-      stop_atr_mult: 2.0,
-      lots: 1,
-    },
-  },
-  {
-    label: '缠论中枢三买/三卖 (1h)',
-    strategyId: 'builtin_chan_zhongshu',
-    timeframe: '1h',
-    params: {
-      min_bi_bars: 4,
-      break_atr: 0.8,
-      zs_tol_atr: 0.2,
-      stop_atr: 2.0,
-      trail_atr: 5.0,
-      ema_filter: 0,
-      atr_period: 14,
-      lots: 1,
-      risk_pct: 0.0,
-    },
-  },
   {
     label: 'SMC 流动性扫荡 (1h)',
     strategyId: 'builtin_smc_sweep',
@@ -139,6 +46,8 @@ const QUICK_PRESETS: Array<{
       use_fvg: 0,
       min_gap_atr: 0.25,
       fvg_max_age: 24,
+      min_fvg_score: 55,
+      use_killzone: 0,
       stop_atr: 2.0,
       be_atr: 0.0,
       trail_atr: 5.5,
@@ -148,22 +57,44 @@ const QUICK_PRESETS: Array<{
     },
   },
   {
-    label: 'SMC 扫荡+FVG融合 (1h)',
-    strategyId: 'builtin_smc_sweep',
+    label: 'Kalman + Hurst 状态切换 (1h)',
+    strategyId: 'builtin_kalman_hurst_regime',
     timeframe: '1h',
     params: {
-      sweep_lb: 10,
-      ema_fast: 15,
-      ema_slow: 50,
-      use_fvg: 1,
-      min_gap_atr: 0.25,
-      fvg_max_age: 24,
-      stop_atr: 2.0,
-      be_atr: 0.0,
-      trail_atr: 3.5,
+      hurst_period: 72,
+      process_noise: 0.06,
+      hurst_trend: 0.5,
+      hurst_mr: 0.44,
+      z_trend: 0.6,
+      z_mr: 0.0,
       atr_period: 14,
+      stop_mult: 4.5,
+      reentry_bars: 10,
       lots: 1,
       risk_pct: 0.0,
+    },
+  },
+  {
+    label: 'ADX 纯趋势腿 (1h)',
+    strategyId: 'builtin_adx_regime_dual',
+    timeframe: '1h',
+    params: {
+      adx_period: 14,
+      adx_mr_max: 20.0,
+      adx_trend_min: 25.0,
+      di_diff_min: 5.0,
+      ema_period: 50,
+      donchian_period: 30,
+      z_period: 20,
+      z_entry: 2.4,
+      z_exit: 0.3,
+      atr_period: 14,
+      mr_stop_atr: 2.0,
+      mr_trail_atr: 1.5,
+      trend_trail_atr: 5.5,
+      max_hold_bars: 36,
+      mr_lots: 0,
+      trend_lots: 1,
     },
   },
 ];
@@ -254,7 +185,7 @@ export function LiveChartView({
 
   const [datasourceId, setDatasourceId] = useState<string>('');
   const [strategyId, setStrategyId] = useState<string>(QUICK_PRESETS[0].strategyId);
-  const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '1h'>(QUICK_PRESETS[0].timeframe);
+  const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '30m' | '1h'>(QUICK_PRESETS[0].timeframe);
   const [params, setParams] = useState<Record<string, number | boolean | string>>(
     QUICK_PRESETS[0].params,
   );
@@ -322,6 +253,9 @@ export function LiveChartView({
 
   useEffect(() => {
     if (!preset) return;
+    if (preset.datasource_id) {
+      setDatasourceId(preset.datasource_id);
+    }
     setStrategyId(preset.strategy_id);
     setTimeframe(preset.timeframe);
     setParams(preset.params);
@@ -728,7 +662,7 @@ export function LiveChartView({
       <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
           <strong>XAUUSD.OTC 实时盯盘</strong>
-          {(['1m', '5m', '15m', '1h'] as const).map((tf) => (
+          {(['1m', '5m', '15m', '30m', '1h'] as const).map((tf) => (
             <button
               key={tf}
               type="button"

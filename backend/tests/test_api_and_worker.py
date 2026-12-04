@@ -171,5 +171,62 @@ def test_ea_list_and_download_validation(tmp_path: Path) -> None:
         assert "attachment" in dl.headers.get("content-disposition", "")
         assert "AuLab_SmcSweep_XAU_1h.mq5" in dl.text
 
+        # Dual-mode catalog + hedging/netting downloads + preview
+        cat_resp = client.get("/api/ea/catalog")
+        assert cat_resp.status_code == 200
+        cat_by_name = {item["filename"]: item for item in cat_resp.json()}
+        for expected in (
+            "AuLab_RSRS_Keltner_Dual_XAU_1h.mq5",
+            "AuLab_SmcSweep_XAU_1h.mq5",
+            "AuLab_HawkesSweep_XAU_1h.mq5",
+            "AuLab_VortexVol_XAU_1h.mq5",
+            "AuLab_LondonNyMomentum_XAU_1h.mq5",
+            "小科比7合1.mq5",
+            "AuLab_SupertrendBreak_XAU_1h.mq5",
+            "AuLab_AoMomentum_XAU_1h.mq5",
+            "AuLab_KamaMacro_XAU_1h.mq5",
+            "AuLab_KamaChandelier_XAU_1h.mq5",
+        ):
+            assert expected in cat_by_name
+            assert cat_by_name[expected]["supports_hedging"] is True
+            assert cat_by_name[expected]["has_dark_hud"] is True
+
+        for ea_name, expected_magic in (
+            ("AuLab_SupertrendBreak_XAU_1h.mq5", 202613),
+            ("AuLab_AoMomentum_XAU_1h.mq5", 202614),
+            ("AuLab_KamaMacro_XAU_1h.mq5", 202615),
+            ("AuLab_KamaChandelier_XAU_1h.mq5", 202616),
+        ):
+            pv = client.get(f"/api/ea/preview/{ea_name}?mode=hedging")
+            assert pv.status_code == 200
+            assert pv.json()["magic"] == expected_magic
+            assert "CalcOrderLots" in pv.json()["source"]
+            dl_net = client.get(f"/api/ea/download/{ea_name}?mode=netting")
+            assert dl_net.status_code == 200
+            assert "InpMagicNumber           = 0;" in dl_net.text
+
+        prev_kobe = client.get("/api/ea/preview/小科比7合1.mq5?mode=hedging")
+        assert prev_kobe.status_code == 200
+        assert prev_kobe.json()["magic"] == 202610
+        assert "CalcRedBlueStop" in prev_kobe.json()["source"]
+
+        dl_kobe_n = client.get("/api/ea/download/小科比7合1.mq5?mode=netting")
+        assert dl_kobe_n.status_code == 200
+        assert "InpMagicNumber           = 0;" in dl_kobe_n.text
+
+        dl_h = client.get("/api/ea/download/AuLab_SmcSweep_XAU_1h.mq5?mode=hedging")
+        assert dl_h.status_code == 200
+        assert "AuLab_SmcSweep_XAU_1h_Hedging.mq5" in dl_h.headers.get("content-disposition", "")
+        assert "InpMagicNumber           = 202602;" in dl_h.text
+
+        dl_n = client.get("/api/ea/download/AuLab_RSRS_Keltner_Dual_XAU_1h.mq5?mode=netting")
+        assert dl_n.status_code == 200
+        assert "AuLab_RSRS_Keltner_Dual_XAU_1h_Netting.mq5" in dl_n.headers.get("content-disposition", "")
+        assert "InpMagicNumber           = 0;" in dl_n.text
+
+        prev = client.get("/api/ea/preview/AuLab_HawkesSweep_XAU_1h.mq5?mode=hedging")
+        assert prev.status_code == 200
+        assert prev.json()["magic"] == 202603
+
         assert client.get("/api/ea/download/not_an_ea.txt").status_code == 400
         assert client.get("/api/ea/download/nonexistent_ea.mq5").status_code == 404

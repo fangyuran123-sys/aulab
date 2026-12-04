@@ -27,6 +27,7 @@ input bool            InpBrokerHardStop        = false;        // false=按K线�
 input ulong           InpMagicNumber           = 0;            // EA Magic号 (0=Netting单EA管理全仓; >0按Magic隔离)
 input int             InpMaxSpreadPoints       = 80;           // 实盘最大允许点差 (Points, 0=不限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
+input bool            InpShowDashboard         = true;         // 显示图表暗色状态面板 (false=简洁文字)
 
 //--- Global state
 CTrade                  g_trade;
@@ -427,47 +428,153 @@ string FormatCountdown(const datetime curBarOpen)
    return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
 }
 
+string HudPrefix()
+{
+   return StringFormat("AuLabIB_%I64u_", InpMagicNumber);
+}
+
+double GetFloatingPnl()
+{
+   double pnl = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+      if(!IsOwnPosition()) continue;
+      pnl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return pnl;
+}
+
+void UpsertHudBg(const string name, const int x, const int y, const int w, const int h)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 0);
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, C'18,23,32');
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, C'58,74,98');
+}
+
+void UpsertHudLabel(const string name, const int x, const int y, const string text, const color clr, const int fontSize = 9, const bool bold = false)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 1);
+      ObjectSetString(0, name, OBJPROP_FONT, bold ? "Microsoft YaHei Bold" : "Microsoft YaHei");
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+}
+
 void RenderStatusComment(const int posSign, const double entryPx)
 {
    if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   string pfx = HudPrefix();
    string cd = FormatCountdown(iTime(_Symbol, InpTimeframe, 0));
    long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   bool isHedgeAcct = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
+   string modeTag = (InpMagicNumber > 0) ? StringFormat("锁仓隔离 Magic:%I64u", InpMagicNumber) : (isHedgeAcct ? "⚠锁仓账Magic=0" : "净持仓模式");
 
-   if(!g_atrReady)
+   if(!InpShowDashboard)
    {
-      Comment(StringFormat("AuLab 日内突破 %s (%s) | 运行中 (等待/预热K线)\n持仓: %s | 现价: %.2f | 今日: %d/%d | 距收盘: %s",
-                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid, g_tradesToday, InpMaxTradesPerDay, cd));
+      ObjectsDeleteAll(0, pfx);
+      Comment(StringFormat("AuLab 日内突破 %s (%s) | %s | 今日:%d/%d | 现价: %.2f | 倒计时: %s",
+                           _Symbol, EnumToString(InpTimeframe), modeTag, g_tradesToday, InpMaxTradesPerDay, bid, cd));
       return;
    }
 
+   Comment("");
+   UpsertHudBg(pfx + "Bg", 14, 24, 465, 174);
+   UpsertHudLabel(pfx + "Title", 26, 32,
+                  StringFormat("AuLab 日内突破通道  |  %s · %s  |  %s",
+                               _Symbol, EnumToString(InpTimeframe), modeTag),
+                  clrWhite, 9, true);
+
+   if(!g_atrReady)
+   {
+      UpsertHudLabel(pfx + "R1", 26, 58, "状态: 正在预热历史 K 线与 ATR...", clrGold, 9, true);
+      UpsertHudLabel(pfx + "R2", 26, 82, StringFormat("持仓: %s  |  现价: %.2f  |  今日: %d/%d", posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid, g_tradesToday, InpMaxTradesPerDay), clrSilver, 9);
+      UpsertHudLabel(pfx + "R3", 26, 106, StringFormat("点差: %d/%d  |  K线倒计时: %s", spread, InpMaxSpreadPoints, cd), clrSilver, 9);
+      ChartRedraw(0);
+      return;
+   }
+
+   bool quotaLeft = (g_tradesToday < InpMaxTradesPerDay);
+   string quotaTxt = quotaLeft
+      ? StringFormat("交易状态: 可开仓 (今日已用 %d / %d 次，收盘不过夜)", g_tradesToday, InpMaxTradesPerDay)
+      : StringFormat("交易状态: 今日额度已满 (%d / %d 次，明日重启)", g_tradesToday, InpMaxTradesPerDay);
+   UpsertHudLabel(pfx + "R1", 26, 56, quotaTxt, quotaLeft ? clrMediumSeaGreen : clrGold, 9, true);
+
+   double hi = 0.0, lo = 0.0;
+   double highBuf[], lowBuf[];
+   if(CopyHigh(_Symbol, InpTimeframe, 2, InpLookback, highBuf) == InpLookback &&
+      CopyLow(_Symbol, InpTimeframe, 2, InpLookback, lowBuf) == InpLookback)
+   { hi = highBuf[ArrayMaximum(highBuf)]; lo = lowBuf[ArrayMinimum(lowBuf)]; }
+
    if(posSign != 0)
    {
+      double pnl = GetFloatingPnl();
       double stopPx = (posSign > 0) ? (entryPx - g_wilderAtr * InpAtrStopMult) : (entryPx + g_wilderAtr * InpAtrStopMult);
       bool beLocked = (InpBreakevenAtr > 0 && ((posSign > 0 ? g_trailAnchor - entryPx : entryPx - g_trailAnchor) >= g_wilderAtr * InpBreakevenAtr));
       if(beLocked)
          stopPx = (posSign > 0) ? MathMax(stopPx, entryPx + InpBreakevenOffset) : MathMin(stopPx, entryPx - InpBreakevenOffset);
       if(InpTrailAtr > 0)
          stopPx = (posSign > 0) ? MathMax(stopPx, g_trailAnchor - g_wilderAtr * InpTrailAtr) : MathMin(stopPx, g_trailAnchor + g_wilderAtr * InpTrailAtr);
-      Comment(StringFormat("AuLab 日内突破 %s (%s) | 运行中\n持仓: %s %.2f @ %.2f | 现价: %.2f\n止损线: %.2f%s (ATR %.2f) | 今日: %d/%d\n点差: %d/%d | 距收盘: %s",
-                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : "空单", InpLots, entryPx, bid,
-                           stopPx, beLocked ? " [已保本]" : "", g_wilderAtr, g_tradesToday, InpMaxTradesPerDay, spread, InpMaxSpreadPoints, cd));
-      return;
+      UpsertHudLabel(pfx + "R2", 26, 78,
+                     StringFormat("持仓: %s %.2f手 @ %.2f  |  浮盈: %+.2f USD",
+                                  posSign > 0 ? "多单" : "空单", InpLots, entryPx, pnl),
+                     pnl >= 0 ? clrMediumSeaGreen : clrTomato, 9, true);
+      UpsertHudLabel(pfx + "R4", 26, 122,
+                     StringFormat("止损保护: %.2f%s  |  距现价 %.2f",
+                                  stopPx, beLocked ? " [已保本]" : "", MathAbs(bid - stopPx)),
+                     clrOrange, 9);
+   }
+   else
+   {
+      UpsertHudLabel(pfx + "R2", 26, 78,
+                     StringFormat("持仓: 空仓待机  |  现价: %.2f (等待突破上下轨)", bid),
+                     clrGainsboro, 9);
+      UpsertHudLabel(pfx + "R4", 26, 122,
+                     StringFormat("初始止损: %.1f ATR  |  保本触发: %.1f ATR  |  ATR(%d): %.2f",
+                                  InpAtrStopMult, InpBreakevenAtr, InpAtrPeriod, g_wilderAtr),
+                     clrDeepSkyBlue, 9);
    }
 
-   double highBuf[], lowBuf[];
-   if(CopyHigh(_Symbol, InpTimeframe, 2, InpLookback, highBuf) == InpLookback &&
-      CopyLow(_Symbol, InpTimeframe, 2, InpLookback, lowBuf) == InpLookback)
-   {
-      double hi = highBuf[ArrayMaximum(highBuf)], lo = lowBuf[ArrayMinimum(lowBuf)];
-      Comment(StringFormat("AuLab 日内突破 %s (%s) | 运行中\n持仓: 空仓 | 上轨: %.2f | 下轨: %.2f | 现价: %.2f\nATR: %.2f | 今日: %d/%d | 点差: %d/%d | 距收盘: %s",
-                           _Symbol, EnumToString(InpTimeframe), hi, lo, bid, g_wilderAtr, g_tradesToday, InpMaxTradesPerDay, spread, InpMaxSpreadPoints, cd));
-   }
+   UpsertHudLabel(pfx + "R3", 26, 100,
+                  StringFormat("突破通道(%d): [下轨 %.2f ~ 上轨 %.2f]", InpLookback, lo, hi),
+                  clrLightSteelBlue, 9);
+   UpsertHudLabel(pfx + "R5", 26, 144,
+                  StringFormat("点差: %d/%d  |  K线倒计时: %s  |  手数: %.2f",
+                               spread, InpMaxSpreadPoints, cd, InpLots),
+                  (InpMaxSpreadPoints > 0 && spread > InpMaxSpreadPoints) ? clrTomato : clrSilver, 9);
+   ChartRedraw(0);
 }
 
 void OnDeinit(const int reason)
 {
    if(g_initialized && reason != REASON_INITFAILED) SaveState();
+   ObjectsDeleteAll(0, HudPrefix());
    Comment("");
 }
 
@@ -526,7 +633,7 @@ void OnTick()
       double atrTmp = 0; UpdateWilderAtr(barTime, atrTmp);
       if(posSign != 0 && !CloseAllEaPositions("session close flat")) g_pendingExit = true;
       g_lastBarTime = barTime;
-      Comment(StringFormat("AuLab 日内突破 %s | NY收盘强平窗口 | 今日: %d/%d", _Symbol, g_tradesToday, InpMaxTradesPerDay));
+      RenderStatusComment(0, 0.0);
       SaveState();
       return;
    }
@@ -566,8 +673,7 @@ void OnTick()
       }
 
       g_lastBarTime = barTime;
-      Comment(StringFormat("AuLab 日内突破 %s | %s %.2f | 止损线 %.2f | 今日: %d/%d",
-                           _Symbol, posSign > 0 ? "多单" : "空单", InpLots, stopPx, g_tradesToday, InpMaxTradesPerDay));
+      RenderStatusComment(g_lastPosSign, entryPx);
       SaveState();
       return;
    }
@@ -580,8 +686,7 @@ void OnTick()
 
    g_lastBarTime = barTime;
    double highest = highBuf[ArrayMaximum(highBuf)], lowest = lowBuf[ArrayMinimum(lowBuf)];
-   Comment(StringFormat("AuLab 日内突破 %s | 空仓待机 | 上轨 %.2f 下轨 %.2f | ATR %.2f | 今日: %d/%d",
-                        _Symbol, highest, lowest, atrVal, g_tradesToday, InpMaxTradesPerDay));
+   RenderStatusComment(posSign, entryPx);
 
    if(!g_historyReady || isPreFill || g_tradesToday >= InpMaxTradesPerDay) { SaveState(); return; }
    if(InpMaxSpreadPoints > 0 && SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) > InpMaxSpreadPoints) { SaveState(); return; }

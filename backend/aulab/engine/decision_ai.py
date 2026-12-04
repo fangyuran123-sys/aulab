@@ -11,6 +11,8 @@ from aulab.config import Settings
 from aulab.domain import (
     LiveChartResponse,
     LiveSignalEvent,
+    MonitorAiReviewResponse,
+    MonitorBoardResponse,
     SignalAiReviewResponse,
     SweepAiAuditResponse,
     SweepTrialAiAudit,
@@ -294,3 +296,119 @@ def audit_sweep_trials(
 
 def format_verdict_zh(choice: str | None) -> str:
     return _VERDICT_LABELS_ZH.get(str(choice), str(choice or "--"))
+
+
+def review_monitor_board(
+    board: MonitorBoardResponse,
+    settings: Settings,
+) -> MonitorAiReviewResponse:
+    """Synthesize a second-opinion macro judgment across all monitored S/A strategies."""
+    s = board.summary
+    state = {
+        "instrument": board.instrument,
+        "contract": board.contract,
+        "last_price": board.last_price,
+        "change_24h_pct": board.change_24h_pct,
+        "atr_value": board.atr_value,
+        "counts": {
+            "total": s.total_count,
+            "long": s.long_count,
+            "short": s.short_count,
+            "flat": s.flat_count,
+            "s_tier_long": s.s_tier_long,
+            "s_tier_short": s.s_tier_short,
+            "s_tier_flat": s.s_tier_flat,
+        },
+        "weighted_consensus": s.weighted_consensus,
+        "regime_label": s.regime_label,
+        "avg_bars_held": s.avg_bars_held,
+        "crowding_level": s.crowding_level,
+        "profitable_ratio": (
+            round(s.profitable_count / s.holding_count, 2) if s.holding_count > 0 else None
+        ),
+        "archetypes": [
+            {
+                "label": a.label,
+                "long": a.long_count,
+                "short": a.short_count,
+                "flat": a.flat_count,
+                "bias": a.bias,
+            }
+            for a in s.archetypes
+        ],
+        "long_sl_cluster": (
+            s.long_sl_cluster.model_dump(mode="json") if s.long_sl_cluster else None
+        ),
+        "short_sl_cluster": (
+            s.short_sl_cluster.model_dump(mode="json") if s.short_sl_cluster else None
+        ),
+        "forming_alert_count": s.forming_alert_count,
+        "recent_transitions": [
+            {
+                "strategy": ev.strategy_name,
+                "tier": ev.tier,
+                "action": ev.action,
+                "price": ev.price,
+            }
+            for ev in s.recent_transitions[:6]
+        ],
+    }
+    questions = {
+        "regime": {
+            "type": "choice",
+            "instructions": (
+                "Classify the overall gold market regime from the 16-strategy quantitative "
+                "monitor consensus, archetype alignment, holding freshness, and stop clusters."
+            ),
+            "criteria": {
+                "trend_continuation": "Strong multi-archetype directional alignment with healthy trend structure",
+                "mean_reversion": "Overextended / crowded positioning ripe for pullback or mean reversion",
+                "chop_trap": "Conflicting archetypes or low consensus indicating choppy range risk",
+            },
+        },
+        "follow_consensus": {
+            "type": "noul",
+            "instructions": (
+                "Is the current quantitative strategy consensus reliable enough to align "
+                "directional trades with it rather than fading or staying flat?"
+            ),
+        },
+        "conviction": {
+            "type": "score",
+            "instructions": "Rate overall directional conviction from 1 (very uncertain) to 5 (high conviction).",
+            "criteria": ["1_poor", "2_weak", "3_fair", "4_good", "5_strong"],
+        },
+    }
+
+    raw = post_systemone(
+        settings.decision_api_url,
+        state=state,
+        questions=questions,
+        timeout=settings.decision_timeout_sec,
+    )
+    ans = raw.get("answers", {})
+    reg = ans.get("regime", {})
+    fol = ans.get("follow_consensus", {})
+    conv = ans.get("conviction", {})
+
+    choice = reg.get("choice")
+    conf = reg.get("confidence")
+    act_p = fol.get("noul")
+    score_raw = conv.get("score")
+    conv_score = round(float(score_raw) + 1.0, 2) if score_raw is not None else None
+
+    reg_zh = _REGIME_LABELS_ZH.get(str(choice), str(choice or "未知"))
+    conf_txt = f"{float(conf) * 100:.0f}%" if conf is not None else "--"
+    act_txt = f"{float(act_p) * 100:.0f}%" if act_p is not None else "--"
+    conv_txt = f"{conv_score:.2f}/5" if conv_score is not None else "--"
+    summary_text = f"宏观结构：{reg_zh}（置信度 {conf_txt}） · 共识可信度 {act_txt} · 方向把握 {conv_txt}"
+
+    return MonitorAiReviewResponse(
+        model=str(raw.get("model", "systemone")),
+        latency_ms=round(float(raw.get("latency_ms", 0.0) or 0.0), 1),
+        regime_choice=str(choice) if choice is not None else None,
+        regime_confidence=round(float(conf), 4) if conf is not None else None,
+        action_prob=round(float(act_p), 4) if act_p is not None else None,
+        conviction_score=conv_score,
+        summary=summary_text,
+    )

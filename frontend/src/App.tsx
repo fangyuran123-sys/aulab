@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { api } from './api/client';
 import type { DataSourceMapping, InstrumentSpec, LiveChartPreset, StrategySummary } from './api/types';
+import { EaCenterView } from './views/EaCenterView';
 import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
 import { LeaderboardView } from './views/LeaderboardView';
 import { LiveChartView } from './views/LiveChartView';
+import { MonitorHomeView } from './views/MonitorHomeView';
 import { PortfolioView } from './views/PortfolioView';
 import { ReportView } from './views/ReportView';
 import { StrategiesGuideView } from './views/StrategiesGuideView';
@@ -11,11 +13,13 @@ import { SweepView, type WorkbenchPreset } from './views/SweepView';
 import { TelegramAlertsView } from './views/TelegramAlertsView';
 import { WorkbenchView } from './views/WorkbenchView';
 
-type ActiveView = 'live' | 'telegram' | 'strategies' | 'leaderboard' | 'portfolio' | 'workbench' | 'sweep' | 'report' | 'history';
+type ActiveView = 'monitor' | 'live' | 'telegram' | 'ea' | 'strategies' | 'leaderboard' | 'portfolio' | 'workbench' | 'sweep' | 'report' | 'history';
 
 const VALID_VIEWS = new Set<ActiveView>([
+  'monitor',
   'live',
   'telegram',
+  'ea',
   'strategies',
   'leaderboard',
   'portfolio',
@@ -36,7 +40,7 @@ function resolveInitialView(): ActiveView {
   } catch {
     // Ignore storage access restrictions.
   }
-  return 'live';
+  return 'monitor';
 }
 
 export function App() {
@@ -180,6 +184,14 @@ export function App() {
           <button
             type="button"
             className="nav-btn"
+            aria-current={view === 'monitor' ? 'page' : undefined}
+            onClick={() => setView('monitor')}
+          >
+            监控首页
+          </button>
+          <button
+            type="button"
+            className="nav-btn"
             aria-current={view === 'live' ? 'page' : undefined}
             onClick={() => setView('live')}
           >
@@ -193,6 +205,14 @@ export function App() {
           >
             {tgActive && <span className="status-dot" title="后台推送运行中" />}
             TG 信号推送
+          </button>
+          <button
+            type="button"
+            className="nav-btn"
+            aria-current={view === 'ea' ? 'page' : undefined}
+            onClick={() => setView('ea')}
+          >
+            EA 下载中心
           </button>
 
           <span className="nav-divider" aria-hidden="true" />
@@ -269,6 +289,14 @@ export function App() {
       </header>
 
       <main className="main-area">
+        {view === 'monitor' && (
+          <MonitorHomeView
+            datasources={datasources}
+            strategies={strategies}
+            onApplyToLive={handleApplyToLive}
+            onOpenLeaderboard={() => setView('leaderboard')}
+          />
+        )}
         {view === 'live' && (
           <LiveChartView
             datasources={datasources}
@@ -282,6 +310,7 @@ export function App() {
         {view === 'telegram' && (
           <TelegramAlertsView datasources={datasources} strategies={strategies} />
         )}
+        {view === 'ea' && <EaCenterView />}
         {view === 'strategies' && (
           <StrategiesGuideView
             instruments={instruments}

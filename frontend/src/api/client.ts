@@ -6,10 +6,14 @@ import type {
   BacktestSubmitPayload,
   DataSourceMapping,
   DataSourcePreview,
+  EaCatalogItem,
+  EaPreviewResponse,
   InstrumentSpec,
   LeaderboardEntry,
   LiveChartRequestPayload,
   LiveChartResponse,
+  MonitorAiReviewResponse,
+  MonitorBoardResponse,
   MultiStartReport,
   OhlcvBar,
   PortfolioAnalysisResponse,
@@ -157,4 +161,52 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ top_n: topN }),
     }),
+
+  getEaCatalog: () => apiFetch<EaCatalogItem[]>('/api/ea/catalog'),
+  previewEa: (filename: string, mode: 'hedging' | 'netting') =>
+    apiFetch<EaPreviewResponse>(
+      `/api/ea/preview/${encodeURIComponent(filename)}?mode=${mode}`,
+    ),
+
+  getMonitorBoard: (opts?: {
+    datasource_id?: string;
+    contract?: string;
+    min_tier?: 'S' | 'A' | 'B';
+    max_items?: number;
+    include_ids?: string[];
+    force_refresh?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (opts?.datasource_id) qs.set('datasource_id', opts.datasource_id);
+    if (opts?.contract) qs.set('contract', opts.contract);
+    if (opts?.min_tier) qs.set('min_tier', opts.min_tier);
+    if (opts?.max_items) qs.set('max_items', String(opts.max_items));
+    if (opts?.include_ids && opts.include_ids.length > 0) {
+      qs.set('include_ids', opts.include_ids.join(','));
+    }
+    if (opts?.force_refresh) qs.set('force_refresh', 'true');
+    const q = qs.toString();
+    return apiFetch<MonitorBoardResponse>(`/api/live/monitor-board${q ? `?${q}` : ''}`);
+  },
+  reviewMonitorBoardAi: (opts?: {
+    datasource_id?: string;
+    contract?: string;
+    min_tier?: 'S' | 'A' | 'B';
+    max_items?: number;
+    include_ids?: string[];
+  }) => {
+    const qs = new URLSearchParams();
+    if (opts?.datasource_id) qs.set('datasource_id', opts.datasource_id);
+    if (opts?.contract) qs.set('contract', opts.contract);
+    if (opts?.min_tier) qs.set('min_tier', opts.min_tier);
+    if (opts?.max_items) qs.set('max_items', String(opts.max_items));
+    if (opts?.include_ids && opts.include_ids.length > 0) {
+      qs.set('include_ids', opts.include_ids.join(','));
+    }
+    const q = qs.toString();
+    return apiFetch<MonitorAiReviewResponse>(
+      `/api/live/monitor-board/ai-review${q ? `?${q}` : ''}`,
+      { method: 'POST' },
+    );
+  },
 };

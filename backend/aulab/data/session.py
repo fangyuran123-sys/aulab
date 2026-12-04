@@ -15,6 +15,7 @@ TIMEFRAME_FREQ: dict[str, str] = {
     "1m": "1min",
     "5m": "5min",
     "15m": "15min",
+    "30m": "30min",
     "1h": "1h",
 }
 
@@ -22,6 +23,7 @@ TIMEFRAME_MINUTES: dict[str, int] = {
     "1m": 1,
     "5m": 5,
     "15m": 15,
+    "30m": 30,
     "1h": 60,
     "1d": 1440,
 }

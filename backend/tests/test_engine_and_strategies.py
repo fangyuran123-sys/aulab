@@ -851,3 +851,178 @@ def test_rough_vol_hjb_strategy_triggers_cluster_breakout_and_hjb_exit() -> None
     assert any("RoughVol breakout long" in line for line in logs)
     assert any("hjb_" in line for line in logs)
     assert len(res.trades) >= 1
+
+
+def test_kobe_7in1_strategy_three_line_alignment_and_snapshot() -> None:
+    from aulab.engine.live_signal import build_live_chart_snapshot
+    from aulab.strategies.builtin import kobe_7in1
+
+    discovered = discover_builtin_strategies()
+    assert "builtin_kobe_7in1" in discovered
+    src = inspect.getsource(kobe_7in1)
+    loaded_cls = load_strategy_class(src)
+    assert loaded_cls.strategy_id == "builtin_kobe_7in1"
+    assert loaded_cls.strategy_name == "小科比7合1"
+
+    base = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    rows = []
+    px = 3500.0
+    # Flat warmup -> sustained rally (triggers 3-line bullish alignment) -> sustained selloff (triggers 3-line bearish)
+    for i in range(130):
+        if i < 35:
+            delta = 0.4 if i % 2 == 0 else -0.4
+        elif i < 82:
+            delta = 6.0
+        else:
+            delta = -6.5
+        o = px
+        c = px + delta
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": o,
+                "high": max(o, c) + 1.5,
+                "low": min(o, c) - 1.5,
+                "close": c,
+                "volume": 100.0,
+            }
+        )
+        px = c
+
+    bars = pd.DataFrame(rows)
+    events: list[dict[str, object]] = []
+    res, _, logs = run_backtest_from_df(
+        bars,
+        loaded_cls,
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        close_on_end=True,
+        signal_events_out=events,
+    )
+    assert any(e["action"] == "BUY" for e in events)
+    assert any(e["action"] == "SELL" for e in events)
+    assert any("机器人v4.1 多" in line for line in logs)
+    assert any("机器人v4.1 空" in line for line in logs)
+    assert len(res.trades) >= 2
+
+    snap = build_live_chart_snapshot(
+        bars,
+        strategy_code=src,
+        instrument="XAU",
+        contract="XAUUSD.OTC",
+        timeframe="1h",
+        source_timeframe="1h",
+        now_utc=base + timedelta(hours=131),
+    )
+    overlay_names = [o.name for o in snap.overlays]
+    assert any("四合1" in n for n in overlay_names)
+    assert any("四合2" in n for n in overlay_names)
+    assert any("四合3" in n for n in overlay_names)
+
+
+def test_fourteen_new_gold_alpha_strategies_discover_load_and_trade() -> None:
+    """Verify new gold alpha strategies auto-discover, pass AST loading, and trade."""
+    discovered = discover_builtin_strategies()
+    new_ids = (
+        "builtin_london_ny_momentum",
+        "builtin_gold_skew_cta",
+        "builtin_vortex_vol_expansion",
+        "builtin_rolling_vwap_band",
+        "builtin_clv_pressure_flow",
+        "builtin_adaptive_regime_trend",
+        "builtin_session_risk_momentum",
+        "builtin_vortex_risk_expansion",
+        "builtin_cci_macro_trend",
+        "builtin_supertrend_state_break",
+        "builtin_awesome_oscillator_trend",
+        "builtin_coppock_symmetric_trend",
+        "builtin_regression_trend_quality",
+        "builtin_dpo_macro_swing",
+    )
+    for sid in new_ids:
+        assert sid in discovered
+
+    # Synthetic 420-bar 1h gold series: warmup chop -> strong uptrend -> sharp reversal downtrend
+    base = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    rows = []
+    px = 3400.0
+    for i in range(420):
+        if i < 210:
+            delta = 1.2 if (i % 4) in (0, 1) else -1.1
+        elif i < 330:
+            delta = 4.5 if i % 5 != 0 else -1.5
+        else:
+            delta = -5.0 if i % 5 != 0 else 1.5
+        o = px
+        c = px + delta
+        hi = max(o, c) + 2.0
+        lo = min(o, c) - 2.0
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": o,
+                "high": hi,
+                "low": lo,
+                "close": c,
+                "volume": 200.0 + (i % 10) * 15.0,
+            }
+        )
+        px = c
+    bars = pd.DataFrame(rows)
+
+    for sid in new_ids:
+        cls = discovered[sid]
+        mod = inspect.getmodule(cls)
+        assert mod is not None
+        loaded_cls = load_strategy_class(inspect.getsource(mod))
+        assert loaded_cls.strategy_id == sid
+        strategy_bars = bars
+        if sid == "builtin_awesome_oscillator_trend":
+            ao_rows = []
+            px = 3400.0
+            for i in range(420):
+                delta = 5.0 if i < 150 or 180 <= i < 330 else -0.3 if i < 180 else -5.0
+                close = px + delta
+                ao_rows.append(
+                    {
+                        "timestamp": base + timedelta(hours=i),
+                        "open": px,
+                        "high": max(px, close) + 2.0,
+                        "low": min(px, close) - 2.0,
+                        "close": close,
+                        "volume": 200.0,
+                    }
+                )
+                px = close
+            strategy_bars = pd.DataFrame(ao_rows)
+        elif sid == "builtin_coppock_symmetric_trend":
+            coppock_rows = []
+            px = 3400.0
+            for i in range(420):
+                delta = 5.0 if i < 150 or 170 <= i < 330 else -1.0 if i < 170 else -5.0
+                close = px + delta
+                coppock_rows.append(
+                    {
+                        "timestamp": base + timedelta(hours=i),
+                        "open": px,
+                        "high": max(px, close) + 2.0,
+                        "low": min(px, close) - 2.0,
+                        "close": close,
+                        "volume": 200.0,
+                    }
+                )
+                px = close
+            strategy_bars = pd.DataFrame(coppock_rows)
+        events: list[dict[str, object]] = []
+        res, _, _ = run_backtest_from_df(
+            strategy_bars,
+            loaded_cls,
+            "XAU",
+            "1h",
+            INSTRUMENT_PRESETS["XAU"].default_cost,
+            close_on_end=True,
+            signal_events_out=events,
+        )
+        assert len(events) >= 1, f"{sid} emitted no signals"
+        assert len(res.trades) >= 1, f"{sid} produced no trades"

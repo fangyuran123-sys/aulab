@@ -440,7 +440,7 @@ class LiveChartRequest(BaseModel):
     datasource_id: str = "xau-market-1m"
     instrument: InstrumentCode = "XAU"
     contract: str | None = "XAUUSD.OTC"
-    timeframe: Literal["1m", "5m", "15m", "1h"] = "15m"
+    timeframe: Literal["1m", "5m", "15m", "30m", "1h"] = "15m"
     strategy_id: str = "builtin_intraday_breakout_atr"
     params: dict[str, Any] = Field(default_factory=dict)
     lookback_days: int = Field(default=14, ge=2, le=60)
@@ -520,7 +520,7 @@ class TelegramWatchTarget(BaseModel):
     strategy_id: str
     datasource_id: str = "xau-market-1m"
     contract: str = "XAUUSD.OTC"
-    timeframe: Literal["1m", "5m", "15m", "1h"] = "15m"
+    timeframe: Literal["1m", "5m", "15m", "30m", "1h"] = "15m"
     chat_id: str = ""
     manual_lots: float = Field(default=0.04, gt=0.0, le=50.0)
     lot_oz: float = Field(default=100.0, gt=0.0, le=1000.0)
@@ -764,3 +764,174 @@ class SweepAiAuditResponse(BaseModel):
 
     model: str
     audits: list[SweepTrialAiAudit]
+
+
+# --- Monitor Homepage (4x4 Strategy Matrix & Market Synthesis) --------------
+
+
+class MonitorTileItem(BaseModel):
+    """Single strategy live status tile for the monitor dashboard."""
+
+    rank: int
+    tier: Literal["S", "A", "B", "C"]
+    pinned: bool = False
+    composite_score: float
+    strategy_id: str
+    strategy_name: str
+    archetype: str
+    archetype_label: str
+    timeframe: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    sharpe: float
+    total_return_pct: float
+    max_drawdown_pct: float
+    ret_mdd: float
+    position_state: Literal["LONG", "SHORT", "FLAT"]
+    entry_price: float | None = None
+    unrealized_pts: float | None = None
+    unrealized_pct: float | None = None
+    bars_held: int = 0
+    suggested_sl: float | None = None
+    last_action: Literal["BUY", "SELL", "CLOSE"] | None = None
+    last_action_time: datetime | None = None
+    last_action_reason: str = ""
+    is_fresh_signal: bool = False
+    forming_hint: str | None = None
+    has_ea: bool = False
+
+
+class MonitorArchetypeSummary(BaseModel):
+    """Consensus breakdown for one heterogeneous strategy archetype."""
+
+    key: str
+    label: str
+    long_count: int
+    short_count: int
+    flat_count: int
+    total_count: int
+    bias: Literal["BULLISH", "BEARISH", "MIXED", "NEUTRAL"]
+    insight: str
+
+
+class MonitorTransitionEvent(BaseModel):
+    """Recent cross-strategy open/close/reversal event for the transition feed."""
+
+    timestamp: datetime
+    strategy_id: str
+    strategy_name: str
+    tier: Literal["S", "A", "B", "C"]
+    timeframe: str
+    action: Literal["BUY", "SELL", "CLOSE"]
+    price: float
+    reason: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class MonitorPriceCluster(BaseModel):
+    """Aggregated protective stop-loss band across active positions on one side."""
+
+    side: Literal["LONG", "SHORT"]
+    count: int
+    min_price: float
+    max_price: float
+    median_price: float
+    distance_pts: float
+
+
+class MonitorScoutItem(BaseModel):
+    """One fast 15m/30m scout strategy providing early turn warnings ahead of 1h."""
+
+    strategy_id: str
+    strategy_name: str
+    short_label: str
+    timeframe: Literal["15m", "30m"]
+    position_state: Literal["LONG", "SHORT", "FLAT"]
+    entry_price: float | None = None
+    unrealized_pts: float | None = None
+    bars_held: int = 0
+    last_action_time: datetime | None = None
+    is_fresh_signal: bool = False
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class MonitorShortTermRadar(BaseModel):
+    """Dual-frequency 15m/30m early-warning scout radar compared against 1h consensus."""
+
+    available: bool = True
+    note: str = ""
+    long_count: int = 0
+    short_count: int = 0
+    flat_count: int = 0
+    total_count: int = 0
+    short_bias: Literal["BULLISH", "BEARISH", "MIXED", "NEUTRAL"] = "NEUTRAL"
+    alignment_code: Literal[
+        "RESONANCE_BULL",
+        "RESONANCE_BEAR",
+        "EARLY_PULLBACK",
+        "EARLY_BOUNCE",
+        "EARLY_BREAKOUT",
+        "WAIT",
+    ] = "WAIT"
+    alignment_label: str = "短线观望"
+    diagnosis: str = ""
+    scouts: list[MonitorScoutItem] = Field(default_factory=list)
+
+
+class MonitorMarketSummary(BaseModel):
+    """Deterministic 6-layer synthesis of all monitored strategies for market judgment."""
+
+    total_count: int
+    long_count: int
+    short_count: int
+    flat_count: int
+    weighted_consensus: float
+    regime_code: Literal[
+        "STRONG_BULL", "BULL_BIAS", "MIXED_CHOP", "BEAR_BIAS", "STRONG_BEAR"
+    ]
+    regime_label: str
+    s_tier_total: int
+    s_tier_long: int
+    s_tier_short: int
+    s_tier_flat: int
+    avg_bars_held: float
+    crowding_level: Literal["FRESH", "HEALTHY", "CROWDED", "IDLE"]
+    crowding_label: str
+    holding_count: int
+    profitable_count: int
+    archetypes: list[MonitorArchetypeSummary] = Field(default_factory=list)
+    long_sl_cluster: MonitorPriceCluster | None = None
+    short_sl_cluster: MonitorPriceCluster | None = None
+    forming_alert_count: int = 0
+    recent_transitions: list[MonitorTransitionEvent] = Field(default_factory=list)
+    takeaways: list[str] = Field(default_factory=list)
+    short_term_radar: MonitorShortTermRadar | None = None
+
+
+class MonitorBoardResponse(BaseModel):
+    """Complete Monitor Homepage payload (ticker + 4x4 matrix + 6-layer summary)."""
+
+    datasource_id: str
+    instrument: InstrumentCode
+    contract: str
+    server_time: datetime
+    latest_bar_time: datetime
+    bar_close_time: datetime
+    last_price: float
+    change_24h_pct: float | None = None
+    atr_value: float
+    arena_id: str | None = None
+    cached: bool = False
+    tiles: list[MonitorTileItem] = Field(default_factory=list)
+    summary: MonitorMarketSummary
+
+
+class MonitorAiReviewResponse(BaseModel):
+    """Optional on-demand StartLux-Decision macro synthesis of the 4x4 monitor board."""
+
+    model: str
+    latency_ms: float = 0.0
+    regime_choice: str | None = None
+    regime_confidence: float | None = None
+    action_prob: float | None = None
+    conviction_score: float | None = None
+    summary: str

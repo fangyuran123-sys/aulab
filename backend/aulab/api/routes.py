@@ -6,13 +6,15 @@ import asyncio
 import html
 import inspect
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from aulab.config import Settings
@@ -37,6 +39,8 @@ from aulab.domain import (
     LeaderboardEntry,
     LiveChartRequest,
     LiveChartResponse,
+    MonitorAiReviewResponse,
+    MonitorBoardResponse,
     MultiStartReport,
     MultiStartRequest,
     ParamSpec,
@@ -57,8 +61,9 @@ from aulab.domain import (
     TradingCostModel,
 )
 from aulab.engine.arena import build_arena_candidates
-from aulab.engine.decision_ai import audit_sweep_trials, review_live_signal
+from aulab.engine.decision_ai import audit_sweep_trials, review_live_signal, review_monitor_board
 from aulab.engine.live_signal import build_live_chart_snapshot
+from aulab.engine.monitor_board import build_monitor_board
 from aulab.engine.portfolio import PortfolioLegInput, analyze_portfolio_legs
 from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
 from aulab.engine.sweep import expand_param_combinations
@@ -1397,8 +1402,198 @@ def get_arena_detail(arena_id: str, request: Request) -> ArenaRunDetail:
         return _arena_row_to_detail(row)
 
 
-# --- MT5 EA Source Download ---------------------------------------------------
+# --- MT5 EA Source Download & Dual-Mode Catalog -------------------------------
 _EA_MT5_DIR = (Path(__file__).resolve().parents[3] / "ea" / "mt5").resolve()
+
+_EA_METADATA: dict[str, dict[str, Any]] = {
+    "AuLab_RSRS_Keltner_Dual_XAU_1h.mq5": {
+        "strategy_id": "builtin_rsrs_keltner_dual",
+        "title": "RSRS + Keltner 双引擎净持仓组合",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202601,
+        "recommended": True,
+        "summary": "总榜第 1 · 7/7 年全正收益 · RSRS 宏观斜率 + Keltner 通道双引擎内部轧差，锁仓版按 Magic 隔离，净持仓版直接统管净仓。",
+    },
+    "AuLab_SmcSweep_XAU_1h.mq5": {
+        "strategy_id": "builtin_smc_sweep",
+        "title": "SMC 流动性扫荡 (FVG评分+时段过滤)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202602,
+        "recommended": True,
+        "summary": "总榜第 2 · 最大回撤仅 4.98%、收益回撤比 5.64x · 内置 FVG 矩形框与暗色 HUD 状态看板，低回撤狙击主力。",
+    },
+    "AuLab_HawkesSweep_XAU_1h.mq5": {
+        "strategy_id": "builtin_hawkes_exhaustion",
+        "title": "Hawkes 自激发冲量扫损回踩",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202603,
+        "recommended": True,
+        "summary": "总榜第 3 · 全场最高盈亏比 PF 2.25 · 离散 Hawkes 自激发过程量化踩踏冲击，捕捉扫损收回大波段。",
+    },
+    "AuLab_KalmanHurst_XAU_1h.mq5": {
+        "strategy_id": "builtin_kalman_hurst_regime",
+        "title": "Kalman 卡尔曼状态滤波 + Hurst 市场切换",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202604,
+        "recommended": True,
+        "summary": "与趋势引擎低相关（0.35~0.38）的最佳组合平滑拼图 · 双状态卡尔曼滤波 + Hurst 趋势/震荡识别。",
+    },
+    "AuLab_AdxRegimeDual_XAU_1h.mq5": {
+        "strategy_id": "builtin_adx_regime_dual",
+        "title": "ADX 双腿状态切换 (回归+突破)",
+        "category": "趋势跟踪",
+        "timeframe": "1h",
+        "hedging_magic": 202605,
+        "recommended": True,
+        "summary": "总榜第 4 · 6/7 年正收益 · ADX 自动切换唐奇安突破腿与 Z-score 回归腿，支持单腿/双腿灵活配置。",
+    },
+    "AuLab_VortexVol_XAU_1h.mq5": {
+        "strategy_id": "builtin_vortex_vol_expansion",
+        "title": "Vortex 涡流 + 波动率扩张",
+        "category": "趋势跟踪",
+        "timeframe": "1h",
+        "hedging_magic": 202606,
+        "recommended": True,
+        "summary": "总榜第 6 · 7/7 年全正收益 · VI+/VI- 方向涡流差叠加短/长 ATR 扩张过滤，代码极简、实盘几乎零偏差。",
+    },
+    "AuLab_LondonNyMomentum_XAU_1h.mq5": {
+        "strategy_id": "builtin_london_ny_momentum",
+        "title": "欧美核心时段动量延续",
+        "category": "日内突破",
+        "timeframe": "1h",
+        "hedging_magic": 202607,
+        "recommended": True,
+        "summary": "总榜第 9 · 仅在伦敦-纽约主力窗口（UTC 07–16）突破建仓，避开亚盘噪音，内置券商 UTC 偏移适配参数。",
+    },
+    "AuLab_DualMa_EMA200_XAU_1h.mq5": {
+        "strategy_id": "builtin_dual_ma_ema200",
+        "title": "双均线 + EMA200大周期过滤",
+        "category": "趋势跟踪",
+        "timeframe": "1h",
+        "hedging_magic": 202608,
+        "recommended": False,
+        "summary": "总榜第 10 · 经典大周期 EMA(200) 顺势过滤 + 吊灯止盈与二次上车，稳健易理解。",
+    },
+    "AuLab_IntradayBreakout_XAU_15m.mq5": {
+        "strategy_id": "builtin_intraday_breakout_atr",
+        "title": "日内突破 + 每日限次 + ATR风控 (15m)",
+        "category": "日内突破",
+        "timeframe": "15m",
+        "hedging_magic": 202609,
+        "recommended": False,
+        "summary": "15m 日内突破通道，每日限开 1 次、美东收盘前自动平仓不过夜，适合日内短线实验。",
+    },
+    "小科比7合1.mq5": {
+        "strategy_id": "builtin_kobe_7in1",
+        "title": "小科比7合1 · 红蓝止损版 (机器人v4.1 三线共振)",
+        "category": "趋势跟踪",
+        "timeframe": "1h",
+        "hedging_magic": 202610,
+        "recommended": False,
+        "summary": "100% 复刻 TradingView 七合一三线同向亮灯 + 原版红/蓝「损xxxx」止损线（最远趋势线影线回溯 + 服务端SL + 图表止损线与暗色HUD）。",
+    },
+    "AuLab_RSRS_XAU_1h.mq5": {
+        "strategy_id": "builtin_rsrs_timing",
+        "title": "RSRS 阻力支撑相对强度 (单引擎)",
+        "category": "趋势跟踪",
+        "timeframe": "1h",
+        "hedging_magic": 202611,
+        "recommended": False,
+        "summary": "单引擎 RSRS 斜率择时版（净持仓单 EA）；多策略并跑优先使用上方的 RSRS+Keltner 双引擎版。",
+    },
+    "AuLab_Keltner_XAU_1h.mq5": {
+        "strategy_id": "builtin_keltner_breakout",
+        "title": "Keltner / ATR 自适应通道突破 (单引擎)",
+        "category": "趋势跟踪",
+        "timeframe": "1h",
+        "hedging_magic": 202612,
+        "recommended": False,
+        "summary": "单引擎 Keltner 通道突破版（净持仓单 EA）；多策略并跑优先使用上方的 RSRS+Keltner 双引擎版。",
+    },
+    "AuLab_SupertrendBreak_XAU_1h.mq5": {
+        "strategy_id": "builtin_supertrend_state_break",
+        "title": "Supertrend ATR 状态突破 (近期爆发力#1)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202613,
+        "recommended": True,
+        "summary": "2025–2026 近期爆发力第 1（25+收益 +32.8% / 夏普 1.90 / 2026 +9.0%）· ATR(14)x3 波动带状态切换 + 0.25%/ATR 动态复利定仓 + 5 ATR 吊灯追踪。",
+    },
+    "AuLab_AoMomentum_XAU_1h.mq5": {
+        "strategy_id": "builtin_awesome_oscillator_trend",
+        "title": "AO 零轴动量 + ATR 风险管理 (总榜#1)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202614,
+        "recommended": True,
+        "summary": "全库总榜第 1（夏普 0.90 / 总收益 +86.7% / 25+夏普 1.75）· AO(5,34) 零轴突破 + EMA(150) 宏观顺势过滤 + 0.25%/ATR 动态复利定仓与 4.5 ATR 吊灯。",
+    },
+    "AuLab_KamaMacro_XAU_1h.mq5": {
+        "strategy_id": "builtin_adaptive_regime_trend",
+        "title": "KAMA 自适应趋势 + 宏观过滤 (收益回撤比#1)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202615,
+        "recommended": True,
+        "summary": "全库收益回撤比第 1（7.61 · 总收益 +125.1% / 回撤 16.4%）· KAMA(15) 波动标准差突破 + EMA(200) 过滤 + 0.25%/ATR 动态定仓 + 20 根冷却重入。",
+    },
+    "AuLab_KamaChandelier_XAU_1h.mq5": {
+        "strategy_id": "builtin_kama_chandelier",
+        "title": "KAMA 自适应吊灯 · 纯激进版 (全库收益#1)",
+        "category": "趋势跟踪",
+        "timeframe": "1h",
+        "hedging_magic": 202616,
+        "recommended": False,
+        "summary": "全库绝对收益第 1（+213.7% / 回撤 48.6%）· 无宏观过滤双向猛攻 + 0.50%/ATR 高弹性动态复利定仓 + 4 ATR 吊灯止损，适合模拟盘极限激进测试。",
+    },
+}
+
+_MAGIC_INPUT_RE = re.compile(
+    r"(input\s+ulong\s+InpMagicNumber\s*=\s*)\d+(\s*;[^\n]*)"
+)
+_DESC_PROP_RE = re.compile(r'(#property\s+description\s+")([^"]*)(")')
+
+
+def _resolve_ea_path(filename: str) -> Path:
+    if (
+        not filename
+        or Path(filename).name != filename
+        or not filename.endswith(".mq5")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid EA filename")
+    target = (_EA_MT5_DIR / filename).resolve()
+    if target.parent != _EA_MT5_DIR or not target.is_file():
+        raise HTTPException(status_code=404, detail="EA file not found")
+    return target
+
+
+def _render_ea_variant(path: Path, mode: str | None) -> tuple[str, str, int]:
+    """Return (download_filename, source_text, effective_magic) for hedging/netting/raw."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    meta = _EA_METADATA.get(path.name, {})
+    default_hedging_magic = int(meta.get("hedging_magic", 202699))
+
+    if mode not in ("hedging", "netting"):
+        m = _MAGIC_INPUT_RE.search(raw)
+        cur_magic = int(re.search(r"\d+", m.group(0)).group(0)) if m else 0  # type: ignore[union-attr]
+        return path.name, raw, cur_magic
+
+    if mode == "hedging":
+        target_magic = default_hedging_magic
+        tag = f"[锁仓版 Hedging · Magic={target_magic}] "
+        out_name = f"{path.stem}_Hedging.mq5"
+    else:
+        target_magic = 0
+        tag = "[净持仓版 Netting · 单EA全仓] "
+        out_name = f"{path.stem}_Netting.mq5"
+
+    rendered = _MAGIC_INPUT_RE.sub(rf"\g<1>{target_magic}\g<2>", raw, count=1)
+    rendered = _DESC_PROP_RE.sub(rf"\g<1>{tag}\g<2>\g<3>", rendered, count=1)
+    return out_name, rendered, target_magic
 
 
 @router.get("/ea/files")
@@ -1413,24 +1608,130 @@ def list_mt5_ea_files() -> list[dict[str, Any]]:
     ]
 
 
+@router.get("/ea/catalog")
+def list_mt5_ea_catalog(request: Request) -> list[dict[str, Any]]:
+    """Return enriched MT5 EA catalog merged with latest Arena benchmark rankings."""
+    if not _EA_MT5_DIR.is_dir():
+        return []
+
+    arena_by_sid: dict[str, dict[str, Any]] = {}
+    with _store(request).session() as db:
+        latest_arena = (
+            db.query(ArenaRunRow)
+            .filter(ArenaRunRow.status == "succeeded")
+            .order_by(ArenaRunRow.created_at.desc())
+            .first()
+        )
+        if latest_arena and latest_arena.results_json:
+            rows = json.loads(latest_arena.results_json)
+            for idx, row in enumerate(rows, start=1):
+                sid = row.get("strategy_id")
+                if sid and sid not in arena_by_sid:
+                    m = row.get("metrics") or {}
+                    ret = float(m.get("total_return_pct") or 0.0)
+                    mdd = float(m.get("max_drawdown_pct") or 0.0)
+                    arena_by_sid[sid] = {
+                        "arena_rank": idx,
+                        "arena_total": len(rows),
+                        "sharpe": m.get("sharpe_ratio"),
+                        "total_return_pct": ret,
+                        "max_drawdown_pct": mdd,
+                        "ret_mdd": round(ret / mdd, 2) if mdd > 1e-9 else 0.0,
+                        "profit_factor": m.get("profit_factor"),
+                        "win_rate_pct": m.get("win_rate_pct"),
+                        "total_trades": m.get("total_trades"),
+                    }
+
+    items: list[dict[str, Any]] = []
+    for idx, p in enumerate(sorted(_EA_MT5_DIR.glob("*.mq5"))):
+        if not p.is_file():
+            continue
+        text_src = p.read_text(encoding="utf-8", errors="replace")
+        meta = _EA_METADATA.get(p.name, {})
+        sid = meta.get("strategy_id", "")
+        supports_hedging = bool(_MAGIC_INPUT_RE.search(text_src))
+        has_dark_hud = ("UpsertHudBg" in text_src) or ("UpsertPanelBg" in text_src)
+        hedging_magic = int(meta.get("hedging_magic", 202620 + idx))
+        encoded = quote(p.name)
+        perf = arena_by_sid.get(sid, {})
+        items.append(
+            {
+                "filename": p.name,
+                "strategy_id": sid,
+                "title": meta.get("title", p.stem),
+                "category": meta.get("category", "趋势跟踪"),
+                "timeframe": meta.get("timeframe", "1h"),
+                "recommended": bool(meta.get("recommended", False)),
+                "summary": meta.get("summary", "AuLab MT5 Expert Advisor"),
+                "size_bytes": p.stat().st_size,
+                "supports_hedging": supports_hedging,
+                "has_dark_hud": has_dark_hud,
+                "hedging_magic": hedging_magic,
+                "hedging_download_url": f"/api/ea/download/{encoded}?mode=hedging",
+                "netting_download_url": f"/api/ea/download/{encoded}?mode=netting",
+                "raw_download_url": f"/api/ea/download/{encoded}",
+                "arena_rank": perf.get("arena_rank"),
+                "arena_total": perf.get("arena_total"),
+                "sharpe": perf.get("sharpe"),
+                "total_return_pct": perf.get("total_return_pct"),
+                "max_drawdown_pct": perf.get("max_drawdown_pct"),
+                "ret_mdd": perf.get("ret_mdd"),
+                "profit_factor": perf.get("profit_factor"),
+                "win_rate_pct": perf.get("win_rate_pct"),
+                "total_trades": perf.get("total_trades"),
+            }
+        )
+
+    items.sort(
+        key=lambda x: (
+            0 if x["recommended"] else 1,
+            x["arena_rank"] if x["arena_rank"] is not None else 999,
+            x["title"],
+        )
+    )
+    return items
+
+
+@router.get("/ea/preview/{filename}")
+def preview_mt5_ea_file(
+    filename: str,
+    mode: str | None = Query(default=None, pattern="^(hedging|netting)$"),
+) -> dict[str, Any]:
+    """Preview an EA source file with optional hedging/netting preset applied."""
+    target = _resolve_ea_path(filename)
+    out_name, rendered, magic = _render_ea_variant(target, mode)
+    return {
+        "filename": out_name,
+        "mode": mode or "raw",
+        "magic": magic,
+        "source": rendered,
+    }
+
+
 @router.get("/ea/download/{filename}")
-def download_mt5_ea_file(filename: str) -> FileResponse:
-    """Download a validated `.mq5` Expert Advisor file from `ea/mt5/`."""
-    if (
-        not filename
-        or Path(filename).name != filename
-        or not filename.endswith(".mq5")
-    ):
-        raise HTTPException(status_code=400, detail="Invalid EA filename")
+def download_mt5_ea_file(
+    filename: str,
+    mode: str | None = Query(default=None, pattern="^(hedging|netting)$"),
+) -> Response:
+    """Download a `.mq5` EA file, optionally pre-configured for `hedging` or `netting`."""
+    target = _resolve_ea_path(filename)
+    if mode is None:
+        return FileResponse(
+            path=target,
+            media_type="application/octet-stream",
+            filename=target.name,
+        )
 
-    target = (_EA_MT5_DIR / filename).resolve()
-    if target.parent != _EA_MT5_DIR or not target.is_file():
-        raise HTTPException(status_code=404, detail="EA file not found")
-
-    return FileResponse(
-        path=target,
+    out_name, rendered, _ = _render_ea_variant(target, mode)
+    # UTF-8 BOM ensures MetaEditor displays Chinese comments cleanly on Windows
+    payload = ("\ufeff" + rendered).encode("utf-8")
+    encoded_name = quote(out_name)
+    return Response(
+        content=payload,
         media_type="application/octet-stream",
-        filename=target.name,
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{encoded_name}\"; filename*=UTF-8''{encoded_name}"
+        },
     )
 
 
@@ -1544,3 +1845,164 @@ async def simulate_portfolio(
         raise HTTPException(status_code=400, detail=f"Portfolio simulation failed: {exc}") from exc
 
     return output["portfolio"]
+
+
+# --- Monitor Homepage (4x4 S/A Strategy Matrix & Market Synthesis) ----------
+
+
+def _collect_monitor_board(
+    request: Request,
+    datasource_id: str | None = None,
+    contract: str | None = None,
+    min_tier: str = "A",
+    max_items: int | None = None,
+    include_ids: list[str] | None = None,
+    lookback_days: int = 25,
+    force_refresh: bool = False,
+) -> MonitorBoardResponse:
+    store = _store(request)
+    settings = _settings(request)
+
+    with store.session() as db:
+        ds_row: DataSourceConfigRow | None = None
+        if datasource_id:
+            ds_row = db.get(DataSourceConfigRow, datasource_id)
+        else:
+            all_ds = db.query(DataSourceConfigRow).all()
+            xau_ds = [d for d in all_ds if d.instrument == "XAU"]
+            ds_row = (
+                next((d for d in xau_ds if d.source_timeframe == "1m"), None)
+                or (xau_ds[0] if xau_ds else (all_ds[0] if all_ds else None))
+            )
+        if not ds_row:
+            raise HTTPException(status_code=404, detail="No market datasource configured")
+        ds_mapping = _row_to_mapping(ds_row)
+
+        arena_row = (
+            db.query(ArenaRunRow)
+            .filter(ArenaRunRow.status == "succeeded")
+            .order_by(ArenaRunRow.created_at.desc())
+            .first()
+        )
+        arena_id: str | None = None
+        entries: list[LeaderboardEntry] = []
+        if arena_row and arena_row.results_json:
+            arena_id = arena_row.id
+            raw_arena = json.loads(arena_row.results_json)
+            raw_list = raw_arena.get("entries", raw_arena) if isinstance(raw_arena, dict) else raw_arena
+            for item in raw_list:
+                try:
+                    entries.append(LeaderboardEntry(**item))
+                except Exception:
+                    continue
+
+        custom_code_by_id = {
+            d.id: d.code for d in db.query(StrategyDraftRow).all()
+        }
+
+    if not entries:
+        entries = get_leaderboard(request=request, instrument=None, source_type=None, min_trades=0)
+
+    eff_contract = (contract or "").strip() or (
+        "XAUUSD.OTC" if ds_mapping.instrument == "XAU" else ""
+    )
+    now = datetime.now(UTC)
+    start_time = now - timedelta(days=max(5, lookback_days))
+
+    try:
+        raw_df = load_bars_df(
+            ds_mapping,
+            settings.market_pg_dsn,
+            start_time=start_time,
+            end_time=now + timedelta(minutes=5),
+            contract=eff_contract or None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to load live bars: {exc}") from exc
+
+    if raw_df.empty:
+        raise HTTPException(
+            status_code=404,
+            detail=f"数据源 {ds_mapping.id} ({eff_contract or '默认合约'}) 最近 {lookback_days} 天暂无行情数据",
+        )
+
+    existing_eas = {p.name for p in _EA_MT5_DIR.glob("*.mq5")} if _EA_MT5_DIR.is_dir() else set()
+    ea_sids = {
+        str(meta["strategy_id"])
+        for fname, meta in _EA_METADATA.items()
+        if fname in existing_eas and meta.get("strategy_id")
+    }
+
+    try:
+        return build_monitor_board(
+            raw_df=raw_df,
+            datasource_id=ds_mapping.id,
+            instrument=ds_mapping.instrument,
+            contract=eff_contract or str(raw_df["contract"].iloc[-1]),
+            source_timeframe=ds_mapping.source_timeframe,
+            leaderboard_entries=entries,
+            arena_id=arena_id,
+            min_tier=min_tier,
+            max_items=max_items,
+            include_ids=include_ids,
+            custom_code_by_id=custom_code_by_id,
+            ea_strategy_ids=ea_sids,
+            force_refresh=force_refresh,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/live/monitor-board", response_model=MonitorBoardResponse)
+def get_live_monitor_board(
+    request: Request,
+    datasource_id: str | None = Query(default=None),
+    contract: str | None = Query(default=None),
+    min_tier: str = Query(default="A", pattern="^(S|A|B)$"),
+    max_items: int | None = Query(default=None, ge=1, le=100),
+    include_ids: str | None = Query(default=None),
+    lookback_days: int = Query(default=25, ge=5, le=90),
+    force_refresh: bool = Query(default=False),
+) -> MonitorBoardResponse:
+    """Batch-evaluate all qualifying S/A/B strategies + pinned extras for the Monitor Homepage."""
+    parsed_includes = (
+        [s.strip() for s in include_ids.split(",") if s.strip()] if include_ids else None
+    )
+    return _collect_monitor_board(
+        request=request,
+        datasource_id=datasource_id,
+        contract=contract,
+        min_tier=min_tier,
+        max_items=max_items,
+        include_ids=parsed_includes,
+        lookback_days=lookback_days,
+        force_refresh=force_refresh,
+    )
+
+
+@router.post("/live/monitor-board/ai-review", response_model=MonitorAiReviewResponse)
+def review_live_monitor_board_ai(
+    request: Request,
+    datasource_id: str | None = Query(default=None),
+    contract: str | None = Query(default=None),
+    min_tier: str = Query(default="A", pattern="^(S|A|B)$"),
+    max_items: int | None = Query(default=None, ge=1, le=100),
+    include_ids: str | None = Query(default=None),
+) -> MonitorAiReviewResponse:
+    """Optional on-demand StartLux-Decision macro synthesis of the monitor dashboard."""
+    parsed_includes = (
+        [s.strip() for s in include_ids.split(",") if s.strip()] if include_ids else None
+    )
+    board = _collect_monitor_board(
+        request=request,
+        datasource_id=datasource_id,
+        contract=contract,
+        min_tier=min_tier,
+        max_items=max_items,
+        include_ids=parsed_includes,
+        force_refresh=False,
+    )
+    try:
+        return review_monitor_board(board, _settings(request))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI 宏观复核暂不可用: {exc}") from exc

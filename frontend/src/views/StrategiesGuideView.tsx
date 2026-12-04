@@ -271,6 +271,82 @@ const FEATURED_BENCHMARKS: FeaturedBenchmarkRow[] = [
 ];
 
 const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
+  builtin_coppock_symmetric_trend: {
+    principle:
+      '将 ROC(14) 与 ROC(11) 相加后做 WMA(10)，零轴穿越确定多空方向；仅在收盘价与 EMA(150) 同侧时入场，配 2.5 倍 ATR 初始保护、5 倍 ATR 吊灯和 0.25% ATR 风险预算。',
+    bestFor:
+      '1h 黄金中线趋势动量；Alpha Gate 双通道通过，Sharpe 0.991、收益回撤比 8.03、Top3 最大相关性 0.439。',
+    caution: '近期 OOS 为 23 笔；13/10 与 15/12 的邻近 ROC 周期也通过 gate。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +109.12% · MDD 13.58% · PF 1.34 · 6/7 正收益年 · OOS +1.29% / PF 1.24',
+  },
+  builtin_regression_trend_quality: {
+    principle:
+      '对最近 30 根收盘价拟合线性回归，仅在 R²≥0.30 且回归斜率超过 0.01 ATR/根时顺势入场，并由 EMA(150) 过滤多空方向；使用 2.5 倍 ATR 初始保护、4.5 倍 ATR 吊灯和 0.25% ATR 风险预算。',
+    bestFor:
+      '1h 黄金趋势质量筛选；Alpha Gate 低相关互补通道通过，Sharpe 0.511、收益回撤比 2.11、Top3 最大相关性 0.462。',
+    caution: '近期 OOS 为 25 笔；25、30、35 根回归窗口均通过 gate。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +43.81% · MDD 20.80% · PF 1.15 · 6/7 正收益年 · OOS +2.43% / PF 1.51',
+  },
+  builtin_dpo_macro_swing: {
+    principle:
+      'DPO=收盘价−滞后 11 根的 SMA(20)，零轴穿越且价格处于 EMA(150) 同侧时入场；价格反穿 EMA(150) 或 5 倍 ATR 吊灯触发时退出，并按 0.25% ATR 风险预算定仓。',
+    bestFor:
+      '1h 黄金去趋势摆动；Alpha Gate 双通道通过，Sharpe 0.807、收益回撤比 5.04、Top3 最大相关性 0.469。',
+    caution: '近期 OOS 为 17 笔；5 与 6 倍 ATR 吊灯均通过 gate，继续观察样本外表现。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +86.11% · MDD 17.10% · PF 1.39 · 6/7 正收益年 · OOS +0.98% / PF 1.20',
+  },
+  builtin_cci_macro_trend: {
+    principle:
+      'CCI(20) 上穿 +100 或下穿 -100 识别商品动量，且价格须处于 EMA(150) 同侧；CCI 回穿零轴或 5 倍 ATR 吊灯触发时退出，并按 0.25% ATR 风险预算定仓。',
+    bestFor: '1h 黄金通道外的振荡器动量；Alpha Gate 夏普 0.721、收益回撤比 3.28、Top3 最大相关性 0.472。',
+    caution: '近期 OOS 为 25 笔；风险预算不足一手时不会开仓。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +61.60% · MDD 18.79% · PF 1.19 · 5/7 正收益年 · OOS +2.50% / PF 1.52',
+  },
+  builtin_supertrend_state_break: {
+    principle:
+      '根据 ATR(14) 的 3 倍边界维护 Supertrend 方向状态，收盘突破前一根边界时切换多空；采用 2.5 倍 ATR 初始保护、5 倍 ATR 吊灯追踪和 0.25% ATR 风险预算。',
+    bestFor: '1h 黄金波动状态突破；Alpha Gate 夏普 0.728、收益回撤比 2.83、Top3 最大相关性 0.407。',
+    caution: '近期 OOS 为 15 笔；风险预算不足一手时不会开仓。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +61.06% · MDD 21.61% · PF 1.32 · 5/7 正收益年 · OOS +3.72% / PF 1.86',
+  },
+  builtin_awesome_oscillator_trend: {
+    principle:
+      'Awesome Oscillator(5,34) 由中间价的快慢均线差计算，零轴交叉触发多空信号；EMA(150) 过滤方向，设 2.5 倍 ATR 初始保护、4.5 倍 ATR 吊灯追踪，并按 0.25% ATR 风险预算定仓。',
+    bestFor: '1h 黄金中线动量转向；Alpha Gate 夏普 0.895、收益回撤比 4.89、Top3 最大相关性 0.440。',
+    caution: '近期 OOS 共 20 笔，净收益 +0.42%、PF 1.09，优势较薄；持续观察成本和样本外表现。风险预算不足一手时不会开仓。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +86.65% · MDD 17.73% · PF 1.39 · 5/7 正收益年 · OOS +0.42% / PF 1.09',
+  },
+  builtin_adaptive_regime_trend: {
+    principle:
+      '以 KAMA 自适应均线变化超过滚动标准差阈值判定方向，用 EMA(200) 区分宏观多空状态，并按 ATR 风险预算计算持仓手数；出场使用收盘确认的吊灯止损与重入冷却。',
+    bestFor: '1h 黄金波段趋势；Alpha Gate 全样本 Sharpe 0.884，OOS 净收益 +1.06%。',
+    caution:
+      '与 RSRS 基准日收益相关性为 0.562，高于 0.55；通过组合 Sharpe 提升 +0.032 满足 gate 第五关。风险预算不足一手时不会开仓。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +125.15% · MDD 16.45% · PF 1.39 · 6/7 正收益年 · OOS PF 1.18',
+  },
+  builtin_session_risk_momentum: {
+    principle:
+      '只在 UTC 07:00–16:00 伦敦至纽约主力流动时段交易前 12 根高低点突破；用 EMA(120) 斜率确认方向、ATR 吊灯追踪，并以 ATR 风险预算调整仓位。',
+    bestFor: '1h 黄金欧美时段趋势延续；Alpha Gate 全样本 Sharpe 0.806，最大基准相关性 0.493。',
+    caution: '交易窗口按 UTC 小时判断，输入 Bar 时间戳须已统一为 UTC；风险预算不足一手时不会开仓。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +83.68% · MDD 19.05% · PF 1.33 · 5/7 正收益年 · OOS +2.38% / PF 1.71',
+  },
+  builtin_vortex_risk_expansion: {
+    principle:
+      'Vortex VI+ / VI- 衡量相邻 Bar 高低点的方向流，只在涡流差上穿门槛、短 ATR 达到长 ATR 的扩张过滤且价格处于宏观 EMA 同侧时入场；用 ATR 硬止损、吊灯追踪和风险预算定仓。',
+    bestFor: '1h 黄金方向流与波动扩张共振；Alpha Gate 全样本 Sharpe 0.693，最大基准相关性 0.472。',
+    caution: '波动收缩时不新开仓；OOS 笔数较少（15 笔），继续观察样本外表现。风险预算不足一手时不会开仓。',
+    benchmark:
+      'Alpha Gate · 2020-01~2026-06：收益 +66.69% · MDD 17.14% · PF 1.27 · 6/7 正收益年 · OOS +3.28% / PF 1.99',
+  },
   builtin_smc_sweep: {
     principle:
       '顺着 EMA 快慢线趋势偏置，捕捉盘中刺穿前 N 根高低点（扫荡散户止损）后实体强势收回的反转 K 线；开启 FVG 融合后采用五维量化评分模型（缺口/ATR 宽度、推动实体占比、顺势度、折溢价区+OB/扫荡共振、新鲜度）筛选高分缺口，并支持黄金核心流动时段（Killzones）过滤。',
@@ -423,12 +499,58 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
       '用离散时间 Hawkes 自激发过程对 ATR 归一化短时急跌/急涨冲击做指数衰减累加；在 EMA 快慢线大势方向一致的前提下，捕捉逆势踩踏强度突破阈值且刺破前 N 根高低点后的阳/阴线收回买点，用结构止损与 ATR 吊灯拿住波段。',
     bestFor: '1h 黄金大势延续期间抓高强度洗盘扫损回踩（7.5Y 后 30% OOS +84.99%, 夏普 1.28）。',
     caution: '切勿关闭顺势 EMA 快慢线过滤去裸接飞刀；高阈值（intensity_thr>=1.1）出手频率较低但盈亏比出色。',
+    eaFile: 'AuLab_HawkesSweep_XAU_1h.mq5',
   },
   builtin_rough_vol_hjb: {
     principle:
       '用快慢双尺度已实现波动率比值衡量波动率聚类状态，结合价格效率比（ER）与双 EMA 过滤震荡盘整市，再用借鉴 HJB 库存控制理论的时间+方差双衰减吊灯出场（随持仓时长与实时方差逐步收紧止损并清理僵持单）。',
     bestFor: '1h 黄金趋势行情控制回撤、避免僵持单磨耗（7.5Y IS +11.04% dd 10.85%, OOS +52.90% dd 15.34%）。',
     caution: 'er_min 建议维持在 0.30~0.36 区间以避开无序盘整；吊灯时间衰减不宜过快（time_decay_rate ~ 0.01）。',
+  },
+  builtin_kobe_7in1: {
+    principle:
+      '100% 精确复刻“机器人 v4.1 多/空”三线同向亮灯逻辑：四合1 为 BB(21, 1.0) 轨外突破 + ATR(5) 阶梯跟踪（轨内走平）；四合2 为开源 Range Filter(20, 3.5)；四合3 为 DonovanWall 开源 Range Filter [DW](14, 2.618, Average Filter Changes Cond_EMA=2)；当三条趋势线方向首次同时转多或转空时触发做多/做空，并默认内置 100% 原版红/蓝「损xxxx」止损线。',
+    bestFor: '趋势共振验证与对比评测，支持在策略工作台和参数寻优中测试原版红/蓝止损线及叠加 EMA60 过滤的效果。',
+    caution: '默认模式已内置原版红/蓝止损线，6.5 年 1h 同口径打擂位居中游，适合作为对比基准或辅助信号参考。',
+    eaFile: '小科比7合1.mq5',
+    benchmark: '6.5Y 1h +14.27% (dd 7.26%, 夏普 0.36) · CSV 30m 信号 129/129 & 红/蓝止损 40/40 零误差',
+  },
+  builtin_vortex_vol_expansion: {
+    principle:
+      '用经典 Vortex 涡流指标（VI+ / VI-）衡量相邻 K 线高低点跨度的净方向流，当涡流差突破阈值、短/长 ATR 比值确认波动率扩张且价格顺应宏观 EMA(150) 方向时建仓，配合初始 ATR 硬止损与宽幅吊灯追踪持仓。',
+    bestFor: '1h 黄金全天候长周期趋势捕获（2020–2026 连续 7/7 年全正收益，近 2 月样本外 OOS +2.66%）。',
+    caution: '属于顺势扩张型策略，低波盘整期信号频率偏低，建议与其他低相关策略组合分散波动。',
+    eaFile: 'AuLab_VortexVol_XAU_1h.mq5',
+    benchmark: '6.5Y 1h +21.77% (dd 5.68%, 夏普 0.69, PF 1.36, 7/7年全正) · 近期 OOS +2.66%',
+  },
+  builtin_gold_skew_cta: {
+    principle:
+      '利用黄金避险资产天然的「长牛慢涨、急跌快抽」非对称偏度结构：多头采用更快突破周期（20h）与更宽吊灯追踪（6.2 ATR）吃满主升浪；空头提高破位门槛（55h）并收紧止损与追踪，同时以短/长 ATR 比值过滤极端死水与尖刺行情。',
+    bestFor: '1h 黄金中长线趋势跟踪与多头主升浪捕捉（6.5 年 6/7 年正收益，PF 1.43）。',
+    caution: '空头入场门槛故意高于多头，在持续单边熊市中会比对称趋势策略反应略慢，但显著减少震荡反抽磨损。',
+    benchmark: '6.5Y 1h +21.88% (dd 5.78%, 夏普 0.68, PF 1.43, 6/7年正收益)',
+  },
+  builtin_london_ny_momentum: {
+    principle:
+      '只在全球黄金流动性最集中的伦敦开盘至纽约主力时段（UTC 07:00–16:00）触发 N 根突破信号，主动避开亚盘低波假突破；叠加宏观 EMA(120) 斜率过滤并用宽幅 ATR 吊灯让盈利头寸跨日延续。',
+    bestFor: '1h 黄金欧美主力时段趋势延续（6.5 年收益回撤比 3.68x，近期 OOS +2.04% PF 1.63）。',
+    caution: '请确保数据源时间戳已正确标准化为 UTC，否则时段窗口会发生偏移。',
+    eaFile: 'AuLab_LondonNyMomentum_XAU_1h.mq5',
+    benchmark: '6.5Y 1h +20.72% (dd 5.64%, 夏普 0.66, PF 1.36) · 近期 OOS +2.04%',
+  },
+  builtin_rolling_vwap_band: {
+    principle:
+      '计算滚动 4 日（96 根 1h）机构成交量加权均价（Rolling VWAP）及成交量加权标准差成本带，消除自然周锚定周一重置跳空；当价格随 VWAP 抬升有效突破成本带上沿且顺应 EMA(200) 时建仓，用 ATR 吊灯保护波段收益。',
+    bestFor: '1h 黄金机构成本带趋势突破（2020–2026 连续 7/7 年全正收益，前 6 年稳健贡献 +13.4%）。',
+    caution: '依赖 K 线成交量字段加权；若部分 OTC 报价源成交量极小，策略会自动平滑降级为等权典型价均线。',
+    benchmark: '6.5Y 1h +18.67% (dd 6.69%, 夏普 0.59, PF 1.31, 7/7年全正)',
+  },
+  builtin_clv_pressure_flow: {
+    principle:
+      '逐根计算蜡烛收盘位置值 CLV = ((C-L)-(H-C))/(H-L) 并按 ATR 标准化振幅加权平滑，量化盘口主动买盘/卖盘净推动力；当净买压流突破阈值且顺应宏观 EMA(150) 时入场，采用收盘确认式 ATR 吊灯避开盘中插针假扫损。',
+    bestFor: '1h 黄金微观买压动量启动捕捉，与传统均线/通道指标原理互补（PF 1.33）。',
+    caution: '采用收盘确认止损可有效避开插针洗盘，但在极端跳空行情下实际出场价可能略低于止损线。',
+    benchmark: '6.5Y 1h +19.36% (dd 7.97%, 夏普 0.58, PF 1.33)',
   },
 };
 

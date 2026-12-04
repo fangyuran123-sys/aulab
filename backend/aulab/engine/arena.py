@@ -324,11 +324,23 @@ def run_arena_job(
         if progress_cb:
             progress_cb(idx, total)
 
-    entries.sort(
-        key=lambda e: (
-            e.metrics.sharpe_ratio if e.metrics.sharpe_ratio is not None else -1e9,
-            e.metrics.total_return_pct,
-        ),
-        reverse=True,
-    )
-    return [e.model_dump(mode="json") for e in entries]
+    # Keep one optimal (timeframe, params) winner per strategy_id so each strategy
+    # occupies exactly one row in the Arena leaderboard.
+    def _rank_key(e: LeaderboardEntry) -> tuple[int, float, float, float]:
+        has_trades = 1 if e.metrics.total_trades >= 5 else 0
+        sharpe = e.metrics.sharpe_ratio if e.metrics.sharpe_ratio is not None else -1e9
+        ret_mdd = (
+            e.metrics.total_return_pct / e.metrics.max_drawdown_pct
+            if e.metrics.max_drawdown_pct > 1e-9
+            else e.metrics.total_return_pct
+        )
+        return (has_trades, sharpe, ret_mdd, e.metrics.total_return_pct)
+
+    best_by_strategy: dict[str, LeaderboardEntry] = {}
+    for entry in entries:
+        existing = best_by_strategy.get(entry.strategy_id)
+        if existing is None or _rank_key(entry) > _rank_key(existing):
+            best_by_strategy[entry.strategy_id] = entry
+
+    deduped = sorted(best_by_strategy.values(), key=_rank_key, reverse=True)
+    return [e.model_dump(mode="json") for e in deduped]

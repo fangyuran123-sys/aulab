@@ -25,6 +25,7 @@ input ulong           InpMagicNumber           = 202604;       // EA Magic号 (0
 input bool            InpBrokerHardStop        = false;        // false=按K线收盘触发吊灯(与回测一致); true=同步服务端硬止损
 input int             InpMaxSpreadPoints       = 80;           // 实盘最大允许点差 (Points, 0=不限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
+input bool            InpShowDashboard         = true;         // 显示图表暗色状态面板 (false=简洁文字)
 
 //--- Global state
 CTrade                  g_trade;
@@ -467,39 +468,146 @@ string FormatCountdown(const datetime curBarOpen)
    return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
 }
 
+string HudPrefix()
+{
+   return StringFormat("AuLabKH_%I64u_", InpMagicNumber);
+}
+
+double GetFloatingPnl()
+{
+   double pnl = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+      if(!IsOwnPosition()) continue;
+      pnl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return pnl;
+}
+
+void UpsertHudBg(const string name, const int x, const int y, const int w, const int h)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 0);
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, C'18,23,32');
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, C'58,74,98');
+}
+
+void UpsertHudLabel(const string name, const int x, const int y, const string text, const color clr, const int fontSize = 9, const bool bold = false)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 1);
+      ObjectSetString(0, name, OBJPROP_FONT, bold ? "Microsoft YaHei Bold" : "Microsoft YaHei");
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+}
+
 void RenderStatusComment(const int posSign, const double entryPx)
 {
    if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   string pfx = HudPrefix();
    string cd = FormatCountdown(iTime(_Symbol, InpTimeframe, 0));
    long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   bool isHedgeAcct = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
+   string modeTag = (InpMagicNumber > 0) ? StringFormat("锁仓隔离 Magic:%I64u", InpMagicNumber) : (isHedgeAcct ? "⚠锁仓账Magic=0" : "净持仓模式");
+
+   if(!InpShowDashboard)
+   {
+      ObjectsDeleteAll(0, pfx);
+      Comment(StringFormat("AuLab Kalman+Hurst %s (%s) | %s | 现价: %.2f | 倒计时: %s",
+                           _Symbol, EnumToString(InpTimeframe), modeTag, bid, cd));
+      return;
+   }
+
+   Comment("");
+   UpsertHudBg(pfx + "Bg", 14, 24, 465, 174);
+   UpsertHudLabel(pfx + "Title", 26, 32,
+                  StringFormat("AuLab Kalman+Hurst 状态切换  |  %s · %s  |  %s",
+                               _Symbol, EnumToString(InpTimeframe), modeTag),
+                  clrWhite, 9, true);
 
    if(!g_indReady)
    {
-      Comment(StringFormat("AuLab Kalman+Hurst %s (%s) | 运行中 (预热K线)\n持仓: %s | 现价: %.2f | Magic: %I64u | 距收盘: %s",
-                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid, InpMagicNumber, cd));
+      UpsertHudLabel(pfx + "R1", 26, 58, "状态: 正在预热历史 K 线与卡尔曼滤波器...", clrGold, 9, true);
+      UpsertHudLabel(pfx + "R2", 26, 82, StringFormat("持仓: %s  |  现价: %.2f", posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid), clrSilver, 9);
+      UpsertHudLabel(pfx + "R3", 26, 106, StringFormat("点差: %d/%d  |  K线倒计时: %s", spread, InpMaxSpreadPoints, cd), clrSilver, 9);
+      ChartRedraw(0);
       return;
    }
 
-   string regimeStr = (g_lastHurst >= InpHurstTrend) ? "趋势态(跟踪)" : ((InpZMr > 0 && g_lastHurst <= InpHurstMr) ? "震荡态(回归)" : "中性观望");
+   bool isTrend = (g_lastHurst >= InpHurstTrend);
+   bool isMr = (InpZMr > 0 && g_lastHurst <= InpHurstMr);
+   string regimeStr = isTrend ? StringFormat("市场状态: 趋势态 (Hurst=%.3f >= %.2f，顺势跟踪)", g_lastHurst, InpHurstTrend)
+                    : (isMr ? StringFormat("市场状态: 震荡态 (Hurst=%.3f <= %.2f，回归模式)", g_lastHurst, InpHurstMr)
+                            : StringFormat("市场状态: 中性观望 (Hurst=%.3f，等待突破 %.2f)", g_lastHurst, InpHurstTrend));
+   color regClr = isTrend ? clrMediumSeaGreen : (isMr ? clrGold : clrLightSteelBlue);
+   UpsertHudLabel(pfx + "R1", 26, 56, regimeStr, regClr, 9, true);
+
    if(posSign != 0)
    {
+      double pnl = GetFloatingPnl();
       double stopDist = g_wilderAtr * InpStopMult;
       double stopPx   = (posSign > 0) ? (g_peakFav - stopDist) : (g_peakFav + stopDist);
-      Comment(StringFormat("AuLab Kalman+Hurst %s (%s) | 运行中\n持仓: %s %.2f @ %.2f | 现价: %.2f\n吊灯线: %.2f (极值=%.2f) | %s\nHurst=%.3f Z=%.2f V=%.2f ATR=%.2f | Magic=%I64u | 距收盘: %s",
-                           _Symbol, EnumToString(InpTimeframe), posSign > 0 ? "多单" : "空单", InpLots, entryPx, bid,
-                           stopPx, g_peakFav, regimeStr, g_lastHurst, g_lastZ, g_kfV, g_wilderAtr, InpMagicNumber, cd));
-      return;
+      UpsertHudLabel(pfx + "R2", 26, 78,
+                     StringFormat("持仓: %s %.2f手 @ %.2f  |  浮盈: %+.2f USD",
+                                  posSign > 0 ? "多单" : "空单", InpLots, entryPx, pnl),
+                     pnl >= 0 ? clrMediumSeaGreen : clrTomato, 9, true);
+      UpsertHudLabel(pfx + "R4", 26, 122,
+                     StringFormat("吊灯保护: %.2f (极值 %.2f | 距现价 %.2f)",
+                                  stopPx, g_peakFav, MathAbs(bid - stopPx)),
+                     clrOrange, 9);
+   }
+   else
+   {
+      UpsertHudLabel(pfx + "R2", 26, 78,
+                     StringFormat("持仓: 空仓待机  |  现价: %.2f (触发阈值 |Z| >= %.2f)", bid, InpZTrend),
+                     clrGainsboro, 9);
+      UpsertHudLabel(pfx + "R4", 26, 122,
+                     StringFormat("Kalman 水平: %.2f  |  速度 V: %+.2f  |  吊灯: %.1f ATR",
+                                  g_kfX, g_kfV, InpStopMult),
+                     clrDeepSkyBlue, 9);
    }
 
-   Comment(StringFormat("AuLab Kalman+Hurst %s (%s) | 运行中\n持仓: 空仓 | %s | Kalman水平: %.2f\nHurst=%.3f (>=%.2f趋势) | Z=%.2f | V=%.2f\n现价: %.2f | ATR: %.2f | 点差: %d/%d | Magic: %I64u | 距收盘: %s",
-                        _Symbol, EnumToString(InpTimeframe), regimeStr, g_kfX, g_lastHurst, InpHurstTrend, g_lastZ, g_kfV,
-                        bid, g_wilderAtr, spread, InpMaxSpreadPoints, InpMagicNumber, cd));
+   UpsertHudLabel(pfx + "R3", 26, 100,
+                  StringFormat("状态因子: Hurst=%.3f  |  Z-Score=%+.2f  |  ATR(%d)=%.2f",
+                               g_lastHurst, g_lastZ, InpAtrPeriod, g_wilderAtr),
+                  clrLightSteelBlue, 9);
+   UpsertHudLabel(pfx + "R5", 26, 144,
+                  StringFormat("点差: %d/%d  |  K线倒计时: %s  |  手数: %.2f",
+                               spread, InpMaxSpreadPoints, cd, InpLots),
+                  (InpMaxSpreadPoints > 0 && spread > InpMaxSpreadPoints) ? clrTomato : clrSilver, 9);
+   ChartRedraw(0);
 }
 
 void OnDeinit(const int reason)
 {
    if(g_initialized && reason != REASON_INITFAILED) SaveState();
+   ObjectsDeleteAll(0, HudPrefix());
    Comment("");
 }
 

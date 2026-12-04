@@ -31,6 +31,7 @@ input int             InpMaxHoldBars           = 36;           // 时间止损 (
 input ulong           InpMagicNumber           = 202605;       // EA Magic号 (0=Netting单EA管理全仓; >0按Magic隔离)
 input int             InpMaxSpreadPoints       = 80;           // 实盘最大允许点差 (Points, 0=不限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
+input bool            InpShowDashboard         = true;         // 显示图表暗色状态面板 (false=简洁文字)
 
 //--- Global state
 CTrade                  g_trade;
@@ -547,33 +548,143 @@ string FormatCountdown(const datetime curBarOpen)
    return StringFormat("%02I64d:%02I64d", rem / 60, rem % 60);
 }
 
+string HudPrefix()
+{
+   return StringFormat("AuLabADX_%I64u_", InpMagicNumber);
+}
+
+double GetFloatingPnl()
+{
+   double pnl = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+      if(!IsOwnPosition()) continue;
+      pnl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return pnl;
+}
+
+void UpsertHudBg(const string name, const int x, const int y, const int w, const int h)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 0);
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, C'18,23,32');
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, C'58,74,98');
+}
+
+void UpsertHudLabel(const string name, const int x, const int y, const string text, const color clr, const int fontSize = 9, const bool bold = false)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 1);
+      ObjectSetString(0, name, OBJPROP_FONT, bold ? "Microsoft YaHei Bold" : "Microsoft YaHei");
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+}
+
 void RenderStatusComment()
 {
    if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   string pfx = HudPrefix();
    string cd = FormatCountdown(iTime(_Symbol, InpTimeframe, 0));
    long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double curLots = GetSignedLots();
+   bool isHedgeAcct = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
+   string modeTag = (InpMagicNumber > 0) ? StringFormat("锁仓隔离 Magic:%I64u", InpMagicNumber) : (isHedgeAcct ? "⚠锁仓账Magic=0" : "净持仓模式");
+
+   if(!InpShowDashboard)
+   {
+      ObjectsDeleteAll(0, pfx);
+      Comment(StringFormat("AuLab ADX双腿 %s (%s) | %s | 净仓: %.2f | 现价: %.2f | 倒计时: %s",
+                           _Symbol, EnumToString(InpTimeframe), modeTag, curLots, bid, cd));
+      return;
+   }
+
+   Comment("");
+   UpsertHudBg(pfx + "Bg", 14, 24, 465, 174);
+   UpsertHudLabel(pfx + "Title", 26, 32,
+                  StringFormat("AuLab ADX 双腿状态切换  |  %s · %s  |  %s",
+                               _Symbol, EnumToString(InpTimeframe), modeTag),
+                  clrWhite, 9, true);
 
    if(!g_indReady)
    {
-      Comment(StringFormat("AuLab ADX双腿 %s (%s) | 运行中 (预热K线)\n净持仓: %.2f | 现价: %.2f | Magic: %I64u | 距收盘: %s",
-                           _Symbol, EnumToString(InpTimeframe), curLots, bid, InpMagicNumber, cd));
+      UpsertHudLabel(pfx + "R1", 26, 58, "状态: 正在预热历史 K 线与 ADX/DMI...", clrGold, 9, true);
+      UpsertHudLabel(pfx + "R2", 26, 82, StringFormat("净持仓: %.2f 手  |  现价: %.2f", curLots, bid), clrSilver, 9);
+      UpsertHudLabel(pfx + "R3", 26, 106, StringFormat("点差: %d/%d  |  K线倒计时: %s", spread, InpMaxSpreadPoints, cd), clrSilver, 9);
+      ChartRedraw(0);
       return;
    }
 
    double zVal = 0.0;
    bool zOk = ComputeZScore(zVal);
-   string reg = (g_adxVal >= InpAdxTrendMin) ? "趋势区(突破腿)" : ((g_adxVal <= InpAdxMrMax) ? "震荡区(回归腿)" : "过渡观望");
-   Comment(StringFormat("AuLab ADX状态切换 %s (%s) | %s\n净持仓: %.2f (回归腿:%d / 趋势腿:%d) | 现价: %.2f\nADX=%.1f (+DI=%.1f -DI=%.1f) | EMA(%d)=%.2f | Z(%d)=%s\nATR=%.2f | 点差: %d/%d | Magic: %I64u | 距收盘: %s",
-                        _Symbol, EnumToString(InpTimeframe), reg, curLots, g_mrPos, g_trPos, bid,
-                        g_adxVal, g_plusDi, g_minusDi, InpEmaPeriod, g_emaVal, InpZPeriod, zOk ? DoubleToString(zVal, 2) : "--",
-                        g_wilderAtr, spread, InpMaxSpreadPoints, InpMagicNumber, cd));
+   bool isTr = (g_adxVal >= InpAdxTrendMin);
+   bool isMr = (g_adxVal <= InpAdxMrMax);
+   string reg = isTr ? StringFormat("市场状态: 趋势区 (ADX=%.1f >= %.0f，启用突破腿)", g_adxVal, InpAdxTrendMin)
+              : (isMr ? StringFormat("市场状态: 震荡区 (ADX=%.1f <= %.0f，回归模式)", g_adxVal, InpAdxMrMax)
+                      : StringFormat("市场状态: 过渡观望 (ADX=%.1f，等待突破 %.0f)", g_adxVal, InpAdxTrendMin));
+   color regClr = isTr ? clrMediumSeaGreen : (isMr ? clrGold : clrLightSteelBlue);
+   UpsertHudLabel(pfx + "R1", 26, 56, reg, regClr, 9, true);
+
+   if(MathAbs(curLots) > 1e-6)
+   {
+      double pnl = GetFloatingPnl();
+      UpsertHudLabel(pfx + "R2", 26, 78,
+                     StringFormat("持仓: %s %.2f手 (回归:%d / 趋势:%d)  |  浮盈: %+.2f USD",
+                                  curLots > 0 ? "多" : "空", MathAbs(curLots), g_mrPos, g_trPos, pnl),
+                     pnl >= 0 ? clrMediumSeaGreen : clrTomato, 9, true);
+   }
+   else
+   {
+      UpsertHudLabel(pfx + "R2", 26, 78,
+                     StringFormat("持仓: 空仓待机  |  现价: %.2f (EMA%d=%.2f)", bid, InpEmaPeriod, g_emaVal),
+                     clrGainsboro, 9);
+   }
+
+   UpsertHudLabel(pfx + "R3", 26, 100,
+                  StringFormat("动量方向: +DI=%.1f / -DI=%.1f (差值 %.1f)  |  Z(%d)=%s",
+                               g_plusDi, g_minusDi, MathAbs(g_plusDi - g_minusDi), InpZPeriod, zOk ? DoubleToString(zVal, 2) : "--"),
+                  clrDeepSkyBlue, 9);
+   UpsertHudLabel(pfx + "R4", 26, 122,
+                  StringFormat("唐奇安(%d)  |  趋势吊灯: %.1f ATR  |  ATR(%d): %.2f",
+                               InpDonchianPeriod, InpTrendTrailAtr, InpAtrPeriod, g_wilderAtr),
+                  clrOrange, 9);
+   UpsertHudLabel(pfx + "R5", 26, 144,
+                  StringFormat("点差: %d/%d  |  K线倒计时: %s  |  配置: 回归%.2f/趋势%.2f",
+                               spread, InpMaxSpreadPoints, cd, InpMrLots, InpTrendLots),
+                  (InpMaxSpreadPoints > 0 && spread > InpMaxSpreadPoints) ? clrTomato : clrSilver, 9);
+   ChartRedraw(0);
 }
 
 void OnDeinit(const int reason)
 {
    if(g_initialized && reason != REASON_INITFAILED) SaveState();
+   ObjectsDeleteAll(0, HudPrefix());
    Comment("");
 }
 
