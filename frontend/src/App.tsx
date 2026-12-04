@@ -1,17 +1,41 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import type { DataSourceMapping, InstrumentSpec, LiveChartPreset, StrategySummary } from './api/types';
-import { EaCenterView } from './views/EaCenterView';
-import { HistoryDataSourcesView } from './views/HistoryDataSourcesView';
-import { LeaderboardView } from './views/LeaderboardView';
-import { LiveChartView } from './views/LiveChartView';
-import { MonitorHomeView } from './views/MonitorHomeView';
-import { PortfolioView } from './views/PortfolioView';
-import { ReportView } from './views/ReportView';
-import { StrategiesGuideView } from './views/StrategiesGuideView';
-import { SweepView, type WorkbenchPreset } from './views/SweepView';
-import { TelegramAlertsView } from './views/TelegramAlertsView';
-import { WorkbenchView } from './views/WorkbenchView';
+import type { WorkbenchPreset } from './views/SweepView';
+
+const EaCenterView = lazy(() =>
+  import('./views/EaCenterView').then((m) => ({ default: m.EaCenterView })),
+);
+const HistoryDataSourcesView = lazy(() =>
+  import('./views/HistoryDataSourcesView').then((m) => ({ default: m.HistoryDataSourcesView })),
+);
+const LeaderboardView = lazy(() =>
+  import('./views/LeaderboardView').then((m) => ({ default: m.LeaderboardView })),
+);
+const LiveChartView = lazy(() =>
+  import('./views/LiveChartView').then((m) => ({ default: m.LiveChartView })),
+);
+const MonitorHomeView = lazy(() =>
+  import('./views/MonitorHomeView').then((m) => ({ default: m.MonitorHomeView })),
+);
+const PortfolioView = lazy(() =>
+  import('./views/PortfolioView').then((m) => ({ default: m.PortfolioView })),
+);
+const ReportView = lazy(() =>
+  import('./views/ReportView').then((m) => ({ default: m.ReportView })),
+);
+const StrategiesGuideView = lazy(() =>
+  import('./views/StrategiesGuideView').then((m) => ({ default: m.StrategiesGuideView })),
+);
+const SweepView = lazy(() =>
+  import('./views/SweepView').then((m) => ({ default: m.SweepView })),
+);
+const TelegramAlertsView = lazy(() =>
+  import('./views/TelegramAlertsView').then((m) => ({ default: m.TelegramAlertsView })),
+);
+const WorkbenchView = lazy(() =>
+  import('./views/WorkbenchView').then((m) => ({ default: m.WorkbenchView })),
+);
 
 type ActiveView = 'monitor' | 'live' | 'telegram' | 'ea' | 'strategies' | 'leaderboard' | 'portfolio' | 'workbench' | 'sweep' | 'report' | 'history';
 
@@ -63,6 +87,8 @@ export function App() {
     () => window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
 
+  const prevViewRef = useRef<ActiveView>(view);
+
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_VIEW_KEY, view);
@@ -70,7 +96,7 @@ export function App() {
       // Ignore storage access restrictions.
     }
     if (window.location.hash !== `#${view}`) {
-      window.history.replaceState(null, '', `#${view}`);
+      window.history.pushState(null, '', `#${view}`);
     }
   }, [view]);
 
@@ -130,10 +156,15 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void api
-      .getTelegramConfig()
-      .then((tg) => setTgActive(tg.enabled))
-      .catch(() => null);
+    // Only re-check Telegram status when returning from the Telegram settings tab.
+    const prev = prevViewRef.current;
+    prevViewRef.current = view;
+    if (prev === 'telegram' && view !== 'telegram') {
+      void api
+        .getTelegramConfig()
+        .then((tg) => setTgActive(tg.enabled))
+        .catch(() => null);
+    }
   }, [view]);
 
   function openReport(runId: string) {
@@ -142,21 +173,25 @@ export function App() {
   }
 
   async function handleReloadToWorkbench(runId: string) {
-    const detail = await api.getBacktest(runId);
-    setWorkbenchPreset({
-      strategy_id: detail.strategy_id,
-      instrument: detail.instrument,
-      datasource_id: detail.datasource_id,
-      contract_mode: detail.contract_mode,
-      contract: detail.contract ?? null,
-      roll_adjust: detail.roll_adjust,
-      timeframe: detail.timeframe as WorkbenchPreset['timeframe'],
-      start_date: detail.start_time.slice(0, 10),
-      end_date: detail.end_time.slice(0, 10),
-      params: detail.params,
-      cost: detail.cost,
-    });
-    setView('workbench');
+    try {
+      const detail = await api.getBacktest(runId);
+      setWorkbenchPreset({
+        strategy_id: detail.strategy_id,
+        instrument: detail.instrument,
+        datasource_id: detail.datasource_id,
+        contract_mode: detail.contract_mode,
+        contract: detail.contract ?? null,
+        roll_adjust: detail.roll_adjust,
+        timeframe: detail.timeframe as WorkbenchPreset['timeframe'],
+        start_date: detail.start_time.slice(0, 10),
+        end_date: detail.end_time.slice(0, 10),
+        params: detail.params,
+        cost: detail.cost,
+      });
+      setView('workbench');
+    } catch (err) {
+      setBackendState(`error: ${String(err)}`);
+    }
   }
 
   function handleApplySweepPreset(preset: WorkbenchPreset) {
@@ -289,84 +324,86 @@ export function App() {
       </header>
 
       <main className="main-area">
-        {view === 'monitor' && (
-          <MonitorHomeView
-            datasources={datasources}
-            strategies={strategies}
-            onApplyToLive={handleApplyToLive}
-            onOpenLeaderboard={() => setView('leaderboard')}
-          />
-        )}
-        {view === 'live' && (
-          <LiveChartView
-            datasources={datasources}
-            strategies={strategies}
-            isDark={isDark}
-            preset={livePreset}
-            onPresetConsumed={() => setLivePreset(null)}
-            onOpenTelegram={() => setView('telegram')}
-          />
-        )}
-        {view === 'telegram' && (
-          <TelegramAlertsView datasources={datasources} strategies={strategies} />
-        )}
-        {view === 'ea' && <EaCenterView />}
-        {view === 'strategies' && (
-          <StrategiesGuideView
-            instruments={instruments}
-            datasources={datasources}
-            strategies={strategies}
-            onApplyToWorkbench={handleApplySweepPreset}
-            onApplyToLive={handleApplyToLive}
-          />
-        )}
-        {view === 'leaderboard' && (
-          <LeaderboardView
-            instruments={instruments}
-            datasources={datasources}
-            onApplyToWorkbench={handleApplySweepPreset}
-            onApplyToLive={handleApplyToLive}
-            onOpenReport={openReport}
-          />
-        )}
-        {view === 'portfolio' && (
-          <PortfolioView
-            instruments={instruments}
-            datasources={datasources}
-            strategies={strategies}
-            isDark={isDark}
-          />
-        )}
-        {view === 'workbench' && (
-          <WorkbenchView
-            instruments={instruments}
-            datasources={datasources}
-            strategies={strategies}
-            isDark={isDark}
-            preset={workbenchPreset}
-            onPresetConsumed={() => setWorkbenchPreset(null)}
-            onStrategiesChanged={loadStrategies}
-            onOpenReport={openReport}
-          />
-        )}
-        {view === 'sweep' && (
-          <SweepView
-            instruments={instruments}
-            datasources={datasources}
-            strategies={strategies}
-            isDark={isDark}
-            onApplyToWorkbench={handleApplySweepPreset}
-          />
-        )}
-        {view === 'report' && <ReportView runId={selectedRunId} isDark={isDark} />}
-        {view === 'history' && (
-          <HistoryDataSourcesView
-            datasources={datasources}
-            onDatasourcesChanged={loadDatasources}
-            onOpenReport={openReport}
-            onReloadToWorkbench={(runId) => void handleReloadToWorkbench(runId)}
-          />
-        )}
+        <Suspense fallback={<div className="card">正在加载视图…</div>}>
+          {view === 'monitor' && (
+            <MonitorHomeView
+              datasources={datasources}
+              strategies={strategies}
+              onApplyToLive={handleApplyToLive}
+              onOpenLeaderboard={() => setView('leaderboard')}
+            />
+          )}
+          {view === 'live' && (
+            <LiveChartView
+              datasources={datasources}
+              strategies={strategies}
+              isDark={isDark}
+              preset={livePreset}
+              onPresetConsumed={() => setLivePreset(null)}
+              onOpenTelegram={() => setView('telegram')}
+            />
+          )}
+          {view === 'telegram' && (
+            <TelegramAlertsView datasources={datasources} strategies={strategies} />
+          )}
+          {view === 'ea' && <EaCenterView />}
+          {view === 'strategies' && (
+            <StrategiesGuideView
+              instruments={instruments}
+              datasources={datasources}
+              strategies={strategies}
+              onApplyToWorkbench={handleApplySweepPreset}
+              onApplyToLive={handleApplyToLive}
+            />
+          )}
+          {view === 'leaderboard' && (
+            <LeaderboardView
+              instruments={instruments}
+              datasources={datasources}
+              onApplyToWorkbench={handleApplySweepPreset}
+              onApplyToLive={handleApplyToLive}
+              onOpenReport={openReport}
+            />
+          )}
+          {view === 'portfolio' && (
+            <PortfolioView
+              instruments={instruments}
+              datasources={datasources}
+              strategies={strategies}
+              isDark={isDark}
+            />
+          )}
+          {view === 'workbench' && (
+            <WorkbenchView
+              instruments={instruments}
+              datasources={datasources}
+              strategies={strategies}
+              isDark={isDark}
+              preset={workbenchPreset}
+              onPresetConsumed={() => setWorkbenchPreset(null)}
+              onStrategiesChanged={loadStrategies}
+              onOpenReport={openReport}
+            />
+          )}
+          {view === 'sweep' && (
+            <SweepView
+              instruments={instruments}
+              datasources={datasources}
+              strategies={strategies}
+              isDark={isDark}
+              onApplyToWorkbench={handleApplySweepPreset}
+            />
+          )}
+          {view === 'report' && <ReportView runId={selectedRunId} isDark={isDark} />}
+          {view === 'history' && (
+            <HistoryDataSourcesView
+              datasources={datasources}
+              onDatasourcesChanged={loadDatasources}
+              onOpenReport={openReport}
+              onReloadToWorkbench={(runId) => void handleReloadToWorkbench(runId)}
+            />
+          )}
+        </Suspense>
       </main>
     </div>
   );
