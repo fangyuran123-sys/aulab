@@ -1,11 +1,11 @@
 """Range Filter 阶梯回踩趋势 — 专业重构版（去冗余双阶梯支撑回踩 + 宏观趋势过滤 + ATR 动态风险定仓 + 吊灯追踪）。
 
 从经典波动率阶梯（Range Filter & BB-ATR Step）剥离出真正有效的「动态趋势支撑/阻力台阶」内核：
-1. 剔除冗余的重复三线追高，仅保留核心 Range Filter (20, 3.5) 确立中周期趋势方向与主支撑台阶，
-   辅以 BB(21, 1.0) + ATR(5) 快速阶梯线构成回踩缓冲带，并叠加 EMA(200) 宏观顺势过滤；
+1. 剔除冗余的重复三线追高，仅保留核心 Range Filter (14, 4.25) 确立中周期趋势方向与主支撑台阶，
+   辅以 BB(21, 1.0) + ATR(5) 快速阶梯线构成回踩缓冲带，并叠加 EMA(150) 宏观顺势过滤；
 2. 不追高突破，等待趋势中价格回踩触碰动态阶梯支撑/阻力带（±0.5 ATR）且当根 K 线收阳/收阴企稳后右侧入场；
 3. 采用 ATR 风险预算定仓（默认每 1 ATR 风险占权益 0.25%）统一跨年度波动率敞口；
-4. 采用收盘确认式 ATR 吊灯追踪止盈（默认 5.0 ATR）与冷却突破重入机制，避免利润大幅回吐。
+4. 采用收盘确认式 ATR 吊灯追踪止盈（默认 4.5 ATR）与冷却突破重入机制，避免利润大幅回吐。
 """
 
 import backtrader as bt
@@ -22,8 +22,8 @@ class RangeFilterStepIndicator(bt.Indicator):
         ("bb_mult", 1.0),
         ("atr1_period", 5),
         ("atr1_mult", 1.0),
-        ("rf_period", 20),
-        ("rf_mult", 3.5),
+        ("rf_period", 14),
+        ("rf_mult", 4.25),
         ("atr_period", 14),
     )
 
@@ -108,21 +108,21 @@ class RangeFilterPullbackStrategy(BaseGoldStrategy):
     strategy_name = "Range Filter 阶梯回踩趋势"
     category = "趋势跟踪"
     description = (
-        "专业重构版波动率阶梯趋势策略：以 Range Filter (20,3.5) + EMA(200) 锚定主趋势，"
+        "专业重构版波动率阶梯趋势策略：以 Range Filter (14,4.25) + EMA(150) 锚定主趋势，"
         "摒弃滞后追高，等待价格回踩触碰动态阶梯支撑/阻力带（BB-ATR / Range Filter ± 0.5 ATR）"
-        "并收阳/收阴企稳后右侧入场，配合 0.25%/ATR 动态风控定仓与 5.0 ATR 收盘吊灯追踪止盈。"
+        "并收阳/收阴企稳后右侧入场，配合 0.25%/ATR 动态风控定仓与 4.5 ATR 收盘吊灯追踪止盈。"
     )
     default_timeframe = "1h"
     param_specs = (
         ParamSpec(name="bb_period", label="快阶梯布林周期", type="int", default=21, min=5, max=60),
         ParamSpec(name="bb_mult", label="快阶梯布林倍数", type="float", default=1.0, min=0.5, max=3.0, step=0.25),
         ParamSpec(name="atr1_period", label="快阶梯ATR周期", type="int", default=5, min=2, max=30),
-        ParamSpec(name="rf_period", label="RangeFilter周期", type="int", default=20, min=5, max=60),
-        ParamSpec(name="rf_mult", label="RangeFilter倍数", type="float", default=3.5, min=1.0, max=6.0, step=0.25),
-        ParamSpec(name="macro_ema", label="宏观趋势EMA", type="int", default=200, min=50, max=400, step=10),
+        ParamSpec(name="rf_period", label="RangeFilter周期", type="int", default=14, min=5, max=60),
+        ParamSpec(name="rf_mult", label="RangeFilter倍数", type="float", default=4.25, min=1.0, max=6.0, step=0.25),
+        ParamSpec(name="macro_ema", label="宏观趋势EMA", type="int", default=150, min=50, max=400, step=10),
         ParamSpec(name="pullback_atr", label="回踩触带容差(ATR)", type="float", default=0.5, min=0.0, max=2.0, step=0.1),
         ParamSpec(name="atr_period", label="风控ATR周期", type="int", default=14, min=5, max=60),
-        ParamSpec(name="trail_atr", label="吊灯追踪倍数(ATR)", type="float", default=5.0, min=1.5, max=10.0, step=0.25),
+        ParamSpec(name="trail_atr", label="吊灯追踪倍数(ATR)", type="float", default=4.5, min=1.5, max=10.0, step=0.25),
         ParamSpec(name="reentry_bars", label="止损冷却重入根数", type="int", default=16, min=0, max=60, step=2),
         ParamSpec(name="risk_pct", label="每ATR权益风险%(0=固定手数)", type="float", default=0.25, min=0.0, max=2.0, step=0.05),
         ParamSpec(name="lots", label="固定手数(risk_pct=0生效)", type="int", default=1, min=1, max=50),

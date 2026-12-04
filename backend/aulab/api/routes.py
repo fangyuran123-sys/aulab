@@ -1594,12 +1594,21 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
     },
     "AuLab_RangeFilterPullback_XAU_1h.mq5": {
         "strategy_id": "builtin_range_filter_pullback",
-        "title": "Range Filter 阶梯回踩趋势 (双通道全过)",
+        "title": "Range Filter 阶梯回踩趋势 (S级总榜#1 · 双通道全过)",
         "category": "实盘核心组合",
         "timeframe": "1h",
         "hedging_magic": 202617,
         "recommended": True,
-        "summary": "小科比7合1 专业重构版（🚀 双通道全过 DUAL_PASS · 6.5Y 夏普 0.84 / +90.1% / RM 5.81x / OOS PF 2.19）· Range Filter(20,3.5)+EMA(200) 锚定主趋势，等回踩动态阶梯支撑企稳入场 + 0.25%/ATR 定仓 + 5 ATR 吊灯追踪。",
+        "summary": "小科比7合1 专业重构寻优版（🚀 S级总榜第 1 · DUAL_PASS · 6.5Y +139.8% / MDD 11.2% / RM 12.44x 全库第 1 / 夏普 1.14 / 7/7年全正）· Range Filter(14,4.25)+EMA(150) 锚定主趋势，等回踩动态阶梯支撑企稳入场 + 0.25%/ATR 定仓 + 4.5 ATR 吊灯追踪。",
+    },
+    "AuLab_WeeklyTwap_XAU_1h.mq5": {
+        "strategy_id": "builtin_weekly_twap_retest",
+        "title": "周度 TWAP 价值回踩趋势 (零寻优默认参数 · 双通道全过)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202618,
+        "recommended": True,
+        "summary": "TradingView 开源锚定价值思想纯 OHLC 化（🚀 DUAL_PASS · 零参数寻优 · 6.5Y +103.6% / 夏普 1.02 / MDD 18.6% / RM 5.56x / 6/7年正 / 与 Top3 相关性 0.58 · ΔSharpe +0.048）· 本周时间加权均价(TWAP)较上周抬升/下移定方向，等回踩本周 TWAP 企稳右侧入场 + 0.25%/ATR 定仓 + 5.0 ATR 吊灯追踪，零成交量 OTC 源 100% 适用。",
     },
 }
 

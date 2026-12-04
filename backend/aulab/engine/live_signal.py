@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from aulab.data.session import TIMEFRAME_MINUTES, ensure_utc, resample_bars
+from aulab.data.session import TIMEFRAME_MINUTES, assign_trading_day, ensure_utc, resample_bars
 from aulab.domain import (
     INSTRUMENT_PRESETS,
     InstrumentCode,
@@ -564,11 +564,11 @@ def _extract_overlays_and_hints(
         bb_p = max(5, int(params.get("bb_period", 21)))
         bb_m = float(params.get("bb_mult", 1.0))
         atr1_p = max(2, int(params.get("atr1_period", 5)))
-        rf_p = max(2, int(params.get("rf_period", 20)))
-        rf_m = float(params.get("rf_mult", 3.5))
-        macro_p = max(10, int(params.get("macro_ema", 200)))
+        rf_p = max(2, int(params.get("rf_period", 14)))
+        rf_m = float(params.get("rf_mult", 4.25))
+        macro_p = max(10, int(params.get("macro_ema", 150)))
         pull_atr = float(params.get("pullback_atr", 0.5))
-        sl_mult = float(params.get("trail_atr", 5.0))
+        sl_mult = float(params.get("trail_atr", 4.5))
 
         bb_mid = close.rolling(bb_p, min_periods=bb_p).mean().to_numpy(dtype=float)
         bb_std = close.rolling(bb_p, min_periods=bb_p).std(ddof=0).to_numpy(dtype=float)
@@ -672,6 +672,65 @@ def _extract_overlays_and_hints(
                         if c_now < o_now
                         else "盘中触及空头阶梯阻力带，关注收盘能否转阴确认"
                     )
+
+    elif strategy_id == "builtin_weekly_twap_retest":
+        sl_mult = float(params.get("trail_atr", 5.0))
+        o_arr = ordered["open"].to_numpy(dtype=float)
+        h_arr = ordered["high"].to_numpy(dtype=float)
+        l_arr = ordered["low"].to_numpy(dtype=float)
+        c_arr = close.to_numpy(dtype=float)
+        ts_dt = pd.to_datetime(ordered["timestamp"], utc=True)
+        n_bars = len(ordered)
+
+        cur_twap_arr = np.full(n_bars, np.nan, dtype=float)
+        prior_twap_arr = np.full(n_bars, np.nan, dtype=float)
+        wk_cnt_arr = np.zeros(n_bars, dtype=int)
+
+        cur_week: tuple[int, int] | None = None
+        p_sum = 0.0
+        prior_val = 0.0
+        cnt = 0
+        for idx in range(n_bars):
+            day = assign_trading_day(ts_dt.iloc[idx].to_pydatetime(), "XAU")
+            wk = day.isocalendar()[:2]
+            if wk != cur_week:
+                prior_val = p_sum / cnt if cnt else 0.0
+                cur_week = wk
+                p_sum = 0.0
+                cnt = 0
+            p_sum += (h_arr[idx] + l_arr[idx] + c_arr[idx]) / 3.0
+            cnt += 1
+            cur_twap_arr[idx] = p_sum / cnt
+            prior_twap_arr[idx] = prior_val if prior_val > 0 else np.nan
+            wk_cnt_arr[idx] = cnt
+
+        overlays.extend(
+            [
+                LiveOverlaySeries(
+                    name="本周 TWAP",
+                    color="#3b82f6",
+                    points=_series_to_points(ts_unix, pd.Series(cur_twap_arr, index=ordered.index), min_time),
+                ),
+                LiveOverlaySeries(
+                    name="上周 TWAP 基准",
+                    color="#a855f7",
+                    line_style="dashed",
+                    points=_series_to_points(ts_unix, pd.Series(prior_twap_arr, index=ordered.index), min_time),
+                ),
+            ]
+        )
+        if n_bars >= 2 and np.isfinite(prior_twap_arr[-1]):
+            cur_t = float(cur_twap_arr[-1])
+            prev_t = float(cur_twap_arr[-2])
+            pw = float(prior_twap_arr[-1])
+            bias_txt = "周度上移(偏多)" if cur_t > pw else ("周度下移(偏空)" if cur_t < pw else "平")
+            hints.append(f"本周TWAP: {cur_t:.2f} | 上周基准: {pw:.2f} ({bias_txt})")
+            if is_forming_bar and wk_cnt_arr[-1] >= 2:
+                c_now, o_now, h_now, lo_now = c_arr[-1], o_arr[-1], h_arr[-1], l_arr[-1]
+                if cur_t > pw and lo_now <= prev_t < c_now and c_now > o_now:
+                    forming_hint = "盘中回踩本周 TWAP 并收阳站稳，等待收盘确认做多"
+                elif cur_t < pw and h_now >= prev_t > c_now and c_now < o_now:
+                    forming_hint = "盘中反抽本周 TWAP 并收阴受阻，等待收盘确认做空"
 
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])

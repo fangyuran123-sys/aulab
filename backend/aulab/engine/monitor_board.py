@@ -66,6 +66,7 @@ _STRATEGY_ARCHETYPE_MAP: dict[str, str] = {
     "builtin_vortex_risk_expansion": "vol_breakout",
     "builtin_vortex_vol_expansion": "vol_breakout",
     "builtin_rolling_vwap_band": "vol_breakout",
+    "builtin_weekly_twap_retest": "vol_breakout",
     "builtin_turtle_breakout": "vol_breakout",
     "builtin_adx_regime_dual": "regime_switch",
     "builtin_kalman_hurst_regime": "regime_switch",

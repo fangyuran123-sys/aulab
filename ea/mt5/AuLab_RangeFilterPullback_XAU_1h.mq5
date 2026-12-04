@@ -1,12 +1,12 @@
 //+------------------------------------------------------------------+
 //|                              AuLab_RangeFilterPullback_XAU_1h.mq5|
 //|   1:1 port of AuLab builtin_range_filter_pullback                |
-//|   Range Filter(20,3.5) + BB-ATR(21,5) 阶梯回踩反弹 + EMA(200)    |
-//|   + 0.25%/ATR 动态风控定仓 + 5.0 ATR 收盘吊灯 + 16根冷却重入      |
+//|   Range Filter(14,4.25) + BB-ATR(21,5) 阶梯回踩反弹 + EMA(150)   |
+//|   + 0.25%/ATR 动态风控定仓 + 4.5 ATR 收盘吊灯 + 16根冷却重入      |
 //+------------------------------------------------------------------+
 #property copyright "AuLab Quantitative Platform"
-#property version   "1.00"
-#property description "AuLab Range Filter 阶梯回踩趋势 (双通道DUAL_PASS · RF+BB-ATR阶梯回踩 + EMA200 + ATR定仓 + 5 ATR吊灯 + 暗色HUD + Magic隔离)"
+#property version   "1.10"
+#property description "AuLab Range Filter 阶梯回踩趋势 (S级总榜#1 · 双通道DUAL_PASS · RF(14,4.25)+BB-ATR阶梯回踩 + EMA150 + ATR定仓 + 4.5 ATR吊灯 + 暗色HUD + Magic隔离)"
 
 #include <Trade/Trade.mqh>
 
@@ -21,12 +21,12 @@ input double          InpMaxLots               = 1.00;         // 单笔动态�
 input int             InpBbPeriod              = 21;           // 快阶梯布林周期
 input double          InpBbMult                = 1.0;          // 快阶梯布林标准差倍数
 input int             InpAtr1Period            = 5;            // 快阶梯 Wilder ATR 周期
-input int             InpRfPeriod              = 20;           // Range Filter 周期
-input double          InpRfMult                = 3.5;          // Range Filter 带宽倍数
-input int             InpMacroEma              = 200;          // 宏观趋势过滤 EMA 周期
+input int             InpRfPeriod              = 14;           // Range Filter 周期
+input double          InpRfMult                = 4.25;         // Range Filter 带宽倍数
+input int             InpMacroEma              = 150;          // 宏观趋势过滤 EMA 周期
 input double          InpPullbackAtr           = 0.5;          // 回踩触带容差 (ATR 倍数)
 input int             InpAtrPeriod             = 14;           // 风控 Wilder ATR 周期
-input double          InpTrailAtr              = 5.0;          // 吊灯追踪回撤 ATR 倍数
+input double          InpTrailAtr              = 4.5;          // 吊灯追踪回撤 ATR 倍数
 input int             InpReentryBars           = 16;           // 止损后同向冷却突破根数
 
 //--- 实盘执行、账户隔离与图表看板
@@ -53,7 +53,7 @@ double                  g_entryPx        = 0.0;
 double                  g_peakFav        = 0.0;
 bool                    g_pendingExit    = false;
 
-//--- Indicator state (1:1 RangeFilterStepIndicator + EMA200)
+//--- Indicator state (1:1 RangeFilterStepIndicator + EMA150)
 bool                    g_indReady       = false;
 datetime                g_indLastBar     = 0;
 double                  g_atr1           = 0.0;
@@ -154,7 +154,7 @@ bool ResolveFillingMode(const string sym, ENUM_ORDER_TYPE_FILLING &modeOut)
 }
 
 //+------------------------------------------------------------------+
-//| Exact BB(21,1.0)+ATR(5) Step + Range Filter(20,3.5) + EMA(200)   |
+//| Exact BB(21,1.0)+ATR(5) Step + Range Filter(14,4.25) + EMA(150)  |
 //+------------------------------------------------------------------+
 void ComputeBbAt(const double &closes[], const int endIdx, const int period, double &midOut, double &stdOut)
 {
@@ -597,7 +597,7 @@ void RenderStatusDashboard()
 
    if(!g_indReady)
    {
-      UpsertHudLabel(pfx + "Hud_R1", 26, 58, "状态: 正在预热历史 K 线与 RangeFilter/EMA200...", clrGold, 9, true);
+      UpsertHudLabel(pfx + "Hud_R1", 26, 58, StringFormat("状态: 正在预热历史 K 线与 RangeFilter/EMA(%d)...", InpMacroEma), clrGold, 9, true);
       UpsertHudLabel(pfx + "Hud_R2", 26, 82, StringFormat("持仓: %s  |  现价: %.2f", posSign > 0 ? "多单" : (posSign < 0 ? "空单" : "空仓"), bid), clrSilver, 9);
       UpsertHudLabel(pfx + "Hud_R3", 26, 106, StringFormat("点差: %d/%d  |  K线倒计时: %s", spread, InpMaxSpreadPoints, cd), clrSilver, 9);
       ChartRedraw(0);
@@ -611,7 +611,7 @@ void RenderStatusDashboard()
                    ? StringFormat("多头趋势区 · 等待回踩阶梯支撑 <= %.2f 收阳企稳", MathMax(g_s1, g_s2) + tol)
                    : (bearRegime
                       ? StringFormat("空头趋势区 · 等待反抽阶梯阻力 >= %.2f 收阴受阻", MathMin(g_s1, g_s2) - tol)
-                      : "震荡/过渡区 · RF主阶梯与EMA200未同向，空仓观望");
+                      : StringFormat("震荡/过渡区 · RF主阶梯与EMA(%d)未同向，空仓观望", InpMacroEma));
    color sigClr = bullRegime ? clrLimeGreen : (bearRegime ? clrTomato : clrGold);
    UpsertHudLabel(pfx + "Hud_R1", 26, 58, sigStr, sigClr, 9, true);
 

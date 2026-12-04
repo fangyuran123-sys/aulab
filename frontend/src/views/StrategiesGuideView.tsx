@@ -554,11 +554,21 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
   },
   builtin_range_filter_pullback: {
     principle:
-      '🚀 双通道全过 (DUAL_PASS) · 剥离「小科比7合1」冗余包装后的专业重构版：以 Range Filter(20,3.5) + EMA(200) 锚定主趋势方向，摒弃滞后追高，等待价格回踩触碰动态阶梯支撑/阻力带（BB-ATR / Range Filter ± 0.5 ATR）并收阳/收阴企稳后右侧入场，配 0.25%/ATR 动态风控定仓与 5.0 ATR 收盘吊灯追踪止盈。',
-    bestFor: '1h 黄金趋势中段回踩接力（6.5Y 收益 +90.1%，2020–2025 前6年 +71.9%，近期实盘 OOS +3.54% PF 2.19，与 Top 3 相关性仅 0.56）。',
-    caution: '极端单边逼空不回踩时可能踏空，属于「放弃追高、换取高盈亏比与低相关」的典型右侧回踩框架。',
+      '🚀 双通道全过 (DUAL_PASS) · S级总榜第 1 · 剥离「小科比7合1」冗余包装并完成 IS/OOS 防过拟合高原寻优的专业重构版：以 Range Filter(14,4.25) + EMA(150) 锚定主趋势方向，摒弃滞后追高，等待价格回踩触碰动态阶梯支撑/阻力带（BB-ATR / Range Filter ± 0.5 ATR）并收阳/收阴企稳后右侧入场，配 0.25%/ATR 动态风控定仓与 4.5 ATR 收盘吊灯追踪止盈。',
+    bestFor:
+      '1h 黄金全天候趋势中段回踩接力（2020–2026 连续 7/7 年全正收益，前6年 +107.5%，最大回撤仅 11.2%，收益回撤比 12.44x 全库第 1，21点邻域 100% DUAL_PASS，与 Top 3 组合等风险 ΔSharpe +0.063）。',
+    caution: '极端单边逼空不回踩时可能踏空，属于「放弃追高、换取高盈亏比与低回撤」的典型右侧回踩框架。',
     eaFile: 'AuLab_RangeFilterPullback_XAU_1h.mq5',
-    benchmark: '🚀 DUAL_PASS · 6.5Y 1h +90.1% (dd 15.5%, 夏普 0.84, RM 5.81x, PF 1.36) · OOS +3.54% (PF 2.19)',
+    benchmark: '🚀 S级总榜#1 · DUAL_PASS · 6.5Y 1h +139.8% (dd 11.2%, 夏普 1.14, RM 12.44x, PF 1.50, 7/7年全正) · OOS +1.45% (PF 1.28)',
+  },
+  builtin_weekly_twap_retest: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 零参数寻优天然裸跑 · 取材自 TradingView 开源周度锚定价值思想并针对无成交量现货/OTC 黄金做纯 OHLC 时间加权均价（Weekly TWAP）改造：按交易日 ISO 自然周重置累计典型价均值，当本周 TWAP 相对上周最终 TWAP 抬升（或下移）且价格回踩触碰本周 TWAP 后收于其上方（或下方）企稳，右侧入场并配 0.25%/ATR 动态定仓与 5.0 ATR 收盘吊灯追踪止盈。',
+    bestFor:
+      '1h 黄金跨周机构价值区回踩趋势（核心默认参数零寻优即过 Alpha Gate，与 Top 3 动量策略最大相关性仅 0.582，等风险加入组合带来 ΔSharpe +0.048；12 起点检验 12/12 全正）。',
+    caution: '依赖准确的交易日/自然周边界切换（默认按纽约 17:00 切交易日）；在跨周窄幅横盘区间内周度 TWAP 与上周基准接近时会触发短暂来回试探。',
+    eaFile: 'AuLab_WeeklyTwap_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 零寻优默认参数 · 6.5Y 1h +103.6% (dd 18.6%, 夏普 1.02, RM 5.56x, PF 1.50, 6/7年正) · OOS +0.12% (PF 1.03)',
   },
 };
 

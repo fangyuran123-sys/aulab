@@ -1251,3 +1251,60 @@ def test_range_filter_pullback_strategy_sandbox_and_execution() -> None:
     )
     assert not any("Order Margin" in line for line in logs)
     assert len(res.trades) >= 1
+
+
+def test_weekly_twap_retest_strategy_sandbox_and_execution() -> None:
+    """Weekly TWAP Retest passes sandbox, works across instruments, and executes clean retest trades."""
+    from aulab.strategies.builtin import weekly_twap_retest
+
+    discovered = discover_builtin_strategies()
+    assert "builtin_weekly_twap_retest" in discovered
+
+    code = inspect.getsource(weekly_twap_retest)
+    loaded_cls = load_strategy_class(code)
+    assert loaded_cls.strategy_id == "builtin_weekly_twap_retest"
+
+    # Build 3 full trading weeks of 1h bars: Week 1 ~3200, Week 2 trending up ~3260 with mid-week dip retests.
+    base = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)  # Monday
+    rows = []
+    px = 3200.0
+    for i in range(420):
+        day_idx = i // 24
+        if day_idx < 5:
+            o, c = px, px + 0.2
+            lo, h = min(o, c) - 2.0, max(o, c) + 2.0
+        elif day_idx < 12:
+            if i % 16 == 8:
+                o, lo, c, h = px, px - 25.0, px + 5.0, px + 7.0
+            else:
+                o, c = px, px + 2.0
+                lo, h = min(o, c) - 2.5, max(o, c) + 2.5
+        else:
+            if i % 16 == 8:
+                o, h, c, lo = px, px + 25.0, px - 5.0, px - 7.0
+            else:
+                o, c = px, px - 2.5
+                lo, h = min(o, c) - 2.5, max(o, c) + 2.5
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": o,
+                "high": h,
+                "low": lo,
+                "close": c,
+                "volume": 0.0,  # Must work cleanly on zero-volume OTC feeds too
+            }
+        )
+        px = c
+
+    df = pd.DataFrame(rows)
+    res, _, logs = run_backtest_from_df(
+        df,
+        loaded_cls,
+        "XAU",
+        "1h",
+        INSTRUMENT_PRESETS["XAU"].default_cost,
+        close_on_end=True,
+    )
+    assert not any("Order Margin" in line for line in logs)
+    assert len(res.trades) >= 1
