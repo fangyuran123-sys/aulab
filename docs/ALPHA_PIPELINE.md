@@ -41,3 +41,7 @@ uv run python scripts/alpha_gate.py refresh-arena
 2. **正式入库**：将策略写入 `backend/aulab/strategies/builtin/<name>.py`（继承 `BaseGoldStrategy` 自动发现），并在 `frontend/src/views/StrategiesGuideView.tsx` 补齐百科卡片（写明入库通道标记）。
 3. **回归验收**：在 `backend/tests/test_engine_and_strategies.py` 补单测，跑通 `uv run ruff check`、`uv run pytest` 与 `npm run build`。
 4. **刷新榜单**：运行 `uv run python scripts/alpha_gate.py refresh-arena` 写入最新一策略一席打擂榜。
+
+## 四、进阶：多智能体持续策略挖掘 SOP
+
+关于如何通过多路并行 Codex 矿机持续从 TradingView、经典 CTA 与开源量化社区批量挖掘策略、执行四维二次验毒（参数高原 / 高摩擦 / 多起点 / S 级相关性）并一键交付 1:1 MT5 EA，请参阅 [STRATEGY_MINING_PLAYBOOK.md](STRATEGY_MINING_PLAYBOOK.md)。

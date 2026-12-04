@@ -182,3 +182,5 @@ cd frontend && npm run build
 - [产品需求文档（PRD）](docs/PRD.md)
 - [领域词汇表（GLOSSARY）](GLOSSARY.md)
 - [架构决策记录（ADR）](docs/adr/)
+- [双通道 Alpha Gate 策略孵化规范](docs/ALPHA_PIPELINE.md)
+- [多智能体开源策略持续挖掘 SOP](docs/STRATEGY_MINING_PLAYBOOK.md)
