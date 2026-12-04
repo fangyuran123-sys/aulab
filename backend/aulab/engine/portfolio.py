@@ -14,7 +14,13 @@ import numpy as np
 import pandas as pd
 
 from aulab.data.continuous import build_continuous_series
-from aulab.data.session import TIMEFRAME_MINUTES, ensure_utc, resample_bars
+from aulab.data.session import (
+    TIMEFRAME_MINUTES,
+    add_trading_day_column,
+    ensure_utc,
+    resample_bars,
+    validate_timeframe_order,
+)
 from aulab.db.market_pg import load_bars_df
 from aulab.domain import (
     CurrencyCode,
@@ -57,20 +63,46 @@ def _dedup_labels(raw_labels: list[str]) -> list[str]:
     return out
 
 
-def _curve_stats(series: pd.Series) -> tuple[float, float, float, float | None, float | None, float | None, float | None]:
+def _daily_series_by_session(series: pd.Series, instrument: InstrumentCode) -> pd.Series:
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(series.index, utc=True),
+            "val": series.to_numpy(dtype=float),
+        }
+    )
+    with_td = add_trading_day_column(df, instrument)
+    return with_td.groupby("trading_day", sort=True)["val"].last().dropna()
+
+
+def _daily_frame_by_session(frame: pd.DataFrame, instrument: InstrumentCode) -> pd.DataFrame:
+    ts_df = pd.DataFrame({"timestamp": pd.to_datetime(frame.index, utc=True)})
+    td = add_trading_day_column(ts_df, instrument)["trading_day"].to_numpy()
+    grouped = frame.copy()
+    grouped.index = pd.Index(td, name="trading_day")
+    return grouped.groupby(level=0, sort=True).last().dropna()
+
+
+def _curve_stats(
+    series: pd.Series,
+    instrument: InstrumentCode = "XAU",
+) -> tuple[float, float, float, float | None, float | None, float | None, float | None]:
     """Compute return, annualized return, max drawdown, sharpe, sortino, calmar, and volatility."""
     start_val = float(series.iloc[0])
     end_val = float(series.iloc[-1])
     total_ret = (end_val - start_val) / start_val if start_val > 0 else 0.0
 
     elapsed_days = max(1.0, (series.index[-1] - series.index[0]).total_seconds() / 86400.0)
-    ann_ret = ((1.0 + total_ret) ** (365.0 / elapsed_days) - 1.0) if total_ret > -1.0 else -1.0
+    if total_ret <= -1.0:
+        ann_ret = -1.0
+    else:
+        log_ann = math.log1p(total_ret) * (365.0 / elapsed_days)
+        ann_ret = math.expm1(min(log_ann, math.log(1001.0))) if log_ann > -20.0 else -1.0
 
     running_peak = series.cummax()
     dd_pct_series = ((running_peak - series) / running_peak.replace(0.0, np.nan)).fillna(0.0) * 100.0
     max_dd_pct = float(dd_pct_series.max())
 
-    daily_eq = series.resample("1D").last().dropna()
+    daily_eq = _daily_series_by_session(series, instrument)
     daily_rets = daily_eq.pct_change().dropna()
 
     sharpe: float | None = None
@@ -82,9 +114,9 @@ def _curve_stats(series: pd.Series) -> tuple[float, float, float, float | None, 
         if std_r > 1e-12:
             sharpe = round((mean_r / std_r) * math.sqrt(252.0), 4)
             vol_pct = round(std_r * math.sqrt(252.0) * 100.0, 2)
-        downside = daily_rets[daily_rets < 0]
-        if len(downside) >= 1:
-            d_std = float(np.sqrt(np.mean(np.square(downside))))
+        if (daily_rets < 0).any():
+            downside_sq = np.square(np.minimum(daily_rets.to_numpy(dtype=float), 0.0))
+            d_std = float(np.sqrt(np.mean(downside_sq)))
             if d_std > 1e-12:
                 sortino = round((mean_r / d_std) * math.sqrt(252.0), 4)
 
@@ -103,8 +135,9 @@ def _curve_stats(series: pd.Series) -> tuple[float, float, float, float | None, 
 def _downsample_indices(length: int, dd_idx: int, max_points: int = MAX_CURVE_POINTS) -> list[int]:
     if length <= max_points:
         return list(range(length))
-    step = max(1, (length - 1) // (max_points - 2))
-    indices = set(range(0, length, step))
+    # Reserve 1 slot for the exact max-drawdown trough if not already in the evenly spaced grid.
+    grid_count = max(2, max_points - 1)
+    indices = {int(i) for i in np.linspace(0, length - 1, grid_count, dtype=int)}
     indices.add(0)
     indices.add(length - 1)
     if 0 <= dd_idx < length:
@@ -115,6 +148,7 @@ def _downsample_indices(length: int, dd_idx: int, max_points: int = MAX_CURVE_PO
 def analyze_portfolio_legs(
     legs: list[PortfolioLegInput],
     base_capital: float = 10000.0,
+    instrument: InstrumentCode | None = None,
 ) -> PortfolioAnalysisResponse:
     """Align equity curves over their common overlap window and compute correlation & overlay."""
     if len(legs) < 2:
@@ -126,6 +160,7 @@ def analyze_portfolio_legs(
             f"Cannot mix currencies in a single portfolio ({', '.join(sorted(currencies))})"
         )
     currency = legs[0].currency
+    session_inst: InstrumentCode = instrument or ("AU" if currency == "CNY" else "XAU")
 
     total_weight = sum(leg.weight for leg in legs)
     if total_weight <= 0:
@@ -175,12 +210,14 @@ def analyze_portfolio_legs(
         portfolio_norm = portfolio_norm + norm_df[label] * w
     portfolio_equity = portfolio_norm * base_capital
 
-    p_ret, p_ann, p_dd, p_sharpe, p_sortino, p_calmar, p_vol = _curve_stats(portfolio_equity)
+    p_ret, p_ann, p_dd, p_sharpe, p_sortino, p_calmar, p_vol = _curve_stats(
+        portfolio_equity, session_inst
+    )
 
     leg_summaries: list[PortfolioLegSummary] = []
     for label, leg, w in zip(labels, legs, norm_weights, strict=True):
         leg_eq = norm_df[label] * base_capital
-        l_ret, l_ann, l_dd, l_sharpe, _, l_calmar, l_vol = _curve_stats(leg_eq)
+        l_ret, l_ann, l_dd, l_sharpe, _, l_calmar, l_vol = _curve_stats(leg_eq, session_inst)
         leg_summaries.append(
             PortfolioLegSummary(
                 label=label,
@@ -202,24 +239,28 @@ def analyze_portfolio_legs(
     weighted_avg_dd = sum(ls.max_drawdown_pct * w for ls, w in zip(leg_summaries, norm_weights, strict=True))
     dd_reduction = round(weighted_avg_dd - p_dd, 4)
 
-    # Daily return Pearson correlation matrix
-    daily_norm = norm_df.resample("1D").last().dropna()
+    # Trading-session daily return Pearson correlation matrix
+    daily_norm = _daily_frame_by_session(norm_df, session_inst)
     daily_rets = daily_norm.pct_change().dropna()
     corr_days = len(daily_rets)
     if corr_days >= 2:
-        corr_raw = daily_rets.corr().fillna(0.0)
+        corr_raw = daily_rets.corr()
         corr_matrix: list[list[float]] = []
         off_diag: list[float] = []
         for i, li in enumerate(labels):
             row_vals: list[float] = []
             for j, lj in enumerate(labels):
-                val = 1.0 if i == j else float(corr_raw.loc[li, lj])
-                if not math.isfinite(val):
+                if i == j:
+                    row_vals.append(1.0)
+                    continue
+                raw_val = float(corr_raw.loc[li, lj])
+                if math.isfinite(raw_val):
+                    val = round(max(-1.0, min(1.0, raw_val)), 4)
+                    if i < j:
+                        off_diag.append(val)
+                else:
                     val = 0.0
-                val = round(max(-1.0, min(1.0, val)), 4)
                 row_vals.append(val)
-                if i < j:
-                    off_diag.append(val)
             corr_matrix.append(row_vals)
         avg_corr = round(sum(off_diag) / len(off_diag), 4) if off_diag else None
     else:
@@ -353,7 +394,15 @@ def run_portfolio_simulation_job(job: dict[str, Any]) -> dict[str, Any]:
     tf_frames: dict[str, pd.DataFrame] = {}
     tf_starts: dict[str, datetime | None] = {}
     for tf in resolved_tfs:
+        validate_timeframe_order(mapping.source_timeframe, tf)
         tf_df = base_df if tf == mapping.source_timeframe else resample_bars(base_df, instrument, tf)
+        if warmup_bars > 0:
+            ts_series = pd.to_datetime(tf_df["timestamp"], utc=True)
+            pre_mask = ts_series < pd.Timestamp(start_time)
+            pre_indices = tf_df.index[pre_mask]
+            if len(pre_indices) > warmup_bars:
+                cutoff_pos = int(pre_indices[-warmup_bars])
+                tf_df = tf_df.loc[cutoff_pos:].reset_index(drop=True)
         tf_frames[tf] = tf_df
         has_warmup = (
             warmup_bars > 0
@@ -399,5 +448,5 @@ def run_portfolio_simulation_job(job: dict[str, Any]) -> dict[str, Any]:
             )
         )
 
-    analysis = analyze_portfolio_legs(leg_inputs, base_capital=base_capital)
+    analysis = analyze_portfolio_legs(leg_inputs, base_capital=base_capital, instrument=instrument)
     return {"portfolio": analysis.model_dump(mode="json")}

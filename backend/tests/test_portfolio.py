@@ -236,3 +236,23 @@ def test_portfolio_simulate_and_analyze_api_routes(tmp_path: Path, monkeypatch: 
         assert ana_data["correlation_labels"] == ["DualMA", "Intraday"]
         assert abs(ana_data["legs"][0]["normalized_weight"] - 2 / 3) < 1e-4
         assert abs(ana_data["legs"][1]["normalized_weight"] - 1 / 3) < 1e-4
+
+
+def test_portfolio_downsample_strictly_respects_max_points_and_sortino() -> None:
+    from aulab.engine.portfolio import _curve_stats, _downsample_indices
+
+    idx = _downsample_indices(length=1998, dd_idx=777, max_points=1000)
+    assert len(idx) <= 1000
+    assert 0 in idx and 1997 in idx and 777 in idx
+
+    base = datetime(2026, 6, 1, 14, 0, tzinfo=UTC)
+    eq = 10_000.0
+    vals = [eq]
+    times = [base]
+    for d in range(1, 21):
+        eq *= 0.995 if d == 10 else 1.01
+        vals.append(eq)
+        times.append(base + timedelta(days=d))
+    series = pd.Series(vals, index=pd.DatetimeIndex(times))
+    _, _, _, _, sortino, _, _ = _curve_stats(series, "XAU")
+    assert sortino is not None and sortino > 100.0

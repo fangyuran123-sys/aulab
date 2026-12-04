@@ -30,6 +30,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from aulab.config import get_settings  # noqa: E402
+from aulab.data.session import add_trading_day_column  # noqa: E402
 from aulab.db import state as st  # noqa: E402
 from aulab.domain import DataSourceMapping, TradingCostModel  # noqa: E402
 from aulab.engine.arena import build_arena_candidates, run_arena_job  # noqa: E402
@@ -156,39 +157,61 @@ def _load_market_frames() -> tuple[pd.DataFrame, pd.DataFrame, datetime]:
         duka_dsn = ds["dsn"]
 
     eng_d = create_engine(duka_dsn, future=True)
-    with eng_d.connect() as conn:
-        df_6y = pd.read_sql(
-            text(
-                "SELECT ts AS timestamp, open, high, low, close, bid_volume AS volume "
-                "FROM public.dukascopy_xauusd_1h "
-                "WHERE symbol = 'XAUUSD' AND ts >= '2019-12-01' AND ts <= '2026-06-30 23:59:59+00' "
-                "ORDER BY ts ASC"
-            ),
-            conn,
-        )
+    try:
+        with eng_d.connect() as conn:
+            conn.execute(text("SET TRANSACTION READ ONLY"))
+            df_6y = pd.read_sql(
+                text(
+                    "SELECT ts AS timestamp, open, high, low, close, bid_volume AS volume "
+                    "FROM public.dukascopy_xauusd_1h "
+                    "WHERE symbol = 'XAUUSD' AND ts >= '2019-12-01' AND ts <= '2026-06-30 23:59:59+00' "
+                    "ORDER BY ts ASC"
+                ),
+                conn,
+            )
+    finally:
+        eng_d.dispose()
     df_6y["timestamp"] = pd.to_datetime(df_6y["timestamp"], utc=True)
 
     eng_live = create_engine(settings.market_pg_dsn, future=True)
-    with eng_live.connect() as conn:
-        df_oos = pd.read_sql(
-            text(
-                "SELECT data_timestamp AS timestamp, open_price AS open, high_price AS high, "
-                "low_price AS low, close_price AS close, volume "
-                "FROM public.market_bars_1h "
-                "WHERE vt_symbol = 'XAUUSD.OTC' ORDER BY data_timestamp ASC"
-            ),
-            conn,
-        )
+    try:
+        with eng_live.connect() as conn:
+            conn.execute(text("SET TRANSACTION READ ONLY"))
+            df_oos = pd.read_sql(
+                text(
+                    "SELECT data_timestamp AS timestamp, open_price AS open, high_price AS high, "
+                    "low_price AS low, close_price AS close, volume "
+                    "FROM public.market_bars_1h "
+                    "WHERE vt_symbol = 'XAUUSD.OTC' ORDER BY data_timestamp ASC"
+                ),
+                conn,
+            )
+    finally:
+        eng_live.dispose()
     df_oos["timestamp"] = pd.to_datetime(df_oos["timestamp"], utc=True)
+    if df_oos.empty:
+        raise ValueError("No OOS rows found in public.market_bars_1h for XAUUSD.OTC")
     oos_warmup_idx = min(100, max(0, len(df_oos) - 1))
     oos_start = df_oos["timestamp"].iloc[oos_warmup_idx].to_pydatetime()
     return df_6y, df_oos, oos_start
 
 
+def _effective_profit_factor(metrics: Any) -> float:
+    """Return numeric PF; treat 100%-win-rate (zero-loss) positive runs as 999.0 instead of 0."""
+    if metrics.profit_factor is not None:
+        return float(metrics.profit_factor)
+    if int(metrics.total_trades) > 0 and float(metrics.total_return_pct) > 0.0:
+        return 999.0
+    return 0.0
+
+
 def _daily_returns_from_result(res: Any) -> pd.Series:
-    eq_df = pd.DataFrame([{"t": p.timestamp, "eq": p.equity} for p in res.equity_curve])
-    eq_df["t"] = pd.to_datetime(eq_df["t"], utc=True)
-    d_eq = eq_df.set_index("t")["eq"].resample("1D").last().dropna()
+    eq_df = pd.DataFrame([{"timestamp": p.timestamp, "eq": p.equity} for p in res.equity_curve])
+    if eq_df.empty:
+        return pd.Series(dtype=float)
+    eq_df["timestamp"] = pd.to_datetime(eq_df["timestamp"], utc=True)
+    eq_df = add_trading_day_column(eq_df, "XAU")
+    d_eq = eq_df.groupby("trading_day", sort=True)["eq"].last().dropna()
     return d_eq.pct_change().dropna()
 
 
@@ -323,7 +346,7 @@ def evaluate_candidate(
     ret6 = float(m6.total_return_pct)
     mdd6 = float(m6.max_drawdown_pct)
     rm6 = ret6 / mdd6 if mdd6 > 1e-9 else 0.0
-    pf6 = float(m6.profit_factor or 0.0)
+    pf6 = _effective_profit_factor(m6)
     tr6 = int(m6.total_trades)
 
     # Shared structural Gate: Trade count
@@ -351,7 +374,7 @@ def evaluate_candidate(
 
     # Shared structural Gate: Recent live OOS verification
     oos_ret = float(mo.total_return_pct)
-    oos_pf = float(mo.profit_factor or 0.0)
+    oos_pf = _effective_profit_factor(mo)
     oos_tr = int(mo.total_trades)
     gate_oos = oos_tr > 0 and oos_pf >= th.min_oos_pf and oos_ret >= 0.0
     if not gate_oos:

@@ -1026,3 +1026,87 @@ def test_fourteen_new_gold_alpha_strategies_discover_load_and_trade() -> None:
         )
         assert len(events) >= 1, f"{sid} emitted no signals"
         assert len(res.trades) >= 1, f"{sid} produced no trades"
+
+
+def test_dynamic_margin_rate_does_not_distort_open_bar_equity_or_drawdown() -> None:
+    """In margin_mode='rate', open-bar equity must equal initial_capital + exact mark-to-market PnL."""
+
+    class LongOnceStrategy(BaseGoldStrategy):
+        def on_bar(self) -> None:
+            bar_idx = len(self.data)
+            if bar_idx == 1:
+                self.open_long(size=1)
+            elif bar_idx == 3:
+                self.close_position("exit")
+
+    class ShortOnceStrategy(BaseGoldStrategy):
+        def on_bar(self) -> None:
+            bar_idx = len(self.data)
+            if bar_idx == 1:
+                self.open_short(size=1)
+            elif bar_idx == 3:
+                self.close_position("exit")
+
+    base = datetime(2026, 6, 1, 1, 0, tzinfo=UTC)
+    prices = [2000.0, 2000.0, 2200.0, 2200.0, 2200.0]
+    bars = pd.DataFrame(
+        [
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": p,
+                "high": p,
+                "low": p,
+                "close": p,
+                "volume": 100.0,
+            }
+            for i, p in enumerate(prices)
+        ]
+    )
+    cost = TradingCostModel(
+        initial_capital=100_000.0,
+        contract_size=100.0,
+        margin_mode="rate",
+        margin_rate=0.10,
+        commission_mode="per_lot",
+        commission_value=0.0,
+        slippage_mode="bps",
+        slippage_value=0.0,
+    )
+
+    long_res, _, _ = run_backtest_from_df(bars, LongOnceStrategy, "GC", "1h", cost)
+    # Bar 0: 100k, Bar 1 (filled @2000): 100k, Bar 2 (close 2200): 120k (NOT 122k!), Bar 3..4: 120k
+    assert [pt.equity for pt in long_res.equity_curve] == [100000.0, 100000.0, 120000.0, 120000.0, 120000.0]
+    assert long_res.metrics.max_drawdown_abs == 0.0
+    assert long_res.metrics.final_equity == 120000.0
+
+    short_res, _, _ = run_backtest_from_df(bars, ShortOnceStrategy, "GC", "1h", cost)
+    # Bar 2 (close 2200): 80k (NOT 82k!), Bar 3..4: 80k
+    assert [pt.equity for pt in short_res.equity_curve] == [100000.0, 100000.0, 80000.0, 80000.0, 80000.0]
+    assert short_res.metrics.max_drawdown_abs == 20000.0
+    assert short_res.metrics.final_equity == 80000.0
+
+
+def test_sortino_uses_total_days_denominator_and_cagr_is_bounded() -> None:
+    from aulab.engine.runner import _compute_metrics
+
+    cost = INSTRUMENT_PRESETS["XAU"].default_cost
+    base = datetime(2026, 6, 1, 14, 0, tzinfo=UTC)
+    # 19 positive days (+1%/day) and 1 negative day (-0.5%) -> total N=20 daily returns.
+    eq = 100_000.0
+    points = []
+    for d in range(20):
+        ret = -0.005 if d == 10 else 0.01
+        eq *= 1.0 + ret
+        points.append((base + timedelta(days=d), eq, eq))
+
+    metrics, _ = _compute_metrics(points, [], [], cost, "XAU", "1d")
+    assert metrics.sortino_ratio is not None
+    # With N=20, target downside dev = sqrt((0.005^2) / 20) ~= 0.001118 -> Sortino >> 50.
+    # The old buggy formula divided by len(downside)=1 -> d_std = 0.005 -> Sortino ~= 29.
+    assert metrics.sortino_ratio > 100.0
+
+    # 1-day +50% run must not overflow annualized_return_pct.
+    short_pts = [(base, 100_000.0, 100_000.0), (base + timedelta(hours=4), 150_000.0, 150_000.0)]
+    short_m, _ = _compute_metrics(short_pts, [], [], cost, "XAU", "1h")
+    assert np.isfinite(short_m.annualized_return_pct)
+    assert short_m.annualized_return_pct <= 100_000.0

@@ -11,6 +11,7 @@ import backtrader as bt
 import numpy as np
 import pandas as pd
 
+from aulab.data.session import add_trading_day_column
 from aulab.domain import (
     INSTRUMENT_PRESETS,
     BacktestResult,
@@ -118,6 +119,18 @@ class GoldCommInfo(bt.CommInfoBase):
             return float(self.p.fixed_margin)
         return float(price) * float(self.p.mult) * float(self.p.margin_rate)
 
+    def getvalue(self, position: bt.Position, price: float) -> float:
+        """Return locked margin at entry price so Backtrader equity stays exact.
+
+        Backtrader marks futures PnL directly into broker cash on every bar via
+        `cashadjust()` and releases `abs(size) * get_margin(position.price)` on
+        close. Using `position.price` here (paired with `shortcash=False`) prevents
+        dynamic `rate`-mode margin changes from distorting equity and drawdown.
+        """
+        if not position.size:
+            return 0.0
+        return abs(float(position.size)) * self.get_margin(float(position.price))
+
     def _getcommission(self, size: float, price: float, pseudoexec: bool) -> float:
         if self.p.commission_mode == "per_lot":
             return abs(float(size)) * float(self.p.commission_value)
@@ -184,18 +197,31 @@ def _compute_metrics(
 
     first_ts, last_ts = equity_points[0][0], equity_points[-1][0]
     elapsed_days = max(1.0, (last_ts - first_ts).total_seconds() / 86400.0)
-    if total_ret > -1.0:
-        ann_ret = ((1.0 + total_ret) ** (365.0 / elapsed_days)) - 1.0
-    else:
+    if total_ret <= -1.0:
         ann_ret = -1.0
+    else:
+        # Cap log-annualized return at 1000x (100,000%/yr) to prevent overflow on 1-day runs.
+        log_ann = math.log1p(total_ret) * (365.0 / elapsed_days)
+        ann_ret = math.expm1(min(log_ann, math.log(1001.0))) if log_ann > -20.0 else -1.0
 
-    # Daily-resampled equity returns for Sharpe / Sortino
-    eq_series = pd.Series(
-        [pt[1] for pt in equity_points],
-        index=pd.DatetimeIndex([pt[0] for pt in equity_points]),
+    # Trading-session daily equity returns for Sharpe / Sortino (never UTC midnight).
+    eq_df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime([pt[0] for pt in equity_points], utc=True),
+            "equity": [float(pt[1]) for pt in equity_points],
+        }
     )
-    daily_eq = eq_series.resample("1D").last().dropna()
-    daily_rets = daily_eq.pct_change().dropna()
+    eq_with_td = add_trading_day_column(eq_df, instrument)
+    daily_eq = eq_with_td.groupby("trading_day", sort=True)["equity"].last().dropna()
+    if len(daily_eq) >= 2 and initial_capital > 0:
+        first_day_ret = (float(daily_eq.iloc[0]) - initial_capital) / initial_capital
+        subsequent_rets = daily_eq.pct_change().dropna()
+        daily_rets = pd.concat(
+            [pd.Series([first_day_ret], dtype=float), subsequent_rets.reset_index(drop=True)],
+            ignore_index=True,
+        )
+    else:
+        daily_rets = daily_eq.pct_change().dropna()
 
     sharpe: float | None = None
     sortino: float | None = None
@@ -204,9 +230,10 @@ def _compute_metrics(
         mean = float(daily_rets.mean())
         if std > 1e-12:
             sharpe = round((mean / std) * math.sqrt(252.0), 4)
-        downside = daily_rets[daily_rets < 0]
-        if len(downside) >= 1:
-            d_std = float(np.sqrt(np.mean(np.square(downside))))
+        # Target downside deviation (MAR=0) divides by total observations N, not len(downside).
+        if (daily_rets < 0).any():
+            downside_sq = np.square(np.minimum(daily_rets.to_numpy(dtype=float), 0.0))
+            d_std = float(np.sqrt(np.mean(downside_sq)))
             if d_std > 1e-12:
                 sortino = round((mean / d_std) * math.sqrt(252.0), 4)
 
@@ -270,6 +297,8 @@ def run_backtest_from_df(
 
     cerebro = bt.Cerebro(stdstats=False)
     cerebro.broker.setcash(cost.initial_capital)
+    # Use `GoldCommInfo.getvalue(position, price)` so dynamic margin never distorts open-bar equity.
+    cerebro.broker.set_shortcash(False)
     # Next-Bar Open execution (no cheat-on-open / cheat-on-close look-ahead).
     cerebro.broker.set_coc(False)
     cerebro.broker.set_coo(False)
