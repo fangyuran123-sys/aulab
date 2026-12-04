@@ -1308,3 +1308,85 @@ def test_weekly_twap_retest_strategy_sandbox_and_execution() -> None:
     )
     assert not any("Order Margin" in line for line in logs)
     assert len(res.trades) >= 1
+
+
+def test_tv_mining_cohort_12_builtin_strategies_sandbox_zero_volume_and_overlays() -> None:
+    """All 12 promoted TV-mining builtin strategies pass AST sandbox, zero-volume backtest, and LiveChart overlays."""
+    from aulab.engine.live_signal import build_live_chart_snapshot
+
+    expected_ids = (
+        "builtin_dorsey_rvi_donchian",
+        "builtin_atr_ratio_bulge",
+        "builtin_swingarm_fib_pullback",
+        "builtin_robust_mad_channel",
+        "builtin_chop_donchian",
+        "builtin_dorsey_mass_index",
+        "builtin_wavetrend_pullback",
+        "builtin_madrid_ribbon_pullback",
+        "builtin_demark_rei_retest",
+        "builtin_cci100_regime_hook",
+        "builtin_variance_ratio_donchian",
+        "builtin_runs_test_donchian",
+    )
+    discovered = discover_builtin_strategies()
+    for sid in expected_ids:
+        assert sid in discovered, f"Missing promoted builtin strategy {sid}"
+
+    # Deterministic 320-bar zero-volume dataset covering consolidation -> uptrend -> pullback -> downtrend.
+    base = datetime(2026, 2, 2, 0, 0, tzinfo=UTC)
+    rows = []
+    px = 3400.0
+    for i in range(320):
+        if i < 60:
+            delta = 1.2 if i % 2 == 0 else -1.1
+            spread = 3.0
+        elif i < 190:
+            delta = -6.0 if i % 15 == 10 else 4.2
+            spread = 11.0 if i % 15 == 10 else 4.5
+        else:
+            delta = 6.0 if i % 15 == 10 else -4.5
+            spread = 11.0 if i % 15 == 10 else 4.5
+        o = px
+        c = px + delta
+        rows.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": o,
+                "high": max(o, c) + spread,
+                "low": min(o, c) - spread,
+                "close": c,
+                "volume": 0.0,
+            }
+        )
+        px = c
+    df = pd.DataFrame(rows)
+
+    for sid in expected_ids:
+        cls = discovered[sid]
+        mod = inspect.getmodule(cls)
+        assert mod is not None
+        code = inspect.getsource(mod)
+        loaded_cls = load_strategy_class(code)
+        assert loaded_cls.strategy_id == sid
+
+        res, _, logs = run_backtest_from_df(
+            df,
+            loaded_cls,
+            "XAU",
+            "1h",
+            INSTRUMENT_PRESETS["XAU"].default_cost,
+            close_on_end=True,
+        )
+        assert not any("Order Margin" in line for line in logs), f"{sid} hit margin error"
+        assert res.metrics is not None
+
+        snap = build_live_chart_snapshot(
+            raw_df=df,
+            strategy_code=code,
+            instrument="XAU",
+            contract="XAUUSD.OTC",
+            timeframe="1h",
+            source_timeframe="1h",
+            now_utc=base + timedelta(hours=321),
+        )
+        assert len(snap.overlays) >= 1, f"{sid} produced no LiveChart overlays"

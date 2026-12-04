@@ -33,7 +33,7 @@
 1. **监控首页（`MonitorHomeView`）**：批量聚合全部 S/A/B 级策略与 15m/30m 侦察兵信号，输出加权多空共识、派系结构拆解、止损聚集区与盘中异动雷达。
 2. **实时看盘（`LiveChartView`）**：XAUUSD `1m / 5m / 15m / 30m / 1h` 实时 K 线、策略叠加指标线、收盘确认信号与盘中预备提示、0.04 手风险与止损试算、桌面弹窗/提示音，以及 **`StartLux-Decision 信号体检`**。
 3. **TG 信号推送（`TelegramAlertsView`）**：配置多策略/多周期独立监控，后台定时拉取新收盘信号推送至 Telegram，自动附带 `🤖 AI 复核`（AI 超时或不可用时静默降级，不阻塞正常报警）。
-4. **EA 下载中心（`EaCenterView`）**：在线预览与一键下载 **18 套 MT5 `.mq5` EA**（支持锁仓版 MagicNumber 隔离与净持仓版，自动注入 UTF-8 BOM 防 MetaEditor 乱码）及 3 套 Pine Script 指标源码。
+4. **EA 下载中心（`EaCenterView`）**：在线预览与一键下载 **30 套 MT5 `.mq5` EA**（支持锁仓版 MagicNumber 隔离与净持仓版，自动注入 UTF-8 BOM 防 MetaEditor 乱码）及 3 套 Pine Script 指标源码。
 5. **策略排行榜（`LeaderboardView`）**：`Arena` 一键同台评测全部内置 + 自定义策略，汇总历史回测与多起点表现并支持对比排序。
 6. **组合分析（`PortfolioView`）**：多策略交易日收益率相关性矩阵热力图、组合权重调节与合并净值/回撤曲线叠加分析，验证多策略互补降回撤效果。
 7. **策略介绍（`StrategiesGuideView`）**：内置策略原理解析、适用行情、风险提示、基准表现与配套 **MT5 EA（`.mq5`）源码下载**。
@@ -47,7 +47,7 @@
 - 提供三处侧边/副驾能力：**TG 推送信号 `AI 复核`**、**实时看盘按需 `信号体检`**（市场结构分类 / 可执行概率 / 1~5 分质量评估）、**参数寻优 `过拟合体检`**（过拟合概率 / 稳健评分 / 可实盘判定）。
 
 ### 4. MT5 实盘配套 EA（`ea/mt5/`）与 Pine Script（`ea/pine/`）
-- 内置 **18 套** MetaTrader 5 `.mq5` EA（与平台核心策略逻辑对齐，支持锁仓版唯一 `MagicNumber` 隔离与净持仓版、`OnInit` 即时状态 HUD 面板与结构线绘制）及 **3 套** TradingView Pine Script（`ea/pine/`），可在 **「EA 下载中心」** 或 `/api/ea/download/{filename}` 直接下载。
+- 内置 **30 套** MetaTrader 5 `.mq5` EA（与平台核心策略逻辑对齐，支持锁仓版唯一 `MagicNumber` 隔离与净持仓版、`OnInit` 即时状态 HUD 面板与结构线绘制）及 **3 套** TradingView Pine Script（`ea/pine/`），可在 **「EA 下载中心」** 或 `/api/ea/download/{filename}` 直接下载。
 
 ---
 
@@ -73,7 +73,7 @@ aulab/
 │   │   ├── db/                 # 只读 PG 适配 (market_pg.py) 与状态存储 (state.py)
 │   │   ├── data/               # Trading Session 重采样与主力连续拼接
 │   │   ├── sdk/strategy.py     # BaseGoldStrategy 公共基类与交易/风控/时段原语
-│   │   ├── strategies/builtin/ # 自动扫描发现的 40 个内置策略
+│   │   ├── strategies/builtin/ # 自动扫描发现的 52 个内置策略
 │   │   ├── engine/             # runner / sweep / worker / arena / portfolio / live_signal / monitor_board / telegram_notifier / decision_ai
 │   │   └── api/                # FastAPI REST 与 SSE 路由
 │   └── tests/                  # 确定性单元测试与集成测试（不依赖真实 PG）
@@ -117,7 +117,7 @@ make dev
 
 ---
 
-## 内置策略库（40 个，自动扫描注册）
+## 内置策略库（52 个，自动扫描注册）
 
 所有内置策略位于 `backend/aulab/strategies/builtin/`，均继承自 `aulab.sdk.BaseGoldStrategy`：
 

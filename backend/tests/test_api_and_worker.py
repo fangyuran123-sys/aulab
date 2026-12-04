@@ -258,6 +258,38 @@ def test_all_shipped_mt5_eas_have_no_undefined_position_helper() -> None:
             assert "bool IsOwnPosition(" in src, f"{path.name} calls undefined IsOwnPosition()"
 
 
+def test_promoted_12_mt5_eas_catalog_and_download_variants(tmp_path: Path) -> None:
+    settings = Settings(use_sqlite_state=True, sqlite_path=str(tmp_path / "ea12.db"))
+    expected = {
+        "AuLab_DorseyRvi_XAU_1h.mq5": 202619,
+        "AuLab_AtrRatioBulge_XAU_1h.mq5": 202620,
+        "AuLab_SwingArmFib_XAU_1h.mq5": 202621,
+        "AuLab_RobustMad_XAU_1h.mq5": 202622,
+        "AuLab_ChopDonchian_XAU_1h.mq5": 202623,
+        "AuLab_DorseyMassIndex_XAU_1h.mq5": 202624,
+        "AuLab_WaveTrend_XAU_1h.mq5": 202625,
+        "AuLab_MadridRibbon_XAU_1h.mq5": 202626,
+        "AuLab_DeMarkRei_XAU_1h.mq5": 202627,
+        "AuLab_Cci100Hook_XAU_1h.mq5": 202628,
+        "AuLab_VarianceRatio_XAU_1h.mq5": 202629,
+        "AuLab_RunsTest_XAU_1h.mq5": 202630,
+    }
+    with TestClient(create_app(settings)) as client:
+        for fname, magic in expected.items():
+            pv = client.get(f"/api/ea/preview/{fname}?mode=hedging")
+            assert pv.status_code == 200, f"Preview failed for {fname}: {pv.text}"
+            assert pv.json()["magic"] == magic
+            assert "CalcOrderLots" in pv.json()["source"]
+
+            hedge_resp = client.get(f"/api/ea/download/{fname}?mode=hedging")
+            assert hedge_resp.status_code == 200
+            assert f"InpMagicNumber           = {magic};" in hedge_resp.text
+
+            net_resp = client.get(f"/api/ea/download/{fname}?mode=netting")
+            assert net_resp.status_code == 200
+            assert "InpMagicNumber           = 0;" in net_resp.text
+
+
 def test_datasource_dsn_masking_and_startup_recovery(tmp_path: Path) -> None:
     from datetime import UTC, datetime
 

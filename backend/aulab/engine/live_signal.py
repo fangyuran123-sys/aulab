@@ -732,6 +732,143 @@ def _extract_overlays_and_hints(
                 elif cur_t < pw and h_now >= prev_t > c_now and c_now < o_now:
                     forming_hint = "盘中反抽本周 TWAP 并收阴受阻，等待收盘确认做空"
 
+    elif strategy_id in (
+        "builtin_dorsey_rvi_donchian",
+        "builtin_chop_donchian",
+        "builtin_variance_ratio_donchian",
+        "builtin_runs_test_donchian",
+    ):
+        sl_mult = float(params.get("trail_atr", 5.0))
+        hi20 = ordered["high"].astype(float).rolling(20).max().shift(1)
+        lo20 = ordered["low"].astype(float).rolling(20).min().shift(1)
+        overlays.extend(
+            [
+                LiveOverlaySeries(
+                    name="Donchian20上轨",
+                    color="#16a34a",
+                    line_style="dashed",
+                    points=_series_to_points(ts_unix, hi20, min_time),
+                ),
+                LiveOverlaySeries(
+                    name="Donchian20下轨",
+                    color="#dc2626",
+                    line_style="dashed",
+                    points=_series_to_points(ts_unix, lo20, min_time),
+                ),
+            ]
+        )
+        up_v = float(hi20.iloc[-1]) if pd.notna(hi20.iloc[-1]) else None
+        lo_v = float(lo20.iloc[-1]) if pd.notna(lo20.iloc[-1]) else None
+        if up_v is not None and lo_v is not None:
+            hints.append(f"前20根通道: [{lo_v:.2f} ~ {up_v:.2f}]")
+            if is_forming_bar and last_px > up_v:
+                forming_hint = f"盘中突破前20根高点 {up_v:.2f}，等待门控与收盘确认做多"
+            elif is_forming_bar and last_px < lo_v:
+                forming_hint = f"盘中跌破前20根低点 {lo_v:.2f}，等待门控与收盘确认做空"
+
+    elif strategy_id in ("builtin_atr_ratio_bulge", "builtin_dorsey_mass_index"):
+        sl_mult = float(params.get("trail_atr", 5.0))
+        sma20 = close.rolling(20).mean()
+        ema9 = close.ewm(span=9, adjust=False).mean()
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="SMA(20)中轴", color="#f59e0b", points=_series_to_points(ts_unix, sma20, min_time)),
+                LiveOverlaySeries(name="EMA(9)方向线", color="#3b82f6", line_style="dashed", points=_series_to_points(ts_unix, ema9, min_time)),
+            ]
+        )
+        if pd.notna(sma20.iloc[-1]):
+            hints.append(f"方向中轴 SMA(20): {float(sma20.iloc[-1]):.2f} | EMA(9): {float(ema9.iloc[-1]):.2f}")
+
+    elif strategy_id == "builtin_swingarm_fib_pullback":
+        sl_mult = float(params.get("trail_atr", 5.0))
+        atr28 = _wilder_atr(ordered, 28)
+        n_bars = len(ordered)
+        c_arr = close.to_numpy(dtype=float)
+        h_arr = ordered["high"].astype(float).to_numpy()
+        l_arr = ordered["low"].astype(float).to_numpy()
+        a28_arr = atr28.to_numpy(dtype=float)
+        arm_arr = np.full(n_bars, np.nan)
+        fib_arr = np.full(n_bars, np.nan)
+        reg_arr = np.zeros(n_bars, dtype=int)
+        side, cur_arm, cur_ext = 0, np.nan, np.nan
+        for idx in range(n_bars):
+            d28 = a28_arr[idx] * 5.0 if np.isfinite(a28_arr[idx]) else np.nan
+            if not np.isfinite(d28):
+                continue
+            if side == 0:
+                side, cur_arm, cur_ext = 1, c_arr[idx] - d28, h_arr[idx]
+            else:
+                new_side = side if side * (c_arr[idx] - cur_arm) >= 0 else -side
+                cand_arm = c_arr[idx] - new_side * d28
+                cand_ext = h_arr[idx] if new_side > 0 else l_arr[idx]
+                if new_side == side:
+                    if new_side > 0:
+                        cand_arm = max(cand_arm, cur_arm)
+                        cand_ext = max(cand_ext, cur_ext)
+                    else:
+                        cand_arm = min(cand_arm, cur_arm)
+                        cand_ext = min(cand_ext, cur_ext)
+                side, cur_arm, cur_ext = new_side, cand_arm, cand_ext
+            arm_arr[idx] = cur_arm
+            fib_arr[idx] = cur_arm + 0.618 * (cur_ext - cur_arm)
+            reg_arr[idx] = side
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="SwingArm(28×5)", color="#a855f7", points=_series_to_points(ts_unix, pd.Series(arm_arr, index=ordered.index), min_time)),
+                LiveOverlaySeries(name="61.8%回踩带", color="#3b82f6", line_style="dashed", points=_series_to_points(ts_unix, pd.Series(fib_arr, index=ordered.index), min_time)),
+            ]
+        )
+        if np.isfinite(arm_arr[-1]) and np.isfinite(fib_arr[-1]):
+            bias_txt = "多头波段" if reg_arr[-1] > 0 else "空头波段"
+            hints.append(f"SwingArm: {float(arm_arr[-1]):.2f} | 61.8%回踩位: {float(fib_arr[-1]):.2f} ({bias_txt})")
+
+    elif strategy_id == "builtin_robust_mad_channel":
+        sl_mult = float(params.get("trail_atr", 5.0))
+        med = close.rolling(30).median()
+        mad = close.rolling(30).apply(lambda x: float(np.median(np.abs(x - np.median(x)))), raw=True)
+        upper = med + 2.0 * 1.4826 * mad
+        lower = med - 2.0 * 1.4826 * mad
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="MAD上轨(+2σ)", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, upper, min_time)),
+                LiveOverlaySeries(name="Median(30)", color="#f59e0b", points=_series_to_points(ts_unix, med, min_time)),
+                LiveOverlaySeries(name="MAD下轨(-2σ)", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, lower, min_time)),
+            ]
+        )
+        if pd.notna(upper.iloc[-1]) and pd.notna(lower.iloc[-1]):
+            hints.append(f"稳健MAD通道: [{float(lower.iloc[-1]):.2f} ~ {float(med.iloc[-1]):.2f} ~ {float(upper.iloc[-1]):.2f}]")
+
+    elif strategy_id == "builtin_wavetrend_pullback":
+        sl_mult = float(params.get("trail_atr", 5.0))
+        ema200 = close.ewm(span=200, adjust=False).mean()
+        overlays.append(
+            LiveOverlaySeries(name="EMA(200)宏观线", color="#a855f7", line_style="dashed", points=_series_to_points(ts_unix, ema200, min_time))
+        )
+        hints.append(f"宏观方向 EMA(200): {float(ema200.iloc[-1]):.2f}")
+
+    elif strategy_id == "builtin_madrid_ribbon_pullback":
+        sl_mult = float(params.get("trail_atr", 5.0))
+        ema20 = close.ewm(span=20, adjust=False).mean()
+        ema30 = close.ewm(span=30, adjust=False).mean()
+        ema100 = close.ewm(span=100, adjust=False).mean()
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="EMA(20)收回线", color="#3b82f6", points=_series_to_points(ts_unix, ema20, min_time)),
+                LiveOverlaySeries(name="EMA(30)回踩线", color="#f59e0b", line_style="dashed", points=_series_to_points(ts_unix, ema30, min_time)),
+                LiveOverlaySeries(name="EMA(100)慢线", color="#a855f7", line_style="dashed", points=_series_to_points(ts_unix, ema100, min_time)),
+            ]
+        )
+        hints.append(f"Madrid 丝带: EMA20={float(ema20.iloc[-1]):.2f} / EMA30={float(ema30.iloc[-1]):.2f} / EMA100={float(ema100.iloc[-1]):.2f}")
+
+    elif strategy_id in ("builtin_demark_rei_retest", "builtin_cci100_regime_hook"):
+        sl_mult = float(params.get("trail_atr", 5.0))
+        sma20 = close.rolling(20).mean()
+        overlays.append(
+            LiveOverlaySeries(name="SMA(20)参考中轴", color="#f59e0b", line_style="dashed", points=_series_to_points(ts_unix, sma20, min_time))
+        )
+        if pd.notna(sma20.iloc[-1]):
+            hints.append(f"参考中轴 SMA(20): {float(sma20.iloc[-1]):.2f}")
+
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])
         ema_macro = close.ewm(span=macro_p, adjust=False).mean()

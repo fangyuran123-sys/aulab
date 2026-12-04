@@ -570,6 +570,102 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
     eaFile: 'AuLab_WeeklyTwap_XAU_1h.mq5',
     benchmark: '🚀 DUAL_PASS · 零寻优默认参数 · 6.5Y 1h +103.6% (dd 18.6%, 夏普 1.02, RM 5.56x, PF 1.50, 6/7年正) · OOS +0.12% (PF 1.03)',
   },
+  builtin_dorsey_rvi_donchian: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 零参数寻优 · Donald Dorsey 相对波动率指数 RVI(10,14) 门控 20 根 Donchian 突破：用上涨/下跌 K 线的 10 根标准差经 14 根 Wilder 平滑判断波动率扩张方向（RVI > 60 确认向上扩张做多，RVI < 40 确认向下扩张做空），零均线、零成交量依赖，配 0.25%/ATR 定仓与 5.0 ATR 吊灯止盈。',
+    bestFor: '1h 黄金高质量趋势突破核心引擎（6.5Y 夏普 1.008、收益回撤比 8.24x、最大回撤仅 13.87%，双倍摩擦下双源依然大幅盈利）。',
+    caution: '与同属右侧趋势框架的 Range Filter 有一定波段重叠（6.5Y 相关 0.75），组合配置时建议与低相关鼓包/状态派搭配。',
+    eaFile: 'AuLab_DorseyRvi_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 零寻优 · 6.5Y 1h +114.3% (dd 13.9%, 夏普 1.01, RM 8.24x, PF 1.43, 6/7年正) · OOS +1.49% (PF 1.31)',
+  },
+  builtin_atr_ratio_bulge: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 超低相关狙击型波动鼓包：监测短长周期波动率比 ATR(9)/ATR(36) 冲破 1.35 后首次回落至 1.20 以下的波动收敛节点，结合收盘价相对 SMA(20) 位置与 EMA(9) 斜率确认主方向入场，配 0.25%/ATR 定仓与 5.0 ATR 吊灯追踪。',
+    bestFor: '1h 黄金 S 级组合正交增益王（与 Top 5 S 级全线相关 < 0.50，6.5Y 最大回撤仅 9.76%，历史与实盘双源显著拉高 Top 5 组合夏普 +0.043 / +0.266）。',
+    caution: '属于低频狙击策略（年均约 26 笔），在单边无波动鼓包的慢牛阶段会较长时间空仓等待。',
+    eaFile: 'AuLab_AtrRatioBulge_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 零寻优 · 6.5Y 1h +47.5% (dd 9.8%, 夏普 0.93, RM 4.87x, PF 1.68, 6/7年正) · OOS +1.98% (PF 7.80)',
+  },
+  builtin_swingarm_fib_pullback: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · TradingView 经典 BlackFlag SwingArm ATR(28)×5 宽幅单向棘轮确立主趋势并追踪波段极值，摒弃追高突破，等待价格回踩触碰 SwingArm 与极值间 61.8% 斐波那契回撤带并顺势收阳/阴企稳后右侧入场，配 0.25%/ATR 定仓与 5.0 ATR 吊灯止盈。',
+    bestFor: '1h 黄金低相关波段回踩主力（与 Top 5 S 级相关全在 0.46–0.68，6/7 年正收益，宽吊灯 5.0~6.0 档双源稳健攀升）。',
+    caution: '窄吊灯（≤4.5 ATR）在近期震荡行情中容易被提前洗出，建议保持默认的 5.0 ATR 以上追踪宽度。',
+    eaFile: 'AuLab_SwingArmFib_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 零寻优 · 6.5Y 1h +89.9% (dd 19.6%, 夏普 0.87, RM 4.59x, PF 1.33, 6/7年正) · OOS +1.01% (PF 1.15)',
+  },
+  builtin_robust_mad_channel: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 非参数统计学抗极值通道：用滚动 30 根收盘价中位数 Median(30) 与一致性稳健标准差 1.4826×MAD 取代传统布林带均值/标准差，天然免疫黄金闪崩与新闻插针扭曲；结合 5 根中位数斜率确认趋势突破，配 0.25%/ATR 定仓与 5.0 ATR 吊灯止盈。',
+    bestFor: '1h 黄金多新闻插针环境下的稳健通道突破（6/6 全档吊灯双源 100% 盈利，高摩擦 OTC 仍保持 +2.34% / PF 1.53）。',
+    caution: '交易频率略高于慢周期策略（6.5 年 548 笔），实盘请确保点差控制在正常水平。',
+    eaFile: 'AuLab_RobustMad_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 零寻优 · 6.5Y 1h +74.0% (dd 17.7%, 夏普 0.73, RM 4.18x, PF 1.23, 6/7年正) · OOS +2.71% (PF 1.64)',
+  },
+  builtin_chop_donchian: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 以分形维数指标 Choppiness Index(14) < 38.2 严格识别单边趋势展开态，屏蔽无序横盘噪音，仅在趋势态触发前 20 根 Donchian 通道突破，配 0.25%/ATR 定仓与 5.0 ATR 吊灯追踪。',
+    bestFor: '1h 黄金低回撤趋势突破（6.5Y 最大回撤压至 14.18%，收益回撤比 4.31x，双倍摩擦下双源仍盈利）。',
+    caution: '在 CHOP 长期高于 38.2 的宽幅震荡期内会自动静默观望，可能错过震荡区间内短波段。',
+    eaFile: 'AuLab_ChopDonchian_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 零寻优 · 6.5Y 1h +61.1% (dd 14.2%, 夏普 0.69, RM 4.31x, PF 1.30, 5/7年正) · OOS +0.82% (PF 1.21)',
+  },
+  builtin_dorsey_mass_index: {
+    principle:
+      '🧩 低相关互补 (LOW_CORR) · Donald Dorsey 质量指数波动鼓包：计算 25 根 EMA(9)(H-L)/EMA(9)(EMA(9)(H-L)) 之合，当质量指数突破 27.0 形成反转鼓包后首次回落至 26.5 以下，顺应 SMA(20) 与 EMA(9) 方向狙击入场，配 0.25%/ATR 定仓与 5.0 ATR 吊灯。',
+    bestFor: '1h 黄金极致正交防守拼图（与 Top 5 S 级最高相关性仅 0.399，6.5Y 最大回撤仅 9.40%，6/6 全档吊灯双源盈利且双源拉高 S 级组合夏普）。',
+    caution: '属于超低频事件驱动策略（6.5 年 121 笔），更适合作为多策略组合的降回撤防守腿而非单独重仓。',
+    eaFile: 'AuLab_DorseyMassIndex_XAU_1h.mq5',
+    benchmark: '🧩 LOW_CORR · 零寻优 · 6.5Y 1h +27.4% (dd 9.4%, 夏普 0.65, RM 2.92x, PF 1.43, 最高相关 0.399) · OOS +2.09% (PF 2.51)',
+  },
+  builtin_wavetrend_pullback: {
+    principle:
+      '🧩 低相关互补 (LOW_CORR) · TradingView 全站第 1 高赞 LazyBear WaveTrend(10,21) 顺势回踩改造：用 EMA(200) 锚定宏观多空方向，放弃逆势抄底，等待 WaveTrend 回调至零轴下方（WT1 < 0）后金叉 WT2(4) 右侧重启入场（空头镜像），配 0.25%/ATR 定仓与 5.0 ATR 吊灯。',
+    bestFor: '1h 黄金中长波段顺势回调接力（6/6 全档吊灯双源 100% 盈利，高摩擦 6.5Y +50.6% PF 1.25 / OTC +1.78% PF 1.56）。',
+    caution: '在宏观趋势末端反转初期可能出现 1~2 次逆向回调止损，依赖宽吊灯控制盈亏比。',
+    eaFile: 'AuLab_WaveTrend_XAU_1h.mq5',
+    benchmark: '🧩 LOW_CORR · 零寻优 · 6.5Y 1h +81.4% (dd 22.9%, 夏普 0.83, RM 3.56x, PF 1.39, 6/7年正) · OOS +2.07% (PF 1.70)',
+  },
+  builtin_madrid_ribbon_pullback: {
+    principle:
+      '🧩 低相关互补 (LOW_CORR) · TradingView 经典 Madrid 多重均线丝带回踩：要求 EMA(10/20/30/50/100) 五线严格扇形排列且 EMA(100) 斜率同向，彻底过滤均线纠缠期；待价格回踩触碰 EMA(30) 并收同向实体站回 EMA(20) 后右侧入场，配 0.25%/ATR 定仓与 5.0 ATR 吊灯。',
+    bestFor: '1h 黄金低换手强趋势接力（6.5 年仅 301 笔，PF 1.43，6/7 年正收益，双倍摩擦下双源均稳健盈利）。',
+    caution: 'V 型急反转行情中五线完成扇形排列较慢，会放弃底部第一段利润。',
+    eaFile: 'AuLab_MadridRibbon_XAU_1h.mq5',
+    benchmark: '🧩 LOW_CORR · 零寻优 · 6.5Y 1h +76.0% (dd 26.9%, 夏普 0.82, RM 2.83x, PF 1.43, 301笔) · OOS +1.31% (PF 1.58)',
+  },
+  builtin_demark_rei_retest: {
+    principle:
+      '🧩 低相关互补 (LOW_CORR) · Tom DeMark 8 根范围扩张指数 REI(8) 回调重启：纯 OHLC 零均线结构，结合 100 根价格自洽方向，等待 REI 跌破 -45 超卖区后重新上穿 -45 且收阳线重启入场（空头镜像 +45 下穿），配 0.25%/ATR 定仓与 5.0 ATR 吊灯。',
+    bestFor: '1h 黄金纯价格周期节奏重启（6 档吊灯 6.5Y 夏普全部落在 0.77–0.86 极平高原，高摩擦 OTC +1.81% PF 1.58）。',
+    caution: '连续单边逼空不出现短期超卖回撤时会空仓等待，适合与突破派互补。',
+    eaFile: 'AuLab_DeMarkRei_XAU_1h.mq5',
+    benchmark: '🧩 LOW_CORR · 零寻优 · 6.5Y 1h +80.4% (dd 23.9%, 夏普 0.79, RM 3.36x, PF 1.36, 6/7年正) · OOS +2.15% (PF 1.73)',
+  },
+  builtin_cci100_regime_hook: {
+    principle:
+      '🧩 低相关互补 (LOW_CORR) · Donald Lambert CCI(20) ±100 极值锁定状态机：CCI 突破 +100 锁定多头态势（跌破 -100 切空头），在态势内等 CCI 回落至 [0, +50] 蓄力区重新勾头向上并收阳入场（空头镜像），零均线依赖，配 0.25%/ATR 定仓与 5.0 ATR 吊灯。',
+    bestFor: '1h 黄金超低相关组合分散器（与现役 Top 5 S 级相关性全在 0.28–0.47，6/6 全档吊灯双源盈利，官方组合 ΔSharpe +0.020）。',
+    caution: '交易笔数偏多（6.5 年 816 笔），对高滑点较敏感，实盘务必搭配低点差账户。',
+    eaFile: 'AuLab_Cci100Hook_XAU_1h.mq5',
+    benchmark: '🧩 LOW_CORR · 零寻优 · 6.5Y 1h +75.3% (dd 21.6%, 夏普 0.74, RM 3.49x, 相关 0.28~0.47) · OOS +2.14% (PF 1.42)',
+  },
+  builtin_variance_ratio_donchian: {
+    principle:
+      '🧩 低相关互补 (LOW_CORR) · 计量经济学 Lo-MacKinlay 方差比检验策略：在滚动 20 根 1h 对数收益率窗口计算 4 根方差与 4 倍单根方差之比 VR，仅当 VR > 1.10（统计显著正自相关趋势态）时放行前 20 根 Donchian 突破，配 0.25%/ATR 定仓与 5.0 ATR 吊灯。',
+    bestFor: '1h 黄金低回撤统计学突破（6.5Y 最大回撤仅 12.56%，6/7 年正收益，6/6 全档吊灯双源全正，高摩擦 OTC +2.81% PF 2.56）。',
+    caution: '在严格震荡或均值回归市（VR ≤ 1.10）会自动停手观望，交易频率偏低（232 笔）。',
+    eaFile: 'AuLab_VarianceRatio_XAU_1h.mq5',
+    benchmark: '🧩 LOW_CORR · 零寻优 · 6.5Y 1h +36.7% (dd 12.6%, 夏普 0.60, RM 2.92x, PF 1.35, 6/7年正) · OOS +3.03% (PF 2.77)',
+  },
+  builtin_runs_test_donchian: {
+    principle:
+      '🧩 低相关互补 (LOW_CORR) · 非参数统计学 Wald-Wolfowitz 游程检验策略：统计最近 25 根非零涨跌符号的游程聚类 Z 值，仅当 Z ≤ -1.0（连续同向成簇、拒绝高频正负交替）时放行前 20 根 Donchian 突破，配 0.25%/ATR 定仓与 5.0 ATR 吊灯。',
+    bestFor: '1h 黄金超低回撤统计门控突破（6.5Y 最大回撤仅 11.26%，与 S 级相关仅 0.44–0.54，6/6 全档吊灯双源全正，高摩擦 OTC +3.10% PF 2.80）。',
+    caution: '对单根急拉式突发突破反应较克制，需要连续数根同向符号聚簇后才会放行。',
+    eaFile: 'AuLab_RunsTest_XAU_1h.mq5',
+    benchmark: '🧩 LOW_CORR · 零寻优 · 6.5Y 1h +34.5% (dd 11.3%, 夏普 0.59, RM 3.06x, PF 1.37, 6/7年正) · OOS +3.28% (PF 2.99)',
+  },
 };
 
 const CATEGORIES = ['全部', '趋势跟踪', '日内突破', '均值回归'] as const;
