@@ -9,13 +9,41 @@ import pandas as pd
 from aulab.data.session import add_trading_day_column
 from aulab.domain import InstrumentCode, RollAdjustMethod, RolloverEvent
 
-_DELIVERY_CODE_RE = re.compile(r"(\d{4})")
+_DELIVERY_YYYYMM_RE = re.compile(r"(20\d{2})(0[1-9]|1[0-2])")
+_DELIVERY_YYMM_RE = re.compile(r"(\d{2})(0[1-9]|1[0-2])")
+_CME_MONTH_CODE_RE = re.compile(r"([FGHJKMNQUVXZ])(\d{1,2})(?:[^A-Za-z0-9]|$)")
+_FUTURES_MONTH_MAP: dict[str, int] = {
+    "F": 1,
+    "G": 2,
+    "H": 3,
+    "J": 4,
+    "K": 5,
+    "M": 6,
+    "N": 7,
+    "Q": 8,
+    "U": 9,
+    "V": 10,
+    "X": 11,
+    "Z": 12,
+}
 
 
 def _contract_sort_key(contract: str) -> tuple[int, str]:
-    """Extract YYMM delivery ordering so rollovers stay strictly forward-only."""
-    match = _DELIVERY_CODE_RE.search(contract)
-    return (int(match.group(1)), contract) if match else (0, contract)
+    """Extract YYYYMM delivery ordering for both SHFE (au2506) and COMEX (GCZ25/GCG26/GCZ5)."""
+    upper = contract.upper()
+    m6 = _DELIVERY_YYYYMM_RE.search(upper)
+    if m6:
+        return (int(m6.group(1)) * 100 + int(m6.group(2)), contract)
+    m4 = _DELIVERY_YYMM_RE.search(upper)
+    if m4:
+        return ((2000 + int(m4.group(1))) * 100 + int(m4.group(2)), contract)
+    mc = _CME_MONTH_CODE_RE.search(upper)
+    if mc:
+        month = _FUTURES_MONTH_MAP[mc.group(1)]
+        yr_raw = mc.group(2)
+        year = (2000 + int(yr_raw)) if len(yr_raw) == 2 else (2020 + int(yr_raw))
+        return (year * 100 + month, contract)
+    return (0, contract)
 
 
 def build_continuous_series(
@@ -48,9 +76,6 @@ def build_continuous_series(
             day_close=("close", "last"),
         )
     )
-    use_oi = daily["daily_oi"].notna().any()
-    daily["rank_metric"] = daily["daily_oi"].fillna(0.0) if use_oi else daily["daily_volume"].fillna(0.0)
-
     trading_days = sorted(daily["trading_day"].unique())
     day_groups = {d: grp for d, grp in daily.groupby("trading_day")}
 
@@ -67,6 +92,13 @@ def build_continuous_series(
         if candidates.empty:
             candidates = day_groups[day].copy()
 
+        # Decide OI vs Volume per reference day so sparse historical OI never poisons later volume fallback.
+        use_oi_today = candidates["daily_oi"].notna().any()
+        candidates["rank_metric"] = (
+            candidates["daily_oi"].fillna(0.0)
+            if use_oi_today
+            else candidates["daily_volume"].fillna(0.0)
+        )
         candidates = candidates.sort_values(
             by=["rank_metric", "contract"], ascending=[False, True]
         )
@@ -75,11 +107,21 @@ def build_continuous_series(
         if current_contract is None:
             current_contract = best_contract
         elif best_contract != current_contract:
-            # Enforce forward-only monotonic contract progression.
-            if _contract_sort_key(best_contract) > _contract_sort_key(current_contract):
+            # Enforce forward-only monotonic progression; also roll if current_contract expired (absent today).
+            cur_key = _contract_sort_key(current_contract)
+            target_contract: str | None = None
+            if _contract_sort_key(best_contract) > cur_key:
+                target_contract = best_contract
+            elif current_contract not in today_contracts:
+                forward = [
+                    str(c) for c in candidates["contract"].tolist() if _contract_sort_key(str(c)) >= cur_key
+                ]
+                target_contract = forward[0] if forward else best_contract
+
+            if target_contract is not None and target_contract != current_contract:
                 prev_day_grp = day_groups[ref_day]
                 old_row = prev_day_grp[prev_day_grp["contract"] == current_contract]
-                new_row = prev_day_grp[prev_day_grp["contract"] == best_contract]
+                new_row = prev_day_grp[prev_day_grp["contract"] == target_contract]
                 old_px = float(old_row.iloc[0]["day_close"]) if not old_row.empty else None
                 new_px = float(new_row.iloc[0]["day_close"]) if not new_row.empty else None
                 offset = (new_px - old_px) if (old_px is not None and new_px is not None) else 0.0
@@ -88,12 +130,12 @@ def build_continuous_series(
                     RolloverEvent(
                         trading_day=day.isoformat(),
                         from_contract=current_contract,
-                        to_contract=best_contract,
+                        to_contract=target_contract,
                         price_offset=round(offset, 6),
                         ratio_factor=round(ratio, 8),
                     )
                 )
-                current_contract = best_contract
+                current_contract = target_contract
 
         selected_by_day[day] = current_contract
 

@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import re
+import threading
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
+from aulab.data.session import ensure_utc
 from aulab.domain import DataSourceMapping
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENGINE_CACHE: dict[str, Engine] = {}
+_ENGINE_CACHE_LOCK = threading.Lock()
 
 
 def _quote_ident(name: str) -> str:
@@ -23,6 +28,54 @@ def _quote_ident(name: str) -> str:
 
 def _make_readonly_engine(dsn: str) -> Engine:
     return create_engine(dsn, pool_pre_ping=True, future=True)
+
+
+def _get_pooled_readonly_engine(dsn: str) -> Engine:
+    """Return a cached pooled Engine per DSN to avoid TCP/auth churn on every query."""
+    with _ENGINE_CACHE_LOCK:
+        engine = _ENGINE_CACHE.get(dsn)
+        if engine is None:
+            engine = create_engine(
+                dsn,
+                pool_pre_ping=True,
+                pool_size=4,
+                max_overflow=6,
+                pool_recycle=1800,
+                future=True,
+            )
+            _ENGINE_CACHE[dsn] = engine
+        return engine
+
+
+def dispose_readonly_engines() -> None:
+    """Dispose all cached read-only PG engines (useful on app shutdown or tests)."""
+    with _ENGINE_CACHE_LOCK:
+        engines = list(_ENGINE_CACHE.values())
+        _ENGINE_CACHE.clear()
+    for eng in engines:
+        eng.dispose()
+
+
+def _normalize_dt_to_utc(dt: datetime | None, source_timezone: str) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=ZoneInfo(source_timezone)).astimezone(UTC)
+    return dt.astimezone(UTC)
+
+
+def _normalize_timestamps_to_utc(series: pd.Series, source_timezone: str) -> pd.Series:
+    """Normalize a timestamp Series to UTC, honoring source_timezone for naive timestamps."""
+    if series.empty:
+        return pd.Series(dtype="datetime64[ns, UTC]")
+    ts = pd.to_datetime(series, errors="coerce")
+    if isinstance(ts.dtype, pd.DatetimeTZDtype):
+        return ts.dt.tz_convert(UTC)
+    if pd.api.types.is_datetime64_any_dtype(ts.dtype):
+        tz = ZoneInfo(source_timezone)
+        return ts.dt.tz_localize(tz, ambiguous="NaT", nonexistent="shift_forward").dt.tz_convert(UTC)
+    # Mixed timezone-aware Python objects (e.g., spanning DST offsets) fall back to object dtype.
+    return pd.to_datetime(series, utc=True, errors="coerce")
 
 
 def inspect_tables(dsn: str, schema_name: str = "public") -> list[str]:
@@ -82,42 +135,49 @@ def preview_datasource(mapping: DataSourceMapping, default_dsn: str, limit: int 
     c_q = _quote_ident(mapping.close_col)
     v_q = _quote_ident(mapping.volume_col)
 
-    engine = _make_readonly_engine(dsn)
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("SET TRANSACTION READ ONLY"))
-            summary_sql = text(
-                f"""
-                SELECT {sym_q} AS contract, MIN({ts_q}) AS min_ts, MAX({ts_q}) AS max_ts,
-                       COUNT(*) AS cnt, COALESCE(SUM({v_q}), 0) AS total_vol
-                FROM {schema_q}.{table_q}
-                WHERE {sym_q} LIKE :pattern
-                GROUP BY {sym_q}
-                ORDER BY total_vol DESC, {sym_q} ASC
-                """
-            )
-            contracts = [
+    engine = _get_pooled_readonly_engine(dsn)
+    with engine.connect() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        summary_sql = text(
+            f"""
+            SELECT {sym_q} AS contract, MIN({ts_q}) AS min_ts, MAX({ts_q}) AS max_ts,
+                   COUNT(*) AS cnt, COALESCE(SUM({v_q}), 0) AS total_vol
+            FROM {schema_q}.{table_q}
+            WHERE {sym_q} LIKE :pattern
+            GROUP BY {sym_q}
+            ORDER BY total_vol DESC, {sym_q} ASC
+            """
+        )
+        contracts = []
+        for row in conn.execute(summary_sql, {"pattern": mapping.symbol_pattern}).fetchall():
+            min_utc = _normalize_dt_to_utc(row[1], mapping.source_timezone)
+            max_utc = _normalize_dt_to_utc(row[2], mapping.source_timezone)
+            contracts.append(
                 {
                     "contract": row[0],
-                    "min_ts": row[1].astimezone(UTC).isoformat() if row[1] else None,
-                    "max_ts": row[2].astimezone(UTC).isoformat() if row[2] else None,
+                    "min_ts": min_utc.isoformat() if min_utc else None,
+                    "max_ts": max_utc.isoformat() if max_utc else None,
                     "count": int(row[3]),
                     "total_volume": float(row[4] or 0.0),
                 }
-                for row in conn.execute(summary_sql, {"pattern": mapping.symbol_pattern}).fetchall()
-            ]
-            sample_sql = text(
-                f"""
-                SELECT {ts_q}, {sym_q}, {o_q}, {h_q}, {l_q}, {c_q}, {v_q}
-                FROM {schema_q}.{table_q}
-                WHERE {sym_q} LIKE :pattern
-                ORDER BY {ts_q} DESC
-                LIMIT :limit
-                """
             )
-            samples = [
+        sample_sql = text(
+            f"""
+            SELECT {ts_q}, {sym_q}, {o_q}, {h_q}, {l_q}, {c_q}, {v_q}
+            FROM {schema_q}.{table_q}
+            WHERE {sym_q} LIKE :pattern
+            ORDER BY {ts_q} DESC
+            LIMIT :limit
+            """
+        )
+        samples = []
+        for r in conn.execute(
+            sample_sql, {"pattern": mapping.symbol_pattern, "limit": limit}
+        ).fetchall():
+            ts_utc = _normalize_dt_to_utc(r[0], mapping.source_timezone)
+            samples.append(
                 {
-                    "timestamp": r[0].astimezone(UTC).isoformat() if r[0] else None,
+                    "timestamp": ts_utc.isoformat() if ts_utc else None,
                     "contract": r[1],
                     "open": float(r[2]),
                     "high": float(r[3]),
@@ -125,13 +185,8 @@ def preview_datasource(mapping: DataSourceMapping, default_dsn: str, limit: int 
                     "close": float(r[5]),
                     "volume": float(r[6] or 0.0),
                 }
-                for r in conn.execute(
-                    sample_sql, {"pattern": mapping.symbol_pattern, "limit": limit}
-                ).fetchall()
-            ]
-            return {"contracts": contracts, "samples": samples}
-    finally:
-        engine.dispose()
+            )
+        return {"contracts": contracts, "samples": samples}
 
 
 def load_bars_df(
@@ -156,8 +211,8 @@ def load_bars_df(
 
     where_parts = [f"{ts_q} >= :start_ts", f"{ts_q} <= :end_ts"]
     params: dict[str, Any] = {
-        "start_ts": start_time.astimezone(UTC),
-        "end_ts": end_time.astimezone(UTC),
+        "start_ts": ensure_utc(start_time),
+        "end_ts": ensure_utc(end_time),
     }
     if contract:
         where_parts.append(f"{sym_q} = :contract")
@@ -177,25 +232,21 @@ def load_bars_df(
         """
     )
 
-    engine = _make_readonly_engine(dsn)
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("SET TRANSACTION READ ONLY"))
-            df = pd.read_sql(sql, conn, params=params)
-    finally:
-        engine.dispose()
+    engine = _get_pooled_readonly_engine(dsn)
+    with engine.connect() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        df = pd.read_sql(sql, conn, params=params)
 
     if df.empty:
         cols = ["timestamp", "contract", "open", "high", "low", "close", "volume", "open_interest"]
         return pd.DataFrame(columns=cols)
 
-    ts = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
-    if ts.dt.tz is None:
-        ts = ts.dt.tz_localize(mapping.source_timezone).dt.tz_convert(UTC)
-    df["timestamp"] = ts
+    df["timestamp"] = _normalize_timestamps_to_utc(df["timestamp"], mapping.source_timezone)
     if "open_interest" not in df.columns:
         df["open_interest"] = float("nan")
     for col in ("open", "high", "low", "close", "volume"):
         df[col] = df[col].astype(float)
     df["volume"] = df["volume"].fillna(0.0)
-    return df.dropna(subset=["timestamp", "open", "high", "low", "close"]).reset_index(drop=True)
+    df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
+    df = df.drop_duplicates(subset=["timestamp", "contract"], keep="last")
+    return df.reset_index(drop=True)

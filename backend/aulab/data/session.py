@@ -70,7 +70,8 @@ def add_trading_day_column(df: pd.DataFrame, instrument: InstrumentCode) -> pd.D
     roll_seconds = spec.day_roll_time.hour * 3600 + spec.day_roll_time.minute * 60 + spec.day_roll_time.second
     local_seconds = local_ts.dt.hour * 3600 + local_ts.dt.minute * 60 + local_ts.dt.second
 
-    base_dates = local_ts.dt.normalize()
+    # Strip timezone before calendar-day arithmetic so 25h DST fall-back days advance by exact calendar days.
+    base_dates = local_ts.dt.tz_localize(None).dt.normalize()
     shift_days = (local_seconds >= roll_seconds).astype(int)
     td = base_dates + pd.to_timedelta(shift_days, unit="D")
 

@@ -99,3 +99,55 @@ def test_validate_timeframe_order_blocks_downsampling() -> None:
     validate_timeframe_order("1h", "1h")
     with pytest.raises(ValueError, match="Cannot downsample"):
         validate_timeframe_order("1d", "15m")
+
+
+def test_vectorized_trading_day_matches_scalar_across_us_dst_fallback() -> None:
+    from aulab.data.session import add_trading_day_column
+
+    # 2025-11-02 is US DST fall-back Sunday (25h local day in America/Chicago & America/New_York).
+    timestamps = [
+        datetime(2025, 10, 31, 22, 30, tzinfo=UTC),  # Fri 17:30 CDT -> Mon 2025-11-03
+        datetime(2025, 11, 1, 15, 0, tzinfo=UTC),    # Sat 10:00 CDT -> Mon 2025-11-03
+        datetime(2025, 11, 2, 23, 30, tzinfo=UTC),   # Sun 17:30 CST -> Mon 2025-11-03
+    ]
+    df = pd.DataFrame({"timestamp": pd.to_datetime(timestamps, utc=True)})
+    for inst in ("GC", "XAU"):
+        out = add_trading_day_column(df, inst)
+        expected = [assign_trading_day(ts, inst) for ts in timestamps]
+        assert list(out["trading_day"]) == expected
+
+
+def test_continuous_series_handles_cme_codes_and_partial_oi() -> None:
+    # COMEX letter-month codes: GCZ25 (Dec 2025) -> GCG26 (Feb 2026) must roll forward monotonically.
+    # Day 1 has OI; Day 2 has NaN OI so Day 3 must fall back to Volume instead of alphabetical sort.
+    d1 = datetime(2025, 11, 24, 15, 0, tzinfo=UTC)
+    d2 = d1 + timedelta(days=1)
+    d3 = d1 + timedelta(days=2)
+    rows = [
+        {"timestamp": d1, "contract": "GCZ25", "open": 2600.0, "high": 2605.0, "low": 2595.0, "close": 2600.0, "volume": 1000.0, "open_interest": 9000.0},
+        {"timestamp": d1, "contract": "GCG26", "open": 2620.0, "high": 2625.0, "low": 2615.0, "close": 2620.0, "volume": 500.0, "open_interest": 3000.0},
+        {"timestamp": d2, "contract": "GCZ25", "open": 2602.0, "high": 2606.0, "low": 2600.0, "close": 2602.0, "volume": 400.0, "open_interest": float("nan")},
+        {"timestamp": d2, "contract": "GCG26", "open": 2624.0, "high": 2628.0, "low": 2620.0, "close": 2624.0, "volume": 8000.0, "open_interest": float("nan")},
+        {"timestamp": d3, "contract": "GCZ25", "open": 2605.0, "high": 2608.0, "low": 2601.0, "close": 2605.0, "volume": 100.0, "open_interest": float("nan")},
+        {"timestamp": d3, "contract": "GCG26", "open": 2628.0, "high": 2630.0, "low": 2625.0, "close": 2628.0, "volume": 9000.0, "open_interest": float("nan")},
+    ]
+    stitched, rollovers = build_continuous_series(pd.DataFrame(rows), "GC", adjust_method="backward_additive")
+    assert list(stitched["contract"]) == ["GCZ25", "GCZ25", "GCG26"]
+    assert len(rollovers) == 1
+    assert rollovers[0].from_contract == "GCZ25"
+    assert rollovers[0].to_contract == "GCG26"
+
+
+def test_market_pg_normalizes_naive_local_timestamps_to_utc() -> None:
+    from aulab.db.market_pg import _normalize_timestamps_to_utc
+
+    naive_shanghai = pd.Series([datetime(2026, 10, 12, 21, 0, 0), datetime(2026, 10, 13, 9, 0, 0)])
+    normalized = _normalize_timestamps_to_utc(naive_shanghai, "Asia/Shanghai")
+    assert list(normalized) == [
+        pd.Timestamp("2026-10-12T13:00:00Z"),
+        pd.Timestamp("2026-10-13T01:00:00Z"),
+    ]
+
+    aware_utc = pd.Series([datetime(2026, 10, 12, 13, 0, 0, tzinfo=UTC)])
+    normalized_aware = _normalize_timestamps_to_utc(aware_utc, "Asia/Shanghai")
+    assert normalized_aware.iloc[0] == pd.Timestamp("2026-10-12T13:00:00Z")

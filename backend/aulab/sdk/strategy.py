@@ -82,6 +82,7 @@ class BaseGoldStrategy(bt.Strategy):
         self._atr_indicator: bt.Indicator | None = None
         self._entry_price: float | None = None
         self._peak_favorable_price: float | None = None
+        self._last_pos_sign: int = 0
         self._active_order_ref: int | None = None
         self._chandelier_exit_bar: dict[int, int] = {}
 
@@ -169,7 +170,7 @@ class BaseGoldStrategy(bt.Strategy):
 
     def _resolve_size(self, size: float | None, pct: float | None) -> int:
         if size is not None:
-            return max(1, int(round(size)))
+            return max(0, int(round(size)))
         if pct is not None:
             if self._margin_mode == "fixed_per_lot" and self._fixed_margin > 0:
                 margin_per_lot = self._fixed_margin
@@ -177,7 +178,7 @@ class BaseGoldStrategy(bt.Strategy):
                 price = float(self.data.close[0])
                 margin_per_lot = max(1e-9, price * self._contract_size * self._margin_rate)
             budget = self.get_equity() * pct
-            return max(1, int(budget // margin_per_lot))
+            return max(0, int(budget // margin_per_lot))
         return 1
 
     def _record_signal(self, action: str, reason: str = "") -> None:
@@ -195,6 +196,8 @@ class BaseGoldStrategy(bt.Strategy):
         if self._active_order_ref is not None:
             return None
         lots = self._resolve_size(size, pct)
+        if lots <= 0:
+            return None
         order = self.order_target_size(target=lots) if self.position.size < 0 else self.buy(size=lots)
         if order is not None:
             self._active_order_ref = order.ref
@@ -205,6 +208,8 @@ class BaseGoldStrategy(bt.Strategy):
         if self._active_order_ref is not None:
             return None
         lots = self._resolve_size(size, pct)
+        if lots <= 0:
+            return None
         order = self.order_target_size(target=-lots) if self.position.size > 0 else self.sell(size=lots)
         if order is not None:
             self._active_order_ref = order.ref
@@ -379,9 +384,14 @@ class BaseGoldStrategy(bt.Strategy):
             if self.position.size == 0:
                 self._entry_price = None
                 self._peak_favorable_price = None
+                self._last_pos_sign = 0
             else:
+                new_sign = 1 if self.position.size > 0 else -1
                 self._entry_price = float(self.position.price)
-                self._peak_favorable_price = float(order.executed.price)
+                # Preserve trailing-stop peak across same-side scale-in / partial close; reset only on fresh open/flip.
+                if new_sign != self._last_pos_sign or self._peak_favorable_price is None:
+                    self._peak_favorable_price = float(order.executed.price)
+                self._last_pos_sign = new_sign
         elif order.status in (order.Margin, order.Rejected, order.Canceled):
             self.log(f"Order {order.getstatusname()}: size={order.created.size}")
 
