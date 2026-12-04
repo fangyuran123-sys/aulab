@@ -1110,3 +1110,89 @@ def test_sortino_uses_total_days_denominator_and_cagr_is_bounded() -> None:
     short_m, _ = _compute_metrics(short_pts, [], [], cost, "XAU", "1h")
     assert np.isfinite(short_m.annualized_return_pct)
     assert short_m.annualized_return_pct <= 100_000.0
+
+
+def test_reversal_margin_guard_closes_instead_of_trapping_position() -> None:
+    """When equity drops below reverse margin, open_short must close the existing long rather than fail."""
+
+    class ReverseAfterDropStrategy(BaseGoldStrategy):
+        def on_bar(self) -> None:
+            idx = len(self.data)
+            if idx == 1:
+                self.open_long(size=2)
+            elif idx == 3:
+                self.open_short(size=2)
+
+    base = datetime(2026, 6, 1, 1, 0, tzinfo=UTC)
+    # Entry @4000 (2 lots, mult=100, mr=0.1 -> margin=80k on 100k cap).
+    # Drop to 3650 -> PnL = 2 * (-350) * 100 = -70k -> equity = 30k (< 36.5k needed for 1 lot!).
+    prices = [4000.0, 4000.0, 3650.0, 3650.0, 3500.0]
+    bars = pd.DataFrame(
+        [
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": p,
+                "high": p,
+                "low": p,
+                "close": p,
+                "volume": 100.0,
+            }
+            for i, p in enumerate(prices)
+        ]
+    )
+    cost = TradingCostModel(
+        initial_capital=100_000.0,
+        contract_size=100.0,
+        margin_mode="rate",
+        margin_rate=0.10,
+        commission_mode="per_lot",
+        commission_value=0.0,
+        slippage_mode="bps",
+        slippage_value=0.0,
+    )
+    res, _, logs = run_backtest_from_df(bars, ReverseAfterDropStrategy, "GC", "1h", cost)
+    # Must have closed the +2 long @3650 (preserving $30k equity instead of holding to $3500 and wiping out).
+    assert not any("Order Margin" in line for line in logs)
+    assert any("margin_insufficient_reverse_close" in line for line in logs)
+    assert len(res.trades) == 1
+    assert res.metrics.final_equity == 30_000.0
+
+
+def test_atr_unit_size_caps_by_available_margin() -> None:
+    """Low-ATR bars must not request more lots than account margin can afford."""
+
+    class LowAtrSizeStrategy(BaseGoldStrategy):
+        def on_bar(self) -> None:
+            if len(self.data) == 1:
+                # Tiny ATR=1.0 with 1% risk on $100k (mult=10) would want 100 lots (margin $200k > $100k).
+                lots = self.atr_unit_size(atr=1.0, risk_pct=1.0)
+                self.open_long(size=lots)
+
+    base = datetime(2026, 6, 1, 1, 0, tzinfo=UTC)
+    bars = pd.DataFrame(
+        [
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": 4000.0,
+                "high": 4001.0,
+                "low": 3999.0,
+                "close": 4000.0,
+                "volume": 100.0,
+            }
+            for i in range(5)
+        ]
+    )
+    cost = TradingCostModel(
+        initial_capital=100_000.0,
+        contract_size=10.0,
+        margin_mode="rate",
+        margin_rate=0.05,  # 1 lot = $2,000 margin -> max affordable = floor(95k / 2k) = 47 lots
+        commission_mode="per_lot",
+        commission_value=0.0,
+        slippage_mode="bps",
+        slippage_value=0.0,
+    )
+    res, _, logs = run_backtest_from_df(bars, LowAtrSizeStrategy, "XAU", "1h", cost, close_on_end=True)
+    assert not any("Order Margin" in line for line in logs)
+    assert len(res.executions) == 2
+    assert res.executions[0].size == 47.0

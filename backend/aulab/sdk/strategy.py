@@ -168,15 +168,17 @@ class BaseGoldStrategy(bt.Strategy):
 
     # --- Order & risk primitives -------------------------------------------
 
+    def _margin_per_lot(self) -> float:
+        if self._margin_mode == "fixed_per_lot" and self._fixed_margin > 0:
+            return float(self._fixed_margin)
+        price = float(self.data.close[0])
+        return max(1e-9, price * self._contract_size * self._margin_rate)
+
     def _resolve_size(self, size: float | None, pct: float | None) -> int:
         if size is not None:
             return max(0, int(round(size)))
         if pct is not None:
-            if self._margin_mode == "fixed_per_lot" and self._fixed_margin > 0:
-                margin_per_lot = self._fixed_margin
-            else:
-                price = float(self.data.close[0])
-                margin_per_lot = max(1e-9, price * self._contract_size * self._margin_rate)
+            margin_per_lot = self._margin_per_lot()
             budget = self.get_equity() * pct
             return max(0, int(budget // margin_per_lot))
         return 1
@@ -208,8 +210,29 @@ class BaseGoldStrategy(bt.Strategy):
         if lots <= 0:
             return None
         cur = int(round(self.position.size))
-        target = lots if cur < 0 else cur + lots
-        order = self.order_target_size(target=lots) if self.position.size < 0 else self.buy(size=lots)
+        margin_per_lot = self._margin_per_lot()
+        if cur < 0:
+            # Reversing from SHORT -> LONG: never let insufficient margin trap the old short open.
+            affordable = max(0, int((max(0.0, self.get_equity()) * 0.98) // margin_per_lot))
+            if affordable <= 0:
+                return self.close_position("margin_insufficient_reverse_close")
+            if affordable < lots:
+                self.log(f"Margin cap on reversal: reduced long target from {lots} to {affordable} lots")
+                lots = affordable
+            order = self.order_target_size(target=lots)
+            target = lots
+        elif cur > 0:
+            # Same-side add-on: cap to free cash so pyramiding does not spam Order Margin rejections.
+            affordable_add = max(0, int((max(0.0, float(self.broker.getcash())) * 0.98) // margin_per_lot))
+            if affordable_add <= 0:
+                return None
+            if affordable_add < lots:
+                lots = affordable_add
+            order = self.buy(size=lots)
+            target = cur + lots
+        else:
+            order = self.buy(size=lots)
+            target = lots
         if order is not None:
             self._active_order_ref = order.ref
             self._record_signal("BUY", prev_pos=cur, target_pos=target)
@@ -222,8 +245,28 @@ class BaseGoldStrategy(bt.Strategy):
         if lots <= 0:
             return None
         cur = int(round(self.position.size))
-        target = -lots if cur > 0 else cur - lots
-        order = self.order_target_size(target=-lots) if self.position.size > 0 else self.sell(size=lots)
+        margin_per_lot = self._margin_per_lot()
+        if cur > 0:
+            # Reversing from LONG -> SHORT: never let insufficient margin trap the old long open.
+            affordable = max(0, int((max(0.0, self.get_equity()) * 0.98) // margin_per_lot))
+            if affordable <= 0:
+                return self.close_position("margin_insufficient_reverse_close")
+            if affordable < lots:
+                self.log(f"Margin cap on reversal: reduced short target from {lots} to {affordable} lots")
+                lots = affordable
+            order = self.order_target_size(target=-lots)
+            target = -lots
+        elif cur < 0:
+            affordable_add = max(0, int((max(0.0, float(self.broker.getcash())) * 0.98) // margin_per_lot))
+            if affordable_add <= 0:
+                return None
+            if affordable_add < lots:
+                lots = affordable_add
+            order = self.sell(size=lots)
+            target = cur - lots
+        else:
+            order = self.sell(size=lots)
+            target = -lots
         if order is not None:
             self._active_order_ref = order.ref
             self._record_signal("SELL", prev_pos=cur, target_pos=target)
@@ -261,11 +304,19 @@ class BaseGoldStrategy(bt.Strategy):
         return self._instrument in ("AU", "GC") and float(self.data.volume[0]) <= 0
 
     def atr_unit_size(self, atr: float, risk_pct: float, min_lots: int = 0) -> int:
-        """Whole lots for which a one-ATR move consumes risk_pct percent of equity."""
+        """Whole lots for which a one-ATR move consumes risk_pct percent of equity, capped by margin."""
         if atr <= 0 or risk_pct <= 0:
             return 0
-        lots = int(self.get_equity() * risk_pct / 100 / (atr * self._contract_size))
-        return max(min_lots, lots)
+        equity = self.get_equity()
+        if equity <= 0:
+            return 0
+        raw_lots = int(equity * risk_pct / 100 / (atr * self._contract_size))
+        margin_per_lot = self._margin_per_lot()
+        # Cap to 95% of equity margin capacity so low-ATR bars never trigger whole-order Margin rejection.
+        max_affordable = max(0, int((equity * 0.95) // margin_per_lot))
+        if max_affordable <= 0:
+            return 0
+        return min(max(min_lots, raw_lots), max_affordable)
 
     def trade_chandelier_signal(
         self, direction: int, size: int, stop_distance: float, reentry_bars: int
