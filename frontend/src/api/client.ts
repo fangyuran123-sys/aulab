@@ -30,13 +30,32 @@ import type {
 } from './types';
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
   });
   if (!res.ok) {
     const body = await res.text();
-    throw new Error(body || `HTTP ${res.status}`);
+    let msg = body || `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(body) as { detail?: unknown };
+      if (typeof parsed.detail === 'string') {
+        msg = parsed.detail;
+      } else if (Array.isArray(parsed.detail)) {
+        msg = parsed.detail
+          .map((item: { loc?: unknown[]; msg?: string }) =>
+            item.loc ? `${item.loc.join('.')}: ${item.msg ?? ''}` : (item.msg ?? JSON.stringify(item)),
+          )
+          .join('; ');
+      }
+    } catch {
+      // Raw non-JSON response body
+    }
+    throw new Error(msg);
   }
   return (await res.json()) as T;
 }
@@ -67,12 +86,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ code }),
     }),
-  createStrategy: (body: { name: string; description: string; code: string }) =>
+  createStrategy: (body: {
+    name: string;
+    description: string;
+    code: string;
+    supported_instruments?: string[];
+    default_timeframe?: string;
+  }) =>
     apiFetch<StrategySummary>('/api/strategies', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  updateStrategy: (id: string, body: { name: string; description: string; code: string }) =>
+  updateStrategy: (
+    id: string,
+    body: {
+      name: string;
+      description: string;
+      code: string;
+      supported_instruments?: string[];
+      default_timeframe?: string;
+    },
+  ) =>
     apiFetch<StrategySummary>(`/api/strategies/${id}`, {
       method: 'PUT',
       body: JSON.stringify(body),
@@ -112,10 +146,11 @@ export const api = {
   cancelSweep: (id: string) =>
     apiFetch<{ id: string; status: string }>(`/api/sweeps/${id}/cancel`, { method: 'POST' }),
 
-  fetchLiveChart: (payload: LiveChartRequestPayload) =>
+  fetchLiveChart: (payload: LiveChartRequestPayload, signal?: AbortSignal) =>
     apiFetch<LiveChartResponse>('/api/live-chart', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
 
   getTelegramConfig: () => apiFetch<TelegramConfigView>('/api/telegram'),
@@ -168,14 +203,17 @@ export const api = {
       `/api/ea/preview/${encodeURIComponent(filename)}?mode=${mode}`,
     ),
 
-  getMonitorBoard: (opts?: {
-    datasource_id?: string;
-    contract?: string;
-    min_tier?: 'S' | 'A' | 'B';
-    max_items?: number;
-    include_ids?: string[];
-    force_refresh?: boolean;
-  }) => {
+  getMonitorBoard: (
+    opts?: {
+      datasource_id?: string;
+      contract?: string;
+      min_tier?: 'S' | 'A' | 'B';
+      max_items?: number;
+      include_ids?: string[];
+      force_refresh?: boolean;
+    },
+    signal?: AbortSignal,
+  ) => {
     const qs = new URLSearchParams();
     if (opts?.datasource_id) qs.set('datasource_id', opts.datasource_id);
     if (opts?.contract) qs.set('contract', opts.contract);
@@ -186,7 +224,7 @@ export const api = {
     }
     if (opts?.force_refresh) qs.set('force_refresh', 'true');
     const q = qs.toString();
-    return apiFetch<MonitorBoardResponse>(`/api/live/monitor-board${q ? `?${q}` : ''}`);
+    return apiFetch<MonitorBoardResponse>(`/api/live/monitor-board${q ? `?${q}` : ''}`, { signal });
   },
   reviewMonitorBoardAi: (opts?: {
     datasource_id?: string;

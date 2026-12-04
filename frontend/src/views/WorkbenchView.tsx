@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Editor from '@monaco-editor/react';
 import { api } from '../api/client';
 import type {
@@ -96,6 +96,10 @@ export function WorkbenchView({
   const [runError, setRunError] = useState<string>('');
   const [logs, setLogs] = useState<string>('');
 
+  // Guards so cross-view preset application is never overwritten by strategy/instrument default effects.
+  const skipStrategyDefaultsRef = useRef(false);
+  const skipInstrumentDefaultsRef = useRef(false);
+
   useEffect(() => {
     if (!selectedId && strategies.length > 0) {
       setSelectedId(strategies[0].id);
@@ -107,6 +111,10 @@ export function WorkbenchView({
     setDraftName(selectedStrategy.name);
     setDraftCode(selectedStrategy.code);
     setValidationMsg('');
+    if (skipStrategyDefaultsRef.current) {
+      skipStrategyDefaultsRef.current = false;
+      return;
+    }
     const defaults: Record<string, number | boolean | string> = {};
     for (const p of selectedStrategy.params) {
       defaults[p.name] = p.default;
@@ -116,6 +124,8 @@ export function WorkbenchView({
 
   useEffect(() => {
     if (preset) {
+      skipStrategyDefaultsRef.current = preset.strategy_id !== selectedId;
+      skipInstrumentDefaultsRef.current = true;
       setSelectedId(preset.strategy_id);
       setInstrument(preset.instrument);
       setDatasourceId(preset.datasource_id);
@@ -125,9 +135,14 @@ export function WorkbenchView({
       setTimeframe(preset.timeframe);
       setStartDate(preset.start_date);
       setEndDate(preset.end_date);
-      setParamValues(preset.params);
-      setCostModel(preset.cost);
+      setParamValues({ ...preset.params });
+      setCostModel({ ...preset.cost });
       onPresetConsumed();
+      return;
+    }
+
+    if (skipInstrumentDefaultsRef.current) {
+      skipInstrumentDefaultsRef.current = false;
       return;
     }
 
@@ -158,18 +173,23 @@ export function WorkbenchView({
 
   useEffect(() => {
     if (!datasourceId) return;
+    let cancelled = false;
     void (async () => {
       try {
         const prev = await api.previewDatasource(datasourceId);
+        if (cancelled) return;
         setContractInfos(prev.contracts);
         const list = prev.contracts.map((c) => c.contract);
-        if (list.length > 0 && !list.includes(contract)) {
-          setContract(list[0]);
+        if (list.length > 0) {
+          setContract((prevContract) => (list.includes(prevContract) ? prevContract : list[0]));
         }
       } catch {
-        setContractInfos([]);
+        if (!cancelled) setContractInfos([]);
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [datasourceId]);
 
   useEffect(() => {
@@ -193,17 +213,28 @@ export function WorkbenchView({
 
     const es = new EventSource(`/api/backtests/${activeRunId}/stream`);
     es.onmessage = (ev) => {
-      const data = JSON.parse(ev.data) as {
-        status?: RunStatus;
-        logs?: string;
-        error_message?: string;
-      };
-      if (data.status) setRunStatus(data.status);
-      if (data.logs !== undefined) setLogs(data.logs);
-      if (data.error_message) setRunError(data.error_message);
-      if (data.status && ['succeeded', 'failed', 'cancelled'].includes(data.status)) {
-        stopped = true;
-        es.close();
+      try {
+        const data = JSON.parse(ev.data) as {
+          status?: RunStatus;
+          logs?: string;
+          error_message?: string;
+          error?: string;
+        };
+        if (data.error) {
+          stopped = true;
+          setRunError(data.error);
+          es.close();
+          return;
+        }
+        if (data.status) setRunStatus(data.status);
+        if (data.logs !== undefined) setLogs(data.logs);
+        if (data.error_message) setRunError(data.error_message);
+        if (data.status && ['succeeded', 'failed', 'cancelled'].includes(data.status)) {
+          stopped = true;
+          es.close();
+        }
+      } catch {
+        // Ignore malformed SSE chunks
       }
     };
     es.onerror = () => es.close();
@@ -220,36 +251,58 @@ export function WorkbenchView({
   }, [activeRunId]);
 
   async function handleValidate() {
-    const res = await api.validateStrategy(draftCode);
-    setValidationMsg(res.valid ? '语法与安全白名单校验通过' : `校验失败: ${res.error ?? '未知错误'}`);
+    try {
+      const res = await api.validateStrategy(draftCode);
+      setValidationMsg(res.valid ? '语法与安全白名单校验通过' : `校验失败: ${res.error ?? '未知错误'}`);
+    } catch (err) {
+      setValidationMsg(`校验请求失败: ${String(err)}`);
+    }
   }
 
   async function handleSaveDraft() {
     if (!selectedStrategy || selectedStrategy.readonly) return;
-    await api.updateStrategy(selectedStrategy.id, {
-      name: draftName,
-      description: selectedStrategy.description,
-      code: draftCode,
-    });
-    setValidationMsg('草稿已保存');
-    await onStrategiesChanged();
+    try {
+      await api.updateStrategy(selectedStrategy.id, {
+        name: draftName,
+        description: selectedStrategy.description,
+        code: draftCode,
+        supported_instruments: selectedStrategy.supported_instruments,
+        default_timeframe: selectedStrategy.default_timeframe,
+      });
+      setValidationMsg('草稿已保存');
+      await onStrategiesChanged();
+    } catch (err) {
+      setValidationMsg(`保存失败: ${String(err)}`);
+      throw err;
+    }
   }
 
   async function handleCreateNew(baseCode?: string, baseName?: string) {
-    const created = await api.createStrategy({
-      name: baseName ? `${baseName} (副本)` : '新建黄金策略',
-      description: '页面编辑策略',
-      code: baseCode ?? STARTER_STRATEGY_CODE,
-    });
-    await onStrategiesChanged();
-    setSelectedId(created.id);
+    try {
+      const created = await api.createStrategy({
+        name: baseName ? `${baseName} (副本)` : '新建黄金策略',
+        description: '页面编辑策略',
+        code: baseCode ?? STARTER_STRATEGY_CODE,
+      });
+      await onStrategiesChanged();
+      setSelectedId(created.id);
+    } catch (err) {
+      setValidationMsg(`创建策略失败: ${String(err)}`);
+    }
   }
 
   async function handleDeleteDraft() {
     if (!selectedStrategy || selectedStrategy.readonly) return;
-    await api.deleteStrategy(selectedStrategy.id);
-    await onStrategiesChanged();
-    setSelectedId(strategies[0]?.id ?? '');
+    if (!window.confirm(`确认删除策略「${selectedStrategy.name}」吗？此操作不可撤销。`)) return;
+    const deletedId = selectedStrategy.id;
+    try {
+      await api.deleteStrategy(deletedId);
+      await onStrategiesChanged();
+      const fallback = strategies.find((s) => s.id !== deletedId);
+      setSelectedId(fallback?.id ?? '');
+    } catch (err) {
+      setValidationMsg(`删除失败: ${String(err)}`);
+    }
   }
 
   async function handleRunBacktest() {

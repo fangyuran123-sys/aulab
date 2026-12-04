@@ -165,6 +165,9 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
   }, []);
 
   async function handleSaveAll(clearToken = false) {
+    if (clearToken && !window.confirm('确认清除已保存的 Telegram Bot Token 吗？清除后将无法推送信号。')) {
+      return;
+    }
     setBusy(true);
     setStatusMsg('');
     setErrorMsg('');
@@ -174,10 +177,10 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
         bot_token: !clearToken && botTokenInput.trim() ? botTokenInput.trim() : null,
         clear_bot_token: clearToken,
         chat_id: defaultChatId.trim(),
-        datasource_id: defaultDsId,
-        contract: 'XAUUSD.OTC',
-        manual_lots: 0.04,
-        lot_oz: 100,
+        datasource_id: cfg?.datasource_id || defaultDsId,
+        contract: cfg?.contract || 'XAUUSD.OTC',
+        manual_lots: cfg?.manual_lots ?? 0.04,
+        lot_oz: cfg?.lot_oz ?? 100,
         poll_interval_sec: pollSec,
         watches,
       });
@@ -477,6 +480,7 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
                         <option value="1m">1m</option>
                         <option value="5m">5m</option>
                         <option value="15m">15m</option>
+                        <option value="30m">30m</option>
                         <option value="1h">1h</option>
                       </select>
                     </label>

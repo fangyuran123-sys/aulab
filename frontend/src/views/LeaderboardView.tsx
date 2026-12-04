@@ -620,7 +620,7 @@ export function LeaderboardView({
           {top3.map((row, idx) => {
             const medal = idx === 0 ? '🥇 第 1 名' : idx === 1 ? '🥈 第 2 名' : '🥉 第 3 名';
             const primary = formatPrimaryMetric(row, rankMode);
-            const liveTf = (['1m', '5m', '15m', '1h'].includes(row.entry.timeframe)
+            const liveTf = (['1m', '5m', '15m', '30m', '1h'].includes(row.entry.timeframe)
               ? row.entry.timeframe
               : '1h') as LiveChartPreset['timeframe'];
             return (
@@ -751,7 +751,7 @@ export function LeaderboardView({
                 scoredRows.map((row, idx) => {
                   const e = row.entry;
                   const medal = idx === 0 ? '🥇 1' : idx === 1 ? '🥈 2' : idx === 2 ? '🥉 3' : String(idx + 1);
-                  const liveTf = (['1m', '5m', '15m', '1h'].includes(e.timeframe)
+                  const liveTf = (['1m', '5m', '15m', '30m', '1h'].includes(e.timeframe)
                     ? e.timeframe
                     : '1h') as LiveChartPreset['timeframe'];
                   const paramEntries = Object.entries(e.params);

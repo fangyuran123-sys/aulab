@@ -415,7 +415,7 @@ export interface TelegramWatchTarget {
   strategy_id: string;
   datasource_id: string;
   contract: string;
-  timeframe: '1m' | '5m' | '15m' | '1h';
+  timeframe: '1m' | '5m' | '15m' | '30m' | '1h';
   chat_id: string;
   manual_lots: number;
   lot_oz: number;

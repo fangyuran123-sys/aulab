@@ -208,19 +208,32 @@ export function SweepView({
   }, [activeSweepId]);
 
   const scannedAxes = useMemo(() => axes.filter((a) => a.mode !== 'fixed'), [axes]);
+  const activeHeatmapAxes = useMemo(() => {
+    const detailAxes = sweepDetail?.config?.axes?.filter((a) => a.mode !== 'fixed');
+    if (detailAxes && detailAxes.length >= 2) return detailAxes;
+    return scannedAxes;
+  }, [sweepDetail?.config?.axes, scannedAxes]);
   const estimatedCombos = useMemo(
     () => axes.reduce((acc, a) => acc * countAxisValues(a), 1),
     [axes],
   );
 
   useEffect(() => {
-    if (scannedAxes.length >= 2) {
-      if (!scannedAxes.some((a) => a.name === heatX)) setHeatX(scannedAxes[0].name);
-      if (!scannedAxes.some((a) => a.name === heatY) || heatX === heatY) {
-        setHeatY(scannedAxes[1].name);
-      }
+    if (activeHeatmapAxes.length >= 2) {
+      const nextX = activeHeatmapAxes.some((a) => a.name === heatX)
+        ? heatX
+        : activeHeatmapAxes[0].name;
+      const nextY =
+        activeHeatmapAxes.some((a) => a.name === heatY) && heatY !== nextX
+          ? heatY
+          : (activeHeatmapAxes.find((a) => a.name !== nextX)?.name ?? activeHeatmapAxes[1].name);
+      if (nextX !== heatX) setHeatX(nextX);
+      if (nextY !== heatY) setHeatY(nextY);
+    } else {
+      if (heatX) setHeatX('');
+      if (heatY) setHeatY('');
     }
-  }, [scannedAxes]);
+  }, [activeHeatmapAxes, heatX, heatY]);
 
   useEffect(() => {
     const container = heatmapRef.current;
@@ -691,20 +704,20 @@ export function SweepView({
 
       {sweepDetail?.result && (
         <>
-          {scannedAxes.length >= 2 && (
+          {activeHeatmapAxes.length >= 2 && (
             <section className="card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                 <strong>二维参数高原热力图（样本内最佳得分）</strong>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <select value={heatX} onChange={(e) => setHeatX(e.target.value)} style={{ width: 150 }}>
-                    {scannedAxes.map((a) => (
+                    {activeHeatmapAxes.map((a) => (
                       <option key={a.name} value={a.name}>
                         X: {a.name}
                       </option>
                     ))}
                   </select>
                   <select value={heatY} onChange={(e) => setHeatY(e.target.value)} style={{ width: 150 }}>
-                    {scannedAxes.map((a) => (
+                    {activeHeatmapAxes.map((a) => (
                       <option key={a.name} value={a.name}>
                         Y: {a.name}
                       </option>
@@ -854,19 +867,21 @@ export function SweepView({
                           onClick={(e) => {
                             e.stopPropagation();
                             const cfg = sweepDetail.config;
-                            onApplyToWorkbench({
-                              strategy_id: cfg.strategy_id,
-                              instrument: cfg.instrument,
-                              datasource_id: cfg.datasource_id,
-                              contract_mode: cfg.contract_mode,
-                              contract: cfg.contract ?? null,
-                              roll_adjust: cfg.roll_adjust,
-                              timeframe: cfg.timeframe,
-                              start_date: cfg.start_time.slice(0, 10),
-                              end_date: cfg.end_time.slice(0, 10),
-                              params: t.params,
-                              cost: cfg.cost_override ?? costModel ?? instruments[0].default_cost,
-                            });
+                              const fallbackCost = cfg.cost_override ?? costModel ?? instruments[0]?.default_cost;
+                              if (!fallbackCost) return;
+                              onApplyToWorkbench({
+                                strategy_id: cfg.strategy_id,
+                                instrument: cfg.instrument,
+                                datasource_id: cfg.datasource_id,
+                                contract_mode: cfg.contract_mode,
+                                contract: cfg.contract ?? null,
+                                roll_adjust: cfg.roll_adjust,
+                                timeframe: cfg.timeframe,
+                                start_date: cfg.start_time.slice(0, 10),
+                                end_date: cfg.end_time.slice(0, 10),
+                                params: t.params,
+                                cost: fallbackCost,
+                              });
                           }}
                         >
                           应用回工作台

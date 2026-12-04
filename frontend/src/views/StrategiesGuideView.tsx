@@ -557,7 +557,7 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
 const CATEGORIES = ['全部', '趋势跟踪', '日内突破', '均值回归'] as const;
 
 function eaDownloadUrl(filename: string): string {
-  return `/api/ea/download/${encodeURIComponent(filename)}`;
+  return `/api/ea/download/${encodeURIComponent(filename)}?mode=netting`;
 }
 
 export function StrategiesGuideView({
@@ -850,7 +850,7 @@ export function StrategiesGuideView({
             const tf = (['1m', '5m', '15m', '1h', '1d'].includes(s.default_timeframe)
               ? s.default_timeframe
               : '1h') as WorkbenchPreset['timeframe'];
-            const liveTf = (['1m', '5m', '15m', '1h'].includes(s.default_timeframe)
+            const liveTf = (['1m', '5m', '15m', '30m', '1h'].includes(s.default_timeframe)
               ? s.default_timeframe
               : '1h') as LiveChartPreset['timeframe'];
 

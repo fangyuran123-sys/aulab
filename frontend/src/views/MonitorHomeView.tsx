@@ -110,6 +110,8 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
   const [aiError, setAiError] = useState<string>('');
 
   const clockOffsetRef = useRef<number>(0);
+  const hasBoardRef = useRef<boolean>(false);
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!datasourceId && defaultDsId) {
@@ -129,48 +131,64 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
 
   const fetchBoard = useCallback(
     async (opts?: { force?: boolean; silent?: boolean }) => {
+      fetchAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      fetchAbortRef.current = ctrl;
+
       if (!opts?.silent) {
-        if (board === null) setLoading(true);
+        if (!hasBoardRef.current) setLoading(true);
         else setRefreshing(true);
       }
       setError('');
       try {
-        const res = await api.getMonitorBoard({
-          datasource_id: datasourceId || undefined,
-          min_tier: minTier,
-          include_ids: pinnedIds,
-          force_refresh: opts?.force,
-        });
+        const res = await api.getMonitorBoard(
+          {
+            datasource_id: datasourceId || undefined,
+            min_tier: minTier,
+            include_ids: pinnedIds,
+            force_refresh: opts?.force,
+          },
+          ctrl.signal,
+        );
+        if (ctrl.signal.aborted) return;
+        hasBoardRef.current = true;
         setBoard(res);
         const srvMs = Date.parse(res.server_time);
         if (!Number.isNaN(srvMs)) {
           clockOffsetRef.current = srvMs - Date.now();
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setError(String(err));
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [datasourceId, minTier, pinnedKey, board],
+    [datasourceId, minTier, pinnedKey],
   );
 
-  // Initial load & datasource/tier/pin switch
+  // Initial load & datasource/tier/pin switch (avoid double-fetch before defaultDsId settles)
   useEffect(() => {
+    if (!datasourceId && defaultDsId) return;
     void fetchBoard({ silent: false });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [datasourceId, minTier, pinnedKey]);
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, [datasourceId, defaultDsId, fetchBoard]);
 
   // Auto-polling timer
   useEffect(() => {
     if (pollSec <= 0) return undefined;
+    if (!datasourceId && defaultDsId) return undefined;
     const id = window.setInterval(() => {
       void fetchBoard({ silent: true });
     }, pollSec * 1000);
     return () => window.clearInterval(id);
-  }, [pollSec, fetchBoard]);
+  }, [pollSec, datasourceId, defaultDsId, fetchBoard]);
 
   // Live 1s countdown to next bar close
   useEffect(() => {
@@ -591,7 +609,7 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
         {/* Right Sidebar: 6-Layer Quantitative Consensus & Market Judgment Panel */}
         <aside className="monitor-sidebar" aria-label="市场研判与状态梳理">
           {!summary ? (
-            <div className="card monitor-side-card">正在聚合 16 策略实时信号与市场结构…</div>
+            <div className="card monitor-side-card">正在聚合全部入围策略实时信号与市场结构…</div>
           ) : (
             <>
               {/* Layer 1: Score-Weighted Consensus Thermometer & S-Tier Alignment */}

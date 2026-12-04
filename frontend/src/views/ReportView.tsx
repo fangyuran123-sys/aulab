@@ -28,10 +28,14 @@ export function ReportView({ runId, isDark }: Props) {
 
   useEffect(() => {
     if (!runId) return;
+    let cancelled = false;
     setError('');
+    setDetail(null);
+    setBars([]);
     void (async () => {
       try {
         const d = await api.getBacktest(runId);
+        if (cancelled) return;
         setDetail(d);
         if (d.status === 'succeeded') {
           const allBars: OhlcvBar[] = [];
@@ -40,17 +44,21 @@ export function ReportView({ runId, isDark }: Props) {
           let total = 1;
           while (offset < total) {
             const page = await api.getBacktestBars(runId, offset, pageSize);
+            if (cancelled) return;
             total = page.total;
             allBars.push(...page.bars);
             if (page.bars.length === 0) break;
             offset += page.bars.length;
           }
-          setBars(allBars);
+          if (!cancelled) setBars(allBars);
         }
       } catch (err) {
-        setError(String(err));
+        if (!cancelled) setError(String(err));
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [runId]);
 
   useEffect(() => {
@@ -106,7 +114,15 @@ export function ReportView({ runId, isDark }: Props) {
     series.setMarkers(markers);
     chart.timeScale().fitContent();
 
+    const ro = new ResizeObserver(() => {
+      if (container.clientWidth > 0) {
+        chart.applyOptions({ width: container.clientWidth });
+      }
+    });
+    ro.observe(container);
+
     return () => {
+      ro.disconnect();
       chartApiRef.current = null;
       chart.remove();
     };
@@ -225,14 +241,18 @@ export function ReportView({ runId, isDark }: Props) {
   }
 
   function exportCsv(filename: string, headers: string[], rows: Array<Array<string | number>>) {
-    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const esc = (v: string | number) => {
+      const s = String(v);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csv = ['\uFEFF' + headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   if (!runId) {

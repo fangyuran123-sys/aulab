@@ -353,23 +353,32 @@ export function LiveChartView({
     return () => window.clearInterval(timer);
   }, [snapshot]);
 
+  const fetchAbortRef = useRef<AbortController | null>(null);
+
   async function refreshChart() {
     if (!datasourceId || !strategyId) return;
+    fetchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    fetchAbortRef.current = ctrl;
     setLoading(true);
     setError('');
     try {
-      const data = await api.fetchLiveChart({
-        datasource_id: datasourceId,
-        instrument: 'XAU',
-        contract: 'XAUUSD.OTC',
-        timeframe,
-        strategy_id: strategyId,
-        params,
-        lookback_days: timeframe === '1h' ? 20 : 12,
-        manual_lots: manualLots,
-        lot_oz: 100,
-        trade_start_time: tradeStartTime,
-      });
+      const data = await api.fetchLiveChart(
+        {
+          datasource_id: datasourceId,
+          instrument: 'XAU',
+          contract: 'XAUUSD.OTC',
+          timeframe,
+          strategy_id: strategyId,
+          params,
+          lookback_days: timeframe === '1h' ? 20 : 12,
+          manual_lots: manualLots,
+          lot_oz: 100,
+          trade_start_time: tradeStartTime,
+        },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted) return;
       clockOffsetRef.current = new Date(data.server_time).getTime() - Date.now();
       setSnapshot(data);
 
@@ -398,25 +407,43 @@ export function LiveChartView({
         }
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setError(String(err));
     } finally {
-      setLoading(false);
+      if (!ctrl.signal.aborted) setLoading(false);
     }
   }
 
   useEffect(() => {
     if (!datasourceId || !strategyId) return;
-    void refreshChart();
-    if (pollSec <= 0) return;
-    const timer = window.setInterval(() => {
+    // Brief debounce prevents firing redundant /api/live-chart requests on every param keystroke.
+    const debounceId = window.setTimeout(() => {
       void refreshChart();
-    }, pollSec * 1000);
-    return () => window.clearInterval(timer);
+    }, 180);
+    const timer =
+      pollSec > 0
+        ? window.setInterval(() => {
+            void refreshChart();
+          }, pollSec * 1000)
+        : undefined;
+    return () => {
+      window.clearTimeout(debounceId);
+      if (timer !== undefined) window.clearInterval(timer);
+      fetchAbortRef.current?.abort();
+    };
   }, [datasourceId, strategyId, timeframe, params, manualLots, pollSec, tradeStartTime]);
 
   useEffect(() => {
     const container = chartWrapRef.current;
-    if (!container || !snapshot || snapshot.bars.length === 0) return;
+    if (!container) return;
+    if (!snapshot || snapshot.bars.length === 0) {
+      chartApiRef.current?.remove();
+      chartApiRef.current = null;
+      structureKeyRef.current = '';
+      overlaySeriesRef.current = [];
+      priceLinesRef.current = [];
+      return;
+    }
 
     const overlaySignature = snapshot.overlays.map((o) => o.name).join('|');
     const nextKey = `${snapshot.strategy_id}:${snapshot.timeframe}:${isDark ? 'dark' : 'light'}:${overlaySignature}`;
@@ -619,7 +646,14 @@ export function LiveChartView({
 
   function focusSignalBar(barUnix: number) {
     if (!chartApiRef.current) return;
-    const pad = timeframe === '1h' ? 3600 * 36 : timeframe === '15m' ? 900 * 48 : 300 * 60;
+    const pad =
+      timeframe === '1h'
+        ? 3600 * 36
+        : timeframe === '30m'
+          ? 1800 * 42
+          : timeframe === '15m'
+            ? 900 * 48
+            : 300 * 60;
     chartApiRef.current.timeScale().setVisibleRange({
       from: (barUnix - pad) as Time,
       to: (barUnix + Math.floor(pad / 3)) as Time,

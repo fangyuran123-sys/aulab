@@ -612,7 +612,8 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
                 ) : (
                   <select value={rollAdjust} onChange={(e) => setRollAdjust(e.target.value as RollAdjustMethod)}>
                     <option value="backward_additive">主力连续 · 后复权</option>
-                    <option value="none">主力连续 · 不复权</option>
+                    <option value="ratio">主力连续 · 比例复权</option>
+                    <option value="raw">主力连续 · 不复权</option>
                   </select>
                 )}
               </label>

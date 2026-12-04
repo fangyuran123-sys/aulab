@@ -75,17 +75,27 @@ export function HistoryDataSourcesView({
 
   async function handleCreateDs() {
     if (!newDs.name.trim()) return;
-    await api.createDatasource({
-      ...newDs,
-      oi_col: newDs.oi_col?.trim() ? newDs.oi_col.trim() : null,
-    });
-    setNewDs({ ...newDs, name: '' });
-    await onDatasourcesChanged();
+    try {
+      await api.createDatasource({
+        ...newDs,
+        oi_col: newDs.oi_col?.trim() ? newDs.oi_col.trim() : null,
+      });
+      setNewDs({ ...newDs, name: '' });
+      setPreviewMsg('数据源映射已添加');
+      await onDatasourcesChanged();
+    } catch (err) {
+      setPreviewMsg(`新增数据源失败: ${String(err)}`);
+    }
   }
 
   async function handleDeleteDs(id: string) {
-    await api.deleteDatasource(id);
-    await onDatasourcesChanged();
+    if (!window.confirm('确认删除该数据源配置吗？')) return;
+    try {
+      await api.deleteDatasource(id);
+      await onDatasourcesChanged();
+    } catch (err) {
+      setPreviewMsg(`删除数据源失败: ${String(err)}`);
+    }
   }
 
   return (
