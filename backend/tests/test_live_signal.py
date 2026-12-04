@@ -303,3 +303,70 @@ def test_telegram_config_api_masking_and_monitor_dedup(
     assert "0.08" in sent_messages[2][2]
     assert check_and_notify_once(store, settings, now_utc=t_spike_closed) == 0
     assert len(sent_messages) == 3
+
+
+def test_dual_engine_partial_reduce_preserves_long_state_and_sl_side() -> None:
+    """Reducing +2 LONG -> +1 LONG via set_target_position must NOT flip state to SHORT."""
+    code = """
+from aulab.sdk import BaseGoldStrategy
+
+class DualReduceStrategy(BaseGoldStrategy):
+    strategy_id = "test_dual_reduce"
+    strategy_name = "Dual Reduce Test"
+    default_timeframe = "15m"
+
+    def on_bar(self) -> None:
+        i = len(self.data)
+        if i == 10:
+            self.set_target_position(2, "both_legs_long")
+        elif i == 15:
+            self.set_target_position(1, "one_leg_exit")
+"""
+    df = _synthetic_xau_15m_df(25, spike_last_bar=False)
+    last_ts = df.iloc[-1]["timestamp"].to_pydatetime()
+    snap = build_live_chart_snapshot(
+        raw_df=df,
+        strategy_code=code,
+        instrument="XAU",
+        contract="XAUUSD.OTC",
+        timeframe="15m",
+        source_timeframe="15m",
+        now_utc=last_ts + timedelta(minutes=20),
+    )
+    assert snap.position_state == "LONG"
+    assert len(snap.signals) == 2
+    reduce_sig = snap.signals[-1]
+    assert "多头减仓" in (reduce_sig.order_type or "")
+    assert reduce_sig.sl_price is not None and reduce_sig.sl_price < reduce_sig.price
+
+
+def test_live_chart_guards_incomplete_resampled_bar_on_pg_lag() -> None:
+    """When PG 1m ingestion lags by 10s past the hour, the incomplete 1h bar must stay forming."""
+    base = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+    # 12:00..13:58 (missing 13:59 sub-bar of the 13:00 1h bucket)
+    rows = [
+        {
+            "timestamp": base + timedelta(minutes=i),
+            "contract": "XAUUSD.OTC",
+            "open": 4000.0,
+            "high": 4002.0,
+            "low": 3998.0,
+            "close": 4001.0,
+            "volume": 100.0,
+            "open_interest": float("nan"),
+        }
+        for i in range(119)
+    ]
+    df = pd.DataFrame(rows)
+    code = _builtin_to_summary("builtin_dual_ma_ema200").code
+    # Wall clock is 14:00:10 UTC (10s past 13:00 bar close, while 13:59 sub-bar hasn't landed yet)
+    snap = build_live_chart_snapshot(
+        raw_df=df,
+        strategy_code=code,
+        instrument="XAU",
+        contract="XAUUSD.OTC",
+        timeframe="1h",
+        source_timeframe="1m",
+        now_utc=datetime(2026, 11, 10, 14, 0, 10, tzinfo=UTC),
+    )
+    assert snap.is_forming_bar is True

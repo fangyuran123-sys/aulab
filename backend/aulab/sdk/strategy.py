@@ -181,16 +181,25 @@ class BaseGoldStrategy(bt.Strategy):
             return max(0, int(budget // margin_per_lot))
         return 1
 
-    def _record_signal(self, action: str, reason: str = "") -> None:
+    def _record_signal(
+        self,
+        action: str,
+        reason: str = "",
+        prev_pos: int | None = None,
+        target_pos: int | None = None,
+    ) -> None:
         if len(self.data) > 0:
-            self.signal_events.append(
-                {
-                    "timestamp": self.bar_datetime(),
-                    "action": action,
-                    "price": float(self.data.close[0]),
-                    "reason": reason,
-                }
-            )
+            ev: dict[str, Any] = {
+                "timestamp": self.bar_datetime(),
+                "action": action,
+                "price": float(self.data.close[0]),
+                "reason": reason,
+            }
+            if prev_pos is not None:
+                ev["prev_pos"] = prev_pos
+            if target_pos is not None:
+                ev["target_pos"] = target_pos
+            self.signal_events.append(ev)
 
     def open_long(self, size: float | None = None, pct: float | None = None) -> bt.Order | None:
         if self._active_order_ref is not None:
@@ -198,10 +207,12 @@ class BaseGoldStrategy(bt.Strategy):
         lots = self._resolve_size(size, pct)
         if lots <= 0:
             return None
+        cur = int(round(self.position.size))
+        target = lots if cur < 0 else cur + lots
         order = self.order_target_size(target=lots) if self.position.size < 0 else self.buy(size=lots)
         if order is not None:
             self._active_order_ref = order.ref
-            self._record_signal("BUY")
+            self._record_signal("BUY", prev_pos=cur, target_pos=target)
         return order
 
     def open_short(self, size: float | None = None, pct: float | None = None) -> bt.Order | None:
@@ -210,10 +221,12 @@ class BaseGoldStrategy(bt.Strategy):
         lots = self._resolve_size(size, pct)
         if lots <= 0:
             return None
+        cur = int(round(self.position.size))
+        target = -lots if cur > 0 else cur - lots
         order = self.order_target_size(target=-lots) if self.position.size > 0 else self.sell(size=lots)
         if order is not None:
             self._active_order_ref = order.ref
-            self._record_signal("SELL")
+            self._record_signal("SELL", prev_pos=cur, target_pos=target)
         return order
 
     def close_position(self, reason: str | None = None) -> bt.Order | None:
@@ -221,10 +234,11 @@ class BaseGoldStrategy(bt.Strategy):
             return None
         if reason:
             self.log(f"Close position: {reason}")
+        cur = int(round(self.position.size))
         order = self.close()
         if order is not None:
             self._active_order_ref = order.ref
-            self._record_signal("CLOSE", reason or "")
+            self._record_signal("CLOSE", reason or "", prev_pos=cur, target_pos=0)
         return order
 
     def set_target_position(self, target: int, reason: str = "") -> bt.Order | None:
@@ -239,7 +253,7 @@ class BaseGoldStrategy(bt.Strategy):
         order = self.order_target_size(target=target)
         if order is not None:
             self._active_order_ref = order.ref
-            self._record_signal("BUY" if target > cur else "SELL", reason)
+            self._record_signal("BUY" if target > cur else "SELL", reason, prev_pos=cur, target_pos=target)
         return order
 
     def is_placeholder_bar(self) -> bool:

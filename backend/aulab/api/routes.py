@@ -67,7 +67,12 @@ from aulab.engine.monitor_board import build_monitor_board
 from aulab.engine.portfolio import PortfolioLegInput, analyze_portfolio_legs
 from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
 from aulab.engine.sweep import expand_param_combinations
-from aulab.engine.telegram_notifier import mask_bot_token, send_telegram_message
+from aulab.engine.telegram_notifier import (
+    _PENDING_BOOTSTRAP_PREFIX,
+    _TG_STATE_LOCK,
+    mask_bot_token,
+    send_telegram_message,
+)
 from aulab.engine.worker import cancel_run_subprocess, run_job_in_subprocess
 from aulab.strategies.builtin import BUILTIN_STRATEGIES
 
@@ -1065,13 +1070,16 @@ def get_telegram_config(request: Request) -> TelegramConfigView:
 def update_telegram_config(body: TelegramConfigUpdate, request: Request) -> TelegramConfigView:
     """Save Telegram credentials and watched strategy list in the state database."""
     store = _store(request)
-    with store.session() as db:
-        for w in body.watches:
-            _resolve_strategy_and_ds(w.strategy_id, w.datasource_id, w.timeframe, store)
+    for w in body.watches:
+        _resolve_strategy_and_ds(w.strategy_id, w.datasource_id, w.timeframe, store)
+    with _TG_STATE_LOCK, store.session() as db:
         row = db.get(TelegramAlertConfigRow, "default")
         if row is None:
             row = TelegramAlertConfigRow(id="default")
             db.add(row)
+        old_watches = json.loads(row.watches_json or "[]")
+        old_watch_ids = {str(w.get("id")) for w in old_watches if isinstance(w, dict) and w.get("id")}
+
         if body.clear_bot_token:
             row.bot_token = ""
         elif body.bot_token is not None and body.bot_token.strip():
@@ -1084,8 +1092,19 @@ def update_telegram_config(body: TelegramConfigUpdate, request: Request) -> Tele
         row.lot_oz = float(body.lot_oz)
         row.poll_interval_sec = int(body.poll_interval_sec)
         row.watches_json = json.dumps([w.model_dump(mode="json") for w in body.watches])
-        # Reset bootstrap timestamp so newly added watches seed without historical alert spam.
-        row.last_checked_at = None
+
+        # Only bootstrap newly added watches without resetting last_checked_at for existing active watches.
+        if row.last_checked_at is not None:
+            new_watch_ids = [w.id for w in body.watches if w.id not in old_watch_ids]
+            if new_watch_ids:
+                seen_ids: list[str] = json.loads(row.sent_signal_ids_json or "[]")
+                seen_set = set(seen_ids)
+                for wid in new_watch_ids:
+                    marker = f"{_PENDING_BOOTSTRAP_PREFIX}{wid}"
+                    if marker not in seen_set:
+                        seen_ids.append(marker)
+                        seen_set.add(marker)
+                row.sent_signal_ids_json = json.dumps(seen_ids[-300:])
         row.last_error = None
         db.commit()
         db.refresh(row)
@@ -1990,6 +2009,12 @@ def review_live_monitor_board_ai(
     include_ids: str | None = Query(default=None),
 ) -> MonitorAiReviewResponse:
     """Optional on-demand StartLux-Decision macro synthesis of the monitor dashboard."""
+    settings = _settings(request)
+    if not settings.decision_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="StartLux-Decision AI 复核未启用（请在 .env 中配置 AULAB_DECISION_ENABLED=true）",
+        )
     parsed_includes = (
         [s.strip() for s in include_ids.split(",") if s.strip()] if include_ids else None
     )
@@ -2003,6 +2028,6 @@ def review_live_monitor_board_ai(
         force_refresh=False,
     )
     try:
-        return review_monitor_board(board, _settings(request))
+        return review_monitor_board(board, settings)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"AI 宏观复核暂不可用: {exc}") from exc

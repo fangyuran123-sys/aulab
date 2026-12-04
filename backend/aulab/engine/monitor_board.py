@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
 from datetime import UTC, datetime, timedelta
 from statistics import median
 from typing import Any
@@ -9,7 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from aulab.data.session import TIMEFRAME_MINUTES, ensure_utc, resample_bars
+from aulab.data.session import TIMEFRAME_MINUTES, assign_trading_day, ensure_utc, resample_bars
 from aulab.domain import (
     INSTRUMENT_PRESETS,
     InstrumentCode,
@@ -88,14 +90,44 @@ _SHORT_TERM_SCOUTS: tuple[tuple[str, str, str], ...] = (
     ("builtin_kobe_7in1", "小科比7合1", "30m"),
 )
 
-# In-memory cache of closed-bar batch evaluation keyed by (ds, contract, closed_unix, scout_closed_unix, arena_id, min_tier, max_items, include_ids).
+# Thread-safe in-memory caches split between primary strategy tiles (1h) and short-term scouts (15m/30m)
+# so 15m scout closes never force re-evaluation of all 1h strategies.
+_BOARD_CACHE_LOCK = threading.Lock()
 _BOARD_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_SCOUT_CACHE: dict[tuple[Any, ...], tuple[list[MonitorScoutItem], bool]] = {}
 _MAX_CACHE_ENTRIES = 8
 
 
 def clear_monitor_cache() -> None:
     """Clear cached closed-bar monitor evaluations (primarily for tests)."""
-    _BOARD_CACHE.clear()
+    with _BOARD_CACHE_LOCK:
+        _BOARD_CACHE.clear()
+        _SCOUT_CACHE.clear()
+
+
+def _is_bar_forming(
+    latest_bar_time: datetime,
+    now: datetime,
+    timeframe: str,
+    instrument: InstrumentCode,
+    source_timeframe: str,
+    latest_raw_ts: datetime,
+    was_resampled: bool = False,
+) -> tuple[bool, datetime]:
+    """Determine if the latest bar is still forming, handling 1d right-labeled bars and PG lag."""
+    tf_min = TIMEFRAME_MINUTES.get(timeframe, 60)
+    if timeframe == "1d":
+        bar_close_time = latest_bar_time + timedelta(minutes=tf_min)
+        forming = assign_trading_day(latest_bar_time, instrument) == assign_trading_day(now, instrument)
+        return forming, bar_close_time
+    bar_close_time = latest_bar_time + timedelta(minutes=tf_min)
+    forming = now < bar_close_time
+    src_min = TIMEFRAME_MINUTES.get(source_timeframe, 1)
+    if not forming and was_resampled and src_min < tf_min:
+        expected_last_subbar = bar_close_time - timedelta(minutes=src_min)
+        if latest_raw_ts < expected_last_subbar and (now - bar_close_time) <= timedelta(seconds=60):
+            forming = True
+    return forming, bar_close_time
 
 
 def _percentile_score(values: list[float], target: float) -> float:
@@ -799,10 +831,16 @@ def build_monitor_board(
         resampled_by_tf[tf] = df_tf
 
     primary_df = resampled_by_tf[primary_tf]
-    primary_minutes = TIMEFRAME_MINUTES.get(primary_tf, 60)
     latest_bar_time = ensure_utc(primary_df["timestamp"].iloc[-1].to_pydatetime())
-    bar_close_time = latest_bar_time + timedelta(minutes=primary_minutes)
-    is_primary_forming = now < bar_close_time
+    is_primary_forming, bar_close_time = _is_bar_forming(
+        latest_bar_time,
+        now,
+        primary_tf,
+        instrument,
+        source_timeframe,
+        latest_raw_ts,
+        was_resampled=(len(ordered_raw) > len(primary_df)),
+    )
     primary_closed_df = (
         primary_df.iloc[:-1].reset_index(drop=True)
         if is_primary_forming and len(primary_df) > 1
@@ -820,7 +858,7 @@ def build_monitor_board(
         else 0.0
     )
 
-    # Track 15m bar close timestamp so short-term scout radar refreshes every 15m close
+    # Track 15m bar close timestamp separately so scout radar refreshes every 15m without invalidating 1h tiles.
     scout_closed_unix = 0
     if src_min <= 15:
         latest_15m_bucket = int(latest_raw_ts.timestamp()) // 900 * 900
@@ -829,26 +867,22 @@ def build_monitor_board(
         else:
             scout_closed_unix = latest_15m_bucket
 
+    custom_map = custom_code_by_id or {}
+    custom_sig = hashlib.sha256(
+        "".join(f"{k}:{custom_map[k]}" for k in sorted(custom_map)).encode("utf-8")
+    ).hexdigest()[:12] if custom_map else ""
+
     cache_key = (
         datasource_id,
         contract,
         last_closed_unix,
-        scout_closed_unix,
         arena_id or "",
         min_tier,
         max_items,
         norm_include,
+        custom_sig,
     )
-    if not force_refresh and cache_key in _BOARD_CACHE:
-        return _refresh_cached_board(
-            _BOARD_CACHE[cache_key],
-            now=now,
-            last_price=last_price,
-            latest_bar_time=latest_bar_time,
-            bar_close_time=bar_close_time,
-            change_24h_pct=change_24h_pct,
-            atr_value=primary_atr,
-        )
+    scout_key = (datasource_id, contract, scout_closed_unix, source_timeframe)
 
     preset = INSTRUMENT_PRESETS[instrument]
     signal_cost = TradingCostModel(
@@ -862,17 +896,58 @@ def build_monitor_board(
         slippage_value=0.0,
     )
 
+    with _BOARD_CACHE_LOCK:
+        cached_payload = None if force_refresh else _BOARD_CACHE.get(cache_key)
+        cached_scouts = None if force_refresh else _SCOUT_CACHE.get(scout_key)
+
+    if cached_payload is not None:
+        if cached_scouts is not None:
+            sc_items, sc_avail = cached_scouts
+        else:
+            sc_items, sc_avail, _ = _evaluate_short_term_scouts(
+                ordered_raw=ordered_raw,
+                instrument=instrument,
+                source_timeframe=source_timeframe,
+                now=now,
+                last_price=last_price,
+                signal_cost=signal_cost,
+            )
+            with _BOARD_CACHE_LOCK:
+                if len(_SCOUT_CACHE) >= _MAX_CACHE_ENTRIES:
+                    _SCOUT_CACHE.pop(next(iter(_SCOUT_CACHE)), None)
+                _SCOUT_CACHE[scout_key] = (sc_items, sc_avail)
+        refreshed_payload = {
+            **cached_payload,
+            "scouts": sc_items,
+            "scouts_available": sc_avail,
+        }
+        return _refresh_cached_board(
+            refreshed_payload,
+            now=now,
+            last_price=last_price,
+            latest_bar_time=latest_bar_time,
+            bar_close_time=bar_close_time,
+            change_24h_pct=change_24h_pct,
+            atr_value=primary_atr,
+        )
+
     ea_sids = ea_strategy_ids or set()
-    custom_map = custom_code_by_id or {}
     tiles: list[MonitorTileItem] = []
     all_transitions: list[MonitorTransitionEvent] = []
 
     # Precompute ATR & timestamp unix per timeframe
     tf_meta: dict[str, tuple[pd.DataFrame, pd.Series, pd.Series, dict[int, int], int, bool]] = {}
     for tf, df_tf in resampled_by_tf.items():
-        tf_min = TIMEFRAME_MINUTES.get(tf, 60)
         lt = ensure_utc(df_tf["timestamp"].iloc[-1].to_pydatetime())
-        forming = now < (lt + timedelta(minutes=tf_min))
+        forming, _ = _is_bar_forming(
+            lt,
+            now,
+            tf,
+            instrument,
+            source_timeframe,
+            latest_raw_ts,
+            was_resampled=(len(ordered_raw) > len(df_tf)),
+        )
         closed_tf = (
             df_tf.iloc[:-1].reset_index(drop=True)
             if forming and len(df_tf) > 1
@@ -975,7 +1050,21 @@ def build_monitor_board(
             if ev_unix == lc_unix:
                 is_fresh = True
 
-            if action == "BUY":
+            prev_pos = ev.get("prev_pos")
+            target_pos = ev.get("target_pos")
+            same_side_adjust = (
+                prev_pos is not None
+                and target_pos is not None
+                and prev_pos * target_pos > 0
+            )
+            if same_side_adjust:
+                # Partial reduction or same-side scale-in keeps side & entry metadata intact.
+                pos_state = "LONG" if target_pos > 0 else "SHORT"
+                if entry_price is None:
+                    entry_price = round(px, 2)
+                    entry_unix = ev_unix
+                suggested_sl = round(px - sl_dist, 2) if pos_state == "LONG" else round(px + sl_dist, 2)
+            elif action == "BUY":
                 pos_state = "LONG"
                 entry_price = round(px, 2)
                 entry_unix = ev_unix
@@ -1069,20 +1158,25 @@ def build_monitor_board(
         scouts_available=scouts_avail,
     )
 
-    # Persist to bounded in-memory cache
-    if len(_BOARD_CACHE) >= _MAX_CACHE_ENTRIES:
-        oldest_key = next(iter(_BOARD_CACHE))
-        _BOARD_CACHE.pop(oldest_key, None)
-    _BOARD_CACHE[cache_key] = {
-        "datasource_id": datasource_id,
-        "instrument": instrument,
-        "contract": contract,
-        "arena_id": arena_id,
-        "tiles": tiles,
-        "transitions": all_transitions[:12],
-        "scouts": scout_items,
-        "scouts_available": scouts_avail,
-    }
+    # Persist to bounded thread-safe in-memory caches
+    with _BOARD_CACHE_LOCK:
+        if len(_SCOUT_CACHE) >= _MAX_CACHE_ENTRIES:
+            _SCOUT_CACHE.pop(next(iter(_SCOUT_CACHE)), None)
+        _SCOUT_CACHE[scout_key] = (scout_items, scouts_avail)
+
+        if len(_BOARD_CACHE) >= _MAX_CACHE_ENTRIES:
+            oldest_key = next(iter(_BOARD_CACHE))
+            _BOARD_CACHE.pop(oldest_key, None)
+        _BOARD_CACHE[cache_key] = {
+            "datasource_id": datasource_id,
+            "instrument": instrument,
+            "contract": contract,
+            "arena_id": arena_id,
+            "tiles": tiles,
+            "transitions": all_transitions[:12],
+            "scouts": scout_items,
+            "scouts_available": scouts_avail,
+        }
 
     return MonitorBoardResponse(
         datasource_id=datasource_id,

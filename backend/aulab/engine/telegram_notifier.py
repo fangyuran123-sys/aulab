@@ -6,6 +6,7 @@ import asyncio
 import html
 import json
 import logging
+import threading
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,9 @@ from aulab.strategies.builtin import BUILTIN_STRATEGIES
 
 logger = logging.getLogger(__name__)
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_TG_STATE_LOCK = threading.Lock()
+_PENDING_BOOTSTRAP_PREFIX = "__pending_bootstrap__:"
+_TG_AI_MAX_TIMEOUT_SEC = 12.0
 
 
 def mask_bot_token(token: str) -> str:
@@ -122,6 +126,13 @@ def format_telegram_signal(
         "SELL": "🔴📉 【开空信号】",
         "CLOSE": "🟡🔔 【平仓提醒】",
     }
+    order_label = signal.order_type or ""
+    if "多头减仓" in order_label:
+        header_tag = "🟠📉 【多头减仓】"
+    elif "空头减仓" in order_label:
+        header_tag = "🟠📈 【空头减仓】"
+    else:
+        header_tag = action_map.get(signal.action, signal.action)
     ts_bj = signal.timestamp.astimezone(_SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M")
     strat_title = snapshot.strategy_name
     clean_note = rule_name.strip()
@@ -131,7 +142,7 @@ def format_telegram_signal(
         strat_display = strat_title
 
     lines = [
-        f"<b>{action_map.get(signal.action, signal.action)}黄金 {html.escape(snapshot.contract)} · {html.escape(snapshot.timeframe)}</b>",
+        f"<b>{header_tag}黄金 {html.escape(snapshot.contract)} · {html.escape(snapshot.timeframe)}</b>",
         "",
         f"📌 <b>策略</b>：{html.escape(strat_display)}",
     ]
@@ -241,7 +252,7 @@ def check_and_notify_once(
         if ds_mapping is None:
             continue
         contract = (w.contract or default_contract or ds_mapping.symbol_pattern).strip()
-        need_days = 18 if w.timeframe == "1h" else (6 if w.timeframe == "5m" else 10)
+        need_days = 25 if w.timeframe == "1h" else (6 if w.timeframe == "5m" else 10)
         key = (ds_id, contract)
         fetch_days_by_key[key] = max(fetch_days_by_key.get(key, 0), need_days)
 
@@ -260,7 +271,17 @@ def check_and_notify_once(
             errors.append(f"{ds_id}/{contract}: {exc}")
 
     sent_count = 0
+    newly_seen: list[str] = []
+    consumed_bootstraps: set[str] = set()
+    ai_settings = settings.model_copy(
+        update={"decision_timeout_sec": min(float(settings.decision_timeout_sec), _TG_AI_MAX_TIMEOUT_SEC)}
+    )
     for watch in active_watches:
+        pending_marker = f"{_PENDING_BOOTSTRAP_PREFIX}{watch.id}"
+        watch_is_bootstrap = is_bootstrap or (pending_marker in seen_set)
+        if pending_marker in seen_set:
+            consumed_bootstraps.add(pending_marker)
+
         target_chat = watch.chat_id.strip() or default_chat_id
         if not target_chat:
             errors.append(f"{watch.strategy_id}: 缺少目标 Chat ID")
@@ -304,21 +325,21 @@ def check_and_notify_once(
             continue
 
         # Bootstrap poll records existing signals without re-sending historical notifications.
-        if is_bootstrap:
+        if watch_is_bootstrap:
             seen_set.add(dedup_key)
-            seen_ids.append(dedup_key)
+            newly_seen.append(dedup_key)
             continue
 
         freshness = timedelta(minutes=TIMEFRAME_MINUTES.get(watch.timeframe, 15) * 2 + 5)
         if (now - sig.timestamp) > freshness:
             seen_set.add(dedup_key)
-            seen_ids.append(dedup_key)
+            newly_seen.append(dedup_key)
             continue
 
         ai_review: SignalAiReviewResponse | None = None
-        if settings.decision_enabled and sig.action in ("BUY", "SELL"):
+        if ai_settings.decision_enabled and sig.action in ("BUY", "SELL"):
             try:
-                ai_review = review_live_signal(snap, sig, settings)
+                ai_review = review_live_signal(snap, sig, ai_settings)
             except Exception as exc:
                 logger.warning("StartLux AI review skipped for %s: %s", watch.strategy_id, exc)
 
@@ -329,16 +350,24 @@ def check_and_notify_once(
                 format_telegram_signal(snap, sig, rule_name=watch.name, ai_review=ai_review),
             )
             seen_set.add(dedup_key)
-            seen_ids.append(dedup_key)
+            newly_seen.append(dedup_key)
             sent_count += 1
         except Exception as exc:
             errors.append(f"{watch.name or watch.strategy_id}: {exc}")
 
-    with store.session() as db:
+    with _TG_STATE_LOCK, store.session() as db:
         cfg = db.get(TelegramAlertConfigRow, "default")
         if cfg is not None:
+            # Merge with latest DB seen_ids so concurrent PUT /api/telegram updates are never lost.
+            latest_seen: list[str] = json.loads(cfg.sent_signal_ids_json or "[]")
+            merged: list[str] = [x for x in latest_seen if x not in consumed_bootstraps]
+            merged_set = set(merged)
+            for item in newly_seen:
+                if item not in merged_set:
+                    merged.append(item)
+                    merged_set.add(item)
             cfg.last_checked_at = now
-            cfg.sent_signal_ids_json = json.dumps(seen_ids[-300:])
+            cfg.sent_signal_ids_json = json.dumps(merged[-300:])
             if sent_count > 0:
                 cfg.last_sent_at = now
             cfg.last_error = "; ".join(errors)[:500] if errors else None

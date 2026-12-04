@@ -601,9 +601,16 @@ def build_live_chart_snapshot(
     ts_unix = pd.Series([int(ts.timestamp()) for ts in ts_series], index=ordered.index)
 
     bar_minutes = TIMEFRAME_MINUTES.get(timeframe, 15)
+    src_minutes = TIMEFRAME_MINUTES.get(source_timeframe, 1)
     latest_bar_time = ts_series.iloc[-1].to_pydatetime()
     bar_close_time = latest_bar_time + timedelta(minutes=bar_minutes)
     is_forming_bar = now < bar_close_time
+    # Guard against premature close when PG finer-bar ingestion lags slightly past the bar boundary.
+    if not is_forming_bar and src_minutes < bar_minutes and len(raw_df) > len(ordered):
+        latest_raw_ts = pd.to_datetime(raw_df["timestamp"], utc=True).max().to_pydatetime()
+        expected_last_subbar = bar_close_time - timedelta(minutes=src_minutes)
+        if latest_raw_ts < expected_last_subbar and (now - bar_close_time) <= timedelta(seconds=60):
+            is_forming_bar = True
 
     closed_df = ordered.iloc[:-1].reset_index(drop=True) if (is_forming_bar and len(ordered) >= 2) else ordered
     last_closed_ts = pd.to_datetime(closed_df["timestamp"], utc=True).iloc[-1]
@@ -677,14 +684,31 @@ def build_live_chart_snapshot(
         confirmed_at = ev_ts + timedelta(minutes=bar_minutes)
         chase_mult = 0.15 if is_reversion else 0.35
 
-        if action == "BUY":
+        prev_pos = ev.get("prev_pos")
+        target_pos = ev.get("target_pos")
+        is_partial_reduce = (
+            prev_pos is not None
+            and target_pos is not None
+            and prev_pos * target_pos > 0
+            and abs(target_pos) < abs(prev_pos)
+        )
+
+        if is_partial_reduce:
+            # Dual-engine partial reduction (e.g. +2 -> +1 or -2 -> -1) keeps the existing side.
+            pos_state = "LONG" if target_pos > 0 else "SHORT"
+            sl_px = round(px - sl_dist, 2) if pos_state == "LONG" else round(px + sl_dist, 2)
+            order_type = "多头减仓 (Reduce Long)" if pos_state == "LONG" else "空头减仓 (Reduce Short)"
+            entry_low = None
+            entry_high = None
+            valid_until = confirmed_at + timedelta(minutes=min(15, valid_window_min))
+        elif action == "BUY":
             pos_state = "LONG"
-            sl_px: float | None = round(px - sl_dist, 2)
+            sl_px = round(px - sl_dist, 2)
             order_type = "限价买单 (Buy Limit)" if is_reversion else "市价买单 (Buy Market)"
             low_bound = min(px, max(sl_px + 0.4 * bar_atr, px - 0.5 * bar_atr))
-            entry_low: float | None = round(low_bound, 2)
-            entry_high: float | None = round(px + chase_mult * bar_atr, 2)
-            valid_until: datetime | None = confirmed_at + timedelta(minutes=valid_window_min)
+            entry_low = round(low_bound, 2)
+            entry_high = round(px + chase_mult * bar_atr, 2)
+            valid_until = confirmed_at + timedelta(minutes=valid_window_min)
         elif action == "SELL":
             pos_state = "SHORT"
             sl_px = round(px + sl_dist, 2)

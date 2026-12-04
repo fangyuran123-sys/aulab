@@ -113,6 +113,30 @@ def _build_live_state_payload(
     }
 
 
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_float(val: Any, default: float | None = None) -> float | None:
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_score_1_to_5(raw_score: Any, legend: dict[str, Any] | None = None) -> float | None:
+    """Convert SystemOne score (0..4) to 1..5 while guarding against 1-indexed endpoints."""
+    val = _as_float(raw_score)
+    if val is None:
+        return None
+    # SystemOne uses 0-indexed keys ("0".."4") by default; if already > 4.0 treat as 1-indexed.
+    is_zero_indexed = (not legend) or ("0" in legend) or (0 in legend)
+    shifted = (val + 1.0) if (is_zero_indexed and val <= 4.0) else val
+    return round(max(1.0, min(5.0, shifted)), 2)
+
+
 def review_live_signal(
     snapshot: LiveChartResponse,
     signal: LiveSignalEvent | None,
@@ -153,39 +177,39 @@ def review_live_signal(
         questions=questions,
         timeout=settings.decision_timeout_sec,
     )
-    answers = raw.get("answers", {})
-    reg = answers.get("regime", {})
-    exe = answers.get("execute", {})
-    qual = answers.get("quality", {})
+    answers = _as_dict(raw.get("answers"))
+    reg = _as_dict(answers.get("regime"))
+    exe = _as_dict(answers.get("execute"))
+    qual = _as_dict(answers.get("quality"))
 
     choice = reg.get("choice")
-    conf = reg.get("confidence")
-    noul_prob = exe.get("noul")
-    raw_score = qual.get("score")
-    score_1_to_5 = round(float(raw_score) + 1.0, 2) if raw_score is not None else None
+    conf = _as_float(reg.get("confidence"))
+    noul_prob = _as_float(exe.get("noul"))
+    legend = _as_dict(qual.get("legend"))
+    score_1_to_5 = _normalize_score_1_to_5(qual.get("score"), legend)
 
-    legend = qual.get("legend") or {}
-    probs_raw = qual.get("probabilities") or {}
-    probs_named = {
-        str(legend.get(k, k)): round(float(v), 4)
-        for k, v in probs_raw.items()
-    }
+    probs_raw = _as_dict(qual.get("probabilities"))
+    probs_named: dict[str, float] = {}
+    for k, v in probs_raw.items():
+        fv = _as_float(v)
+        if fv is not None:
+            probs_named[str(legend.get(k, k))] = round(fv, 4)
 
     choice_zh = _REGIME_LABELS_ZH.get(str(choice), str(choice or "未判定"))
     parts = [choice_zh]
     if conf is not None:
-        parts[0] = f"{choice_zh} ({float(conf) * 100:.0f}%)"
+        parts[0] = f"{choice_zh} ({conf * 100:.0f}%)"
     if noul_prob is not None:
-        parts.append(f"可执行把握 {float(noul_prob) * 100:.0f}%")
+        parts.append(f"可执行把握 {noul_prob * 100:.0f}%")
     if score_1_to_5 is not None:
         parts.append(f"质量 {score_1_to_5:.1f}/5")
 
     return SignalAiReviewResponse(
-        model=str(raw.get("model", "StartLux-Decision")),
-        latency_ms=round(float(raw.get("latency_ms", 0.0)), 1),
-        regime_choice=choice,
-        regime_confidence=round(float(conf), 4) if conf is not None else None,
-        execute_prob=round(float(noul_prob), 4) if noul_prob is not None else None,
+        model=str(raw.get("model") or "StartLux-Decision"),
+        latency_ms=round(_as_float(raw.get("latency_ms"), 0.0) or 0.0, 1),
+        regime_choice=str(choice) if choice is not None else None,
+        regime_confidence=round(conf, 4) if conf is not None else None,
+        execute_prob=round(noul_prob, 4) if noul_prob is not None else None,
         quality_score=score_1_to_5,
         quality_probs=probs_named,
         summary=" · ".join(parts),
@@ -272,22 +296,21 @@ def audit_sweep_trials(
             questions=questions,
             timeout=settings.decision_timeout_sec,
         )
-        model_name = str(raw.get("model", model_name))
-        ans = raw.get("answers", {})
-        overfit_p = float(ans.get("overfit", {}).get("noul", 0.5))
-        verdict = ans.get("verdict", {})
-        rob_raw = float(ans.get("robustness", {}).get("score", 2.0))
+        model_name = str(raw.get("model") or model_name)
+        ans = _as_dict(raw.get("answers"))
+        overfit_obj = _as_dict(ans.get("overfit"))
+        overfit_p = _as_float(overfit_obj.get("noul"), 0.5)
+        verdict = _as_dict(ans.get("verdict"))
+        rob_obj = _as_dict(ans.get("robustness"))
+        rob_score = _normalize_score_1_to_5(rob_obj.get("score"), _as_dict(rob_obj.get("legend")))
+        verdict_conf = _as_float(verdict.get("confidence"))
         audits.append(
             SweepTrialAiAudit(
                 trial_index=trial.trial_index,
-                overfit_prob=round(overfit_p, 4),
-                robust_score=round(rob_raw + 1.0, 2),
-                verdict_choice=verdict.get("choice"),
-                verdict_confidence=(
-                    round(float(verdict["confidence"]), 4)
-                    if verdict.get("confidence") is not None
-                    else None
-                ),
+                overfit_prob=round(overfit_p if overfit_p is not None else 0.5, 4),
+                robust_score=rob_score if rob_score is not None else 3.0,
+                verdict_choice=str(verdict["choice"]) if verdict.get("choice") is not None else None,
+                verdict_confidence=round(verdict_conf, 4) if verdict_conf is not None else None,
             )
         )
 
@@ -357,7 +380,7 @@ def review_monitor_board(
         "regime": {
             "type": "choice",
             "instructions": (
-                "Classify the overall gold market regime from the 16-strategy quantitative "
+                f"Classify the overall gold market regime from the {s.total_count}-strategy quantitative "
                 "monitor consensus, archetype alignment, holding freshness, and stop clusters."
             ),
             "criteria": {
@@ -386,29 +409,28 @@ def review_monitor_board(
         questions=questions,
         timeout=settings.decision_timeout_sec,
     )
-    ans = raw.get("answers", {})
-    reg = ans.get("regime", {})
-    fol = ans.get("follow_consensus", {})
-    conv = ans.get("conviction", {})
+    ans = _as_dict(raw.get("answers"))
+    reg = _as_dict(ans.get("regime"))
+    fol = _as_dict(ans.get("follow_consensus"))
+    conv = _as_dict(ans.get("conviction"))
 
     choice = reg.get("choice")
-    conf = reg.get("confidence")
-    act_p = fol.get("noul")
-    score_raw = conv.get("score")
-    conv_score = round(float(score_raw) + 1.0, 2) if score_raw is not None else None
+    conf = _as_float(reg.get("confidence"))
+    act_p = _as_float(fol.get("noul"))
+    conv_score = _normalize_score_1_to_5(conv.get("score"), _as_dict(conv.get("legend")))
 
     reg_zh = _REGIME_LABELS_ZH.get(str(choice), str(choice or "未知"))
-    conf_txt = f"{float(conf) * 100:.0f}%" if conf is not None else "--"
-    act_txt = f"{float(act_p) * 100:.0f}%" if act_p is not None else "--"
+    conf_txt = f"{conf * 100:.0f}%" if conf is not None else "--"
+    act_txt = f"{act_p * 100:.0f}%" if act_p is not None else "--"
     conv_txt = f"{conv_score:.2f}/5" if conv_score is not None else "--"
     summary_text = f"宏观结构：{reg_zh}（置信度 {conf_txt}） · 共识可信度 {act_txt} · 方向把握 {conv_txt}"
 
     return MonitorAiReviewResponse(
-        model=str(raw.get("model", "systemone")),
-        latency_ms=round(float(raw.get("latency_ms", 0.0) or 0.0), 1),
+        model=str(raw.get("model") or "systemone"),
+        latency_ms=round(_as_float(raw.get("latency_ms"), 0.0) or 0.0, 1),
         regime_choice=str(choice) if choice is not None else None,
-        regime_confidence=round(float(conf), 4) if conf is not None else None,
-        action_prob=round(float(act_p), 4) if act_p is not None else None,
+        regime_confidence=round(conf, 4) if conf is not None else None,
+        action_prob=round(act_p, 4) if act_p is not None else None,
         conviction_score=conv_score,
         summary=summary_text,
     )

@@ -393,3 +393,46 @@ def test_ai_api_routes_live_review_and_sweep_audit(tmp_path: Path, monkeypatch: 
 
         missing_res = client.post("/api/sweeps/nonexistent/ai-audit", json={"top_n": 3})
         assert missing_res.status_code == 404
+
+
+def test_decision_ai_null_safe_parsing_and_monitor_disabled_guard(tmp_path: Path, monkeypatch: Any) -> None:
+    def _null_heavy_post(
+        _api_url: str,
+        state: Any,
+        questions: dict[str, Any],
+        timeout: float = 12.0,
+    ) -> dict[str, Any]:
+        del state, questions, timeout
+        return {
+            "model": None,
+            "latency_ms": None,
+            "answers": {
+                "overfit": {"noul": None},
+                "verdict": None,
+                "robustness": {"score": 4.8},
+            },
+        }
+
+    monkeypatch.setattr("aulab.engine.decision_ai.post_systemone", _null_heavy_post)
+    trial = SweepTrialResult(
+        trial_index=0,
+        params={"fast": 10},
+        is_metrics=_make_metrics(15.0, 4.0, 1.5, 20),
+        oos_metrics=_make_metrics(5.0, 3.0, 1.1, 10),
+        passed_min_trades=True,
+        score=1.5,
+    )
+    res = audit_sweep_trials("SMC", "XAU", "1h", [trial], Settings(), top_n=1)
+    assert len(res.audits) == 1
+    assert res.audits[0].overfit_prob == 0.5
+    assert res.audits[0].robust_score <= 5.0
+
+    # Disabled AI setting must reject /api/live/monitor-board/ai-review with 503 before calling model.
+    settings = Settings(
+        use_sqlite_state=True,
+        sqlite_path=str(tmp_path / "aulab_ai_disabled.db"),
+        decision_enabled=False,
+    )
+    with TestClient(create_app(settings)) as client:
+        resp = client.post("/api/live/monitor-board/ai-review")
+        assert resp.status_code == 503
