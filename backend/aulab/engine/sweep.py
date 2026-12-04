@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import multiprocessing
 import os
 import random
 import statistics
@@ -42,6 +43,8 @@ def _cast_param_value(raw: Any, spec: ParamSpec) -> int | float | bool | str:
     if spec.type == "float":
         return round(float(raw), 8)
     if spec.type == "bool":
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("", "0", "false", "no", "off")
         return bool(raw)
     return str(raw)
 
@@ -176,6 +179,55 @@ def _run_trial_task(
     )
 
 
+# Process-local shared sweep context initialized once per worker so bars_df isn't pickled per trial.
+_SWEEP_WORKER_CTX: dict[str, Any] = {}
+
+
+def _init_sweep_worker(
+    bars_df: pd.DataFrame,
+    code: str,
+    instrument: InstrumentCode,
+    timeframe: str,
+    cost: TradingCostModel,
+    close_on_end: bool,
+    objective: SweepObjective,
+    min_trades: int,
+    trade_start_time: datetime | None,
+) -> None:
+    _SWEEP_WORKER_CTX["bars_df"] = bars_df
+    _SWEEP_WORKER_CTX["strategy_cls"] = load_strategy_class(code)
+    _SWEEP_WORKER_CTX["instrument"] = instrument
+    _SWEEP_WORKER_CTX["timeframe"] = timeframe
+    _SWEEP_WORKER_CTX["cost"] = cost
+    _SWEEP_WORKER_CTX["close_on_end"] = close_on_end
+    _SWEEP_WORKER_CTX["objective"] = objective
+    _SWEEP_WORKER_CTX["min_trades"] = min_trades
+    _SWEEP_WORKER_CTX["trade_start_time"] = trade_start_time
+
+
+def _run_pool_trial_task(args: tuple[int, dict[str, Any]]) -> SweepTrialResult:
+    idx, params = args
+    result, _, _ = run_backtest_from_df(
+        bars_df=_SWEEP_WORKER_CTX["bars_df"],
+        strategy_cls=_SWEEP_WORKER_CTX["strategy_cls"],
+        instrument=_SWEEP_WORKER_CTX["instrument"],
+        timeframe=_SWEEP_WORKER_CTX["timeframe"],
+        cost=_SWEEP_WORKER_CTX["cost"],
+        user_params=params,
+        close_on_end=_SWEEP_WORKER_CTX["close_on_end"],
+        trade_start_time=_SWEEP_WORKER_CTX["trade_start_time"],
+    )
+    m = result.metrics
+    return SweepTrialResult(
+        trial_index=idx,
+        params=params,
+        is_metrics=m,
+        oos_metrics=None,
+        passed_min_trades=m.total_trades >= _SWEEP_WORKER_CTX["min_trades"],
+        score=round(score_metrics(m, _SWEEP_WORKER_CTX["objective"]), 6),
+    )
+
+
 def _evaluate_combos(
     bars_df: pd.DataFrame,
     code: str,
@@ -193,20 +245,35 @@ def _evaluate_combos(
 ) -> list[SweepTrialResult]:
     total_combos = len(combos)
     reported_total = progress_total if progress_total is not None else total_combos
-    tasks = [
-        (idx, bars_df, code, instrument, timeframe, cost, p, close_on_end, objective, min_trades, trade_start_time)
-        for idx, p in enumerate(combos)
-    ]
     trials: list[SweepTrialResult] = []
     if total_combos <= 6:
+        tasks = [
+            (idx, bars_df, code, instrument, timeframe, cost, p, close_on_end, objective, min_trades, trade_start_time)
+            for idx, p in enumerate(combos)
+        ]
         for done, t_args in enumerate(tasks, start=1):
             trials.append(_run_trial_task(t_args))
             if progress_cb:
                 progress_cb(progress_offset + done, reported_total)
     else:
         max_workers = min(os.cpu_count() or 4, 8, total_combos)
-        with ProcessPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(_run_trial_task, t_args) for t_args in tasks]
+        with ProcessPoolExecutor(
+            max_workers=max_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_sweep_worker,
+            initargs=(
+                bars_df,
+                code,
+                instrument,
+                timeframe,
+                cost,
+                close_on_end,
+                objective,
+                min_trades,
+                trade_start_time,
+            ),
+        ) as pool:
+            futures = [pool.submit(_run_pool_trial_task, (idx, p)) for idx, p in enumerate(combos)]
             for done, fut in enumerate(as_completed(futures), start=1):
                 trials.append(fut.result())
                 if progress_cb:
@@ -400,6 +467,9 @@ def run_walk_forward_on_df(
     strategy_cls = _cached_strategy_cls(code)
     is_trade_start = ordered.iloc[eval_base_idx]["timestamp"].to_pydatetime() if eval_base_idx > 0 else None
     fold_results: list[WalkForwardFoldResult] = []
+    stitched_eq = 1.0
+    stitched_peak = 1.0
+    stitched_max_dd_pct = 0.0
 
     for f_idx in range(folds):
         split_abs = eval_base_idx + base_train + f_idx * fold_len
@@ -434,6 +504,26 @@ def run_walk_forward_on_df(
             trade_start_time=oos_start_dt if oos_slice_start < split_abs else None,
         )
 
+        # Stitch consecutive OOS equity curves to measure true multi-fold drawdown.
+        init_cap = max(1e-9, float(cost.initial_capital))
+        if oos_res.equity_curve:
+            fold_base = stitched_eq
+            for pt in oos_res.equity_curve:
+                cur_eq = fold_base * max(0.0, float(pt.equity) / init_cap)
+                if cur_eq > stitched_peak:
+                    stitched_peak = cur_eq
+                if stitched_peak > 0:
+                    dd_pct = (stitched_peak - cur_eq) / stitched_peak * 100.0
+                    stitched_max_dd_pct = max(stitched_max_dd_pct, dd_pct)
+            stitched_eq = fold_base * max(0.0, float(oos_res.equity_curve[-1].equity) / init_cap)
+        else:
+            stitched_eq *= max(0.0, 1.0 + oos_res.metrics.total_return_pct / 100.0)
+            stitched_peak = max(stitched_peak, stitched_eq)
+            if stitched_peak > 0:
+                stitched_max_dd_pct = max(
+                    stitched_max_dd_pct, (stitched_peak - stitched_eq) / stitched_peak * 100.0
+                )
+
         fold_results.append(
             WalkForwardFoldResult(
                 fold_index=f_idx + 1,
@@ -453,12 +543,13 @@ def run_walk_forward_on_df(
     comp = 1.0
     for r in oos_rets:
         comp *= max(0.0, 1.0 + r / 100.0)
+    worst_dd = max(stitched_max_dd_pct, max(f.oos_metrics.max_drawdown_pct for f in fold_results))
     return WalkForwardSummary(
         fold_count=folds,
         positive_folds=sum(1 for r in oos_rets if r > 0),
         avg_oos_return_pct=round(statistics.mean(oos_rets), 4),
         compounded_oos_return_pct=round((comp - 1.0) * 100.0, 4),
-        worst_fold_drawdown_pct=round(max(f.oos_metrics.max_drawdown_pct for f in fold_results), 4),
+        worst_fold_drawdown_pct=round(worst_dd, 4),
         folds=fold_results,
     )
 

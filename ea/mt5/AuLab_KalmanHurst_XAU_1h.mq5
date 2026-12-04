@@ -480,7 +480,7 @@ double GetFloatingPnl()
    {
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
-      if(!IsOwnPosition()) continue;
+      if(!MatchesEaPosition(ticket)) continue;
       pnl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
    }
    return pnl;

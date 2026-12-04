@@ -230,3 +230,73 @@ def test_ea_list_and_download_validation(tmp_path: Path) -> None:
 
         assert client.get("/api/ea/download/not_an_ea.txt").status_code == 400
         assert client.get("/api/ea/download/nonexistent_ea.mq5").status_code == 404
+        # Legacy single-engine EAs without InpMagicNumber must reject ?mode=hedging.
+        assert client.get("/api/ea/download/AuLab_RSRS_XAU_1h.mq5?mode=hedging").status_code == 400
+
+
+def test_all_shipped_mt5_eas_have_no_undefined_position_helper() -> None:
+    ea_dir = Path(__file__).resolve().parents[2] / "ea" / "mt5"
+    mq5_files = sorted(ea_dir.glob("*.mq5"))
+    assert len(mq5_files) >= 10
+    for path in mq5_files:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        if "IsOwnPosition(" in src:
+            assert "bool IsOwnPosition(" in src, f"{path.name} calls undefined IsOwnPosition()"
+
+
+def test_datasource_dsn_masking_and_startup_recovery(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    from aulab.db.state import BacktestRunRow, init_state_store
+
+    db_path = tmp_path / "mask_and_recover.db"
+    settings = Settings(use_sqlite_state=True, sqlite_path=str(db_path))
+
+    # Seed a zombie 'running' backtest before app startup.
+    store0 = init_state_store(settings)
+    with store0.session() as db:
+        db.add(
+            BacktestRunRow(
+                id="zombie_run_1",
+                status="running",
+                strategy_id="builtin_dual_ma_atr",
+                strategy_name="Dual MA",
+                strategy_source="builtin",
+                strategy_code_snapshot="# snap",
+                instrument="XAU",
+                datasource_id="xau-market-1h",
+                timeframe="1h",
+                start_time=datetime(2026, 1, 1, tzinfo=UTC),
+                end_time=datetime(2026, 2, 1, tzinfo=UTC),
+                cost_json="{}",
+            )
+        )
+        db.commit()
+
+    with TestClient(create_app(settings)) as client:
+        # Startup recovery must transition zombie 'running' rows to 'failed'.
+        detail = client.get("/api/backtests/zombie_run_1").json()
+        assert detail["status"] == "failed"
+        assert "restart" in (detail["error_message"] or "").lower()
+
+        # Creating a datasource with embedded PG password must mask password in API responses.
+        created = client.post(
+            "/api/datasources",
+            json={
+                "name": "Secret PG",
+                "instrument": "XAU",
+                "dsn": "postgresql://alice:SuperSecretPass@db.internal:5432/market",
+                "schema_name": "public",
+                "table_name": "market_bars_1h",
+                "symbol_pattern": "XAUUSD%",
+                "source_timeframe": "1h",
+                "source_timezone": "UTC",
+            },
+        )
+        assert created.status_code == 200, created.text
+        assert "SuperSecretPass" not in (created.json()["dsn"] or "")
+        assert "***" in (created.json()["dsn"] or "")
+
+        listed = client.get("/api/datasources").json()
+        secret_row = next(d for d in listed if d["name"] == "Secret PG")
+        assert "SuperSecretPass" not in (secret_row["dsn"] or "")

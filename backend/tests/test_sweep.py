@@ -256,3 +256,17 @@ def test_api_backtest_multi_start_endpoint(tmp_path: Path, monkeypatch: pytest.M
 
         detail = client.get(f"/api/backtests/{run_id}").json()
         assert detail["result"]["multi_start"]["start_count"] == 4
+
+
+def test_sweep_bool_casting_handles_false_strings() -> None:
+    from aulab.domain import ParamAxisSpec, ParamSpec
+    from aulab.engine.sweep import expand_param_combinations
+
+    specs = [ParamSpec(name="use_filter", label="Filter", type="bool", default=True)]
+    combos = expand_param_combinations(
+        specs,
+        [ParamAxisSpec(name="use_filter", mode="values", values=["false", "0", "true", True])],
+        method="grid",
+        max_trials=10,
+    )
+    assert combos == [{"use_filter": False}, {"use_filter": True}]

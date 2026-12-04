@@ -10,12 +10,13 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy.orm import defer
 
 from aulab.config import Settings
 from aulab.data.session import validate_timeframe_order
@@ -87,12 +88,29 @@ def _settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
-def _row_to_mapping(row: DataSourceConfigRow) -> DataSourceMapping:
+def _mask_dsn(dsn: str | None) -> str | None:
+    """Mask embedded password in PostgreSQL DSN before returning in API responses."""
+    if not dsn:
+        return dsn
+    try:
+        parts = urlsplit(dsn)
+        if parts.password is None:
+            return dsn
+        user = parts.username or ""
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+        netloc = f"{user}:***@{host}{port}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except Exception:
+        return "***"
+
+
+def _row_to_mapping(row: DataSourceConfigRow, *, mask_secret: bool = False) -> DataSourceMapping:
     return DataSourceMapping(
         id=row.id,
         name=row.name,
         instrument=row.instrument,  # type: ignore[arg-type]
-        dsn=row.dsn,
+        dsn=_mask_dsn(row.dsn) if mask_secret else row.dsn,
         schema_name=row.schema_name,
         table_name=row.table_name,
         symbol_pattern=row.symbol_pattern,
@@ -175,7 +193,7 @@ class InspectTablesBody(BaseModel):
 def list_datasources(request: Request) -> list[DataSourceMapping]:
     with _store(request).session() as db:
         rows = db.query(DataSourceConfigRow).order_by(DataSourceConfigRow.instrument, DataSourceConfigRow.name).all()
-        return [_row_to_mapping(r) for r in rows]
+        return [_row_to_mapping(r, mask_secret=True) for r in rows]
 
 
 @router.post("/datasources")
@@ -203,7 +221,7 @@ def create_datasource(payload: DataSourceMapping, request: Request) -> DataSourc
         db.add(row)
         db.commit()
         db.refresh(row)
-        return _row_to_mapping(row)
+        return _row_to_mapping(row, mask_secret=True)
 
 
 @router.delete("/datasources/{datasource_id}")
@@ -472,6 +490,11 @@ def list_backtests(request: Request, limit: int = Query(50, ge=1, le=200)) -> li
     with _store(request).session() as db:
         rows = (
             db.query(BacktestRunRow)
+            .options(
+                defer(BacktestRunRow.bars_json),
+                defer(BacktestRunRow.logs),
+                defer(BacktestRunRow.strategy_code_snapshot),
+            )
             .order_by(BacktestRunRow.created_at.desc())
             .limit(limit)
             .all()
@@ -1602,6 +1625,11 @@ def _render_ea_variant(path: Path, mode: str | None) -> tuple[str, str, int]:
         return path.name, raw, cur_magic
 
     if mode == "hedging":
+        if not _MAGIC_INPUT_RE.search(raw):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{path.name} 不支持锁仓版 MagicNumber 隔离，请下载净持仓版 (netting)。",
+            )
         target_magic = default_hedging_magic
         tag = f"[锁仓版 Hedging · Magic={target_magic}] "
         out_name = f"{path.stem}_Hedging.mq5"
@@ -1686,7 +1714,9 @@ def list_mt5_ea_catalog(request: Request) -> list[dict[str, Any]]:
                 "supports_hedging": supports_hedging,
                 "has_dark_hud": has_dark_hud,
                 "hedging_magic": hedging_magic,
-                "hedging_download_url": f"/api/ea/download/{encoded}?mode=hedging",
+                "hedging_download_url": (
+                    f"/api/ea/download/{encoded}?mode=hedging" if supports_hedging else ""
+                ),
                 "netting_download_url": f"/api/ea/download/{encoded}?mode=netting",
                 "raw_download_url": f"/api/ea/download/{encoded}",
                 "arena_rank": perf.get("arena_rank"),

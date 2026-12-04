@@ -15,12 +15,14 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    event,
     text,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from aulab.config import Settings
+from aulab.db.market_pg import _quote_ident
 
 logger = logging.getLogger(__name__)
 
@@ -168,35 +170,66 @@ class StateStore:
         return self._session_factory()
 
 
+def _recover_interrupted_runs(store: StateStore) -> None:
+    """Mark stale pending/running jobs from a previous server crash as failed on startup."""
+    now = datetime.now(UTC)
+    with store.session() as db:
+        changed = False
+        for model in (BacktestRunRow, SweepRunRow, ArenaRunRow):
+            stale = db.query(model).filter(model.status.in_(("pending", "running"))).all()
+            for row in stale:
+                row.status = "failed"
+                row.error_message = row.error_message or "Interrupted by server restart"
+                row.finished_at = now
+                changed = True
+        if changed:
+            db.commit()
+
+
 def init_state_store(settings: Settings) -> StateStore:
     """Initialize state tables in PG `aulab` schema, falling back to SQLite if PG write is unavailable."""
     dsn = settings.effective_state_dsn
     if not dsn.startswith("sqlite"):
+        pg_engine: Engine | None = None
         try:
             pg_engine = create_engine(dsn, pool_pre_ping=True, future=True)
             if settings.state_schema != "aulab":
                 pg_engine = pg_engine.execution_options(
                     schema_translate_map={"aulab": settings.state_schema}
                 )
+            schema_q = _quote_ident(settings.state_schema)
             with pg_engine.begin() as conn:
-                conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{settings.state_schema}"'))
+                conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema_q}"))
             Base.metadata.create_all(pg_engine)
             store = StateStore(pg_engine, is_sqlite=False)
             _seed_default_datasources(store)
+            _recover_interrupted_runs(store)
             return store
         except Exception as exc:  # pragma: no cover - fallback path exercised when PG unavailable
+            if pg_engine is not None:
+                pg_engine.dispose()
             logger.warning("PG state init failed (%s), falling back to SQLite %s", exc, settings.sqlite_path)
 
     sqlite_dsn = dsn if dsn.startswith("sqlite") else f"sqlite:///{settings.sqlite_path}"
     sqlite_engine = create_engine(
         sqlite_dsn,
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "timeout": 15.0},
         execution_options={"schema_translate_map": {"aulab": None}},
         future=True,
     )
+
+    @event.listens_for(sqlite_engine, "connect")
+    def _configure_sqlite_pragmas(dbapi_conn: object, _conn_record: object) -> None:
+        cursor = dbapi_conn.cursor()  # type: ignore[attr-defined]
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.close()
+
     Base.metadata.create_all(sqlite_engine)
     store = StateStore(sqlite_engine, is_sqlite=True)
     _seed_default_datasources(store)
+    _recover_interrupted_runs(store)
     return store
 
 

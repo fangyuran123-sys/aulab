@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import signal
 import sys
 import tempfile
 from collections.abc import Callable
@@ -16,6 +19,7 @@ import pandas as pd
 from aulab.data.continuous import build_continuous_series
 from aulab.data.session import (
     TIMEFRAME_MINUTES,
+    assign_trading_day,
     ensure_utc,
     resample_bars,
     validate_timeframe_order,
@@ -27,8 +31,28 @@ from aulab.engine.portfolio import run_portfolio_simulation_job
 from aulab.engine.runner import load_strategy_class, run_backtest_from_df
 from aulab.engine.sweep import run_multi_start_on_df, run_sweep_on_df
 
-# Active subprocess handles keyed by run_id so API callers can cancel running jobs.
+# Active subprocess handles and explicit cancel markers keyed by run_id.
 _ACTIVE_PROCS: dict[str, asyncio.subprocess.Process] = {}
+_CANCELLED_RUNS: set[str] = set()
+
+
+def _signal_process_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+    """Deliver a signal to the entire worker process group so pool grandchildren never orphan."""
+    if proc.returncode is not None:
+        return
+    try:
+        if hasattr(os, "killpg") and proc.pid:
+            os.killpg(proc.pid, sig)
+            return
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass
+    with contextlib.suppress(ProcessLookupError):
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
 
 
 def _load_prepared_bars(job: dict[str, Any]) -> tuple[pd.DataFrame, list[RolloverEvent], datetime]:
@@ -128,8 +152,9 @@ def execute_worker_job(
         and (pd.to_datetime(prepared_df["timestamp"], utc=True) < pd.Timestamp(eval_start_time)).any()
     )
     trade_start = eval_start_time if has_warmup_prefix else None
+    eval_trading_day = assign_trading_day(eval_start_time, instrument).isoformat()
     active_rollovers = (
-        [r for r in rollovers if r.trading_day >= eval_start_time.date().isoformat()]
+        [r for r in rollovers if r.trading_day >= eval_trading_day]
         if has_warmup_prefix
         else rollovers
     )
@@ -158,6 +183,10 @@ async def run_job_in_subprocess(
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Launch `python -m aulab.engine.worker` in an isolated subprocess with timeout & cancel."""
+    if run_id in _CANCELLED_RUNS:
+        _CANCELLED_RUNS.discard(run_id)
+        raise asyncio.CancelledError("Task cancelled by user")
+
     with tempfile.TemporaryDirectory(prefix=f"aulab_run_{run_id}_") as tmp_dir:
         in_path = Path(tmp_dir) / "job.json"
         out_path = Path(tmp_dir) / "output.json"
@@ -173,8 +202,11 @@ async def run_job_in_subprocess(
             str(prog_path),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         _ACTIVE_PROCS[run_id] = proc
+        if run_id in _CANCELLED_RUNS:
+            _signal_process_group(proc, signal.SIGTERM)
 
         async def _watch_progress() -> None:
             last_done = -1
@@ -194,33 +226,40 @@ async def run_job_in_subprocess(
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         except TimeoutError as exc:
-            proc.kill()
+            _signal_process_group(proc, signal.SIGKILL)
             await proc.wait()
             raise TimeoutError(f"Task timed out after {timeout_sec}s") from exc
         finally:
             if watcher is not None:
                 watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watcher
             _ACTIVE_PROCS.pop(run_id, None)
+            was_cancelled = run_id in _CANCELLED_RUNS
+            _CANCELLED_RUNS.discard(run_id)
 
-        if proc.returncode == -9 or proc.returncode == -15:
+        if was_cancelled:
             raise asyncio.CancelledError("Task cancelled by user")
         if proc.returncode != 0:
             err_text = stderr.decode("utf-8", errors="replace").strip()
+            if proc.returncode == -9 and not err_text:
+                err_text = "Worker killed by SIGKILL (possible OOM or external signal)"
             raise RuntimeError(err_text or f"Worker exited with code {proc.returncode}")
 
         return json.loads(out_path.read_text(encoding="utf-8"))
 
 
 async def cancel_run_subprocess(run_id: str) -> bool:
-    """Terminate an active worker subprocess if still running."""
+    """Terminate an active worker subprocess group if still running."""
+    _CANCELLED_RUNS.add(run_id)
     proc = _ACTIVE_PROCS.get(run_id)
     if proc is None or proc.returncode is not None:
         return False
-    proc.terminate()
+    _signal_process_group(proc, signal.SIGTERM)
     try:
         await asyncio.wait_for(proc.wait(), timeout=3.0)
     except TimeoutError:
-        proc.kill()
+        _signal_process_group(proc, signal.SIGKILL)
         await proc.wait()
     return True
 
