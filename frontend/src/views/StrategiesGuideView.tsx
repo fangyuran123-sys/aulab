@@ -666,6 +666,86 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
     eaFile: 'AuLab_RunsTest_XAU_1h.mq5',
     benchmark: '🧩 LOW_CORR · 零寻优 · 6.5Y 1h +34.5% (dd 11.3%, 夏普 0.59, RM 3.06x, PF 1.37, 6/7年正) · OOS +3.28% (PF 2.99)',
   },
+  builtin_chande_qstick_trend: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · Tushar Chande (1994) 零 Donchian 实体动能策略：计算 10 周期平均开收盘实体除以 Wilder ATR(14)，当 |Qstick/ATR| > 0.25、收盘破前一根极值且与 SMA(48) 同向时入场，配每交易日限 1 笔、IAR 逆波动分位定仓与 5L/5S 对称收盘吊灯。',
+    bestFor: '1h 黄金全周期夏普 #1 主力引擎（6.5Y 夏普 1.425、RM 18.28x、全 5 宏观周期在高摩擦 2bp+3bp 下全正，组合 ΔSharpe +0.204）。',
+    caution: '6.5 年 555 笔属中频顺势策略；COMEX 100oz 期货反手频率偏高，期货端建议搭配平静波动版或空仓入场约束。',
+    eaFile: 'AuLab_ChandeQstick_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 百赛道#1 · 6.5Y 1h +263.5% (dd 14.4%, 夏普 1.43, RM 18.28x, PF 1.69, 5/5压力全正) · OOS +2.89% (PF 1.33, 21笔)',
+  },
+  builtin_monthly_open_week_ib: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 机构月度日历初始平衡突破：按 XAU Trading Day 严格聚合每个完整交易月前 5 个交易日高低点构筑月度 IB 区间，仅在小时收盘首次向上/向下穿越 IB 边界时触发入场，配 IAR 逆波动定仓与 5L/5S 对称收盘吊灯。',
+    bestFor: '1h 黄金跨交易所核心配置腿（7/7 正年份、MDD 仅 9.75%、PF 2.10、高摩擦夏普 1.112，且在 XAU/OTC/COMEX GC/SHFE AU 全 4 交易所原生盈利）。',
+    caution: '每月前 5 个完整交易日为区间构筑静默期，不产生开仓信号。',
+    eaFile: 'AuLab_MonthlyOpenWeekIB_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 4所全正 · 6.5Y 1h +90.6% (dd 9.8%, 夏普 1.25, RM 9.29x, PF 2.10, 7/7年正) · OOS +2.91% (PF 54.47)',
+  },
+  builtin_soldiers_elder_power: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 三兵价格行为语法 + Alexander Elder 多空净能量共振：要求连续 3 根 ≥0.35 ATR 同向递进实体突破前 20 根极值，且 10 周期平滑 Elder 净能量 (H+L-2×EMA13)/ATR 超过 ±0.25，配 IAR 定仓与 5L/3S 非对称收盘吊灯。',
+    bestFor: '1h 黄金全天候趋势主干（6.5Y 夏普 1.334、MDD 仅 9.95%、RM 14.93x、7/7 正年份，2022 加息熊市斩获 +13.8%，COMEX GC 斩获 +36.3%）。',
+    caution: '要求连续三根大实体，对单根脉冲急涨行情入场相对克制。',
+    eaFile: 'AuLab_SoldiersElderPower_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 7/7正年 · 6.5Y 1h +148.5% (dd 10.0%, 夏普 1.33, RM 14.93x, PF 1.90, 2022 +13.8%) · OOS +1.98% (PF 2.14)',
+  },
+  builtin_clv_tr_drift: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 零 Donchian 黄金拍卖微结构双因子：要求 10 周期收盘位置均值 |CLV| > 0.40 且 10 周期净实体占累计真实波幅比例 |Σ(C-O)/ΣTR| >= 0.40，叠加前 Bar 破位、每日限 1 笔、IAR 定仓与 5L/5S 对称吊灯。',
+    bestFor: '1h 黄金超高盈亏比抗摩擦利器（6.5Y 98 笔极低换手、PF 2.75 居全库第一、高摩擦 PF 仍达 2.58、夏普 1.119，高摩擦组合阶梯首位入选）。',
+    caution: '信号高度精选（年均约 15 笔），2022 年小幅回撤 -3.5%，建议与 2022 危机 Alpha 策略组合配置。',
+    eaFile: 'AuLab_ClvTrDrift_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · #1 PF 2.75 · 6.5Y 1h +97.0% (dd 16.4%, 夏普 1.18, PF 2.75, 98笔) · OOS +5.59% (PF 4.87)',
+  },
+  builtin_tr_drift_parabolic_sar: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 零 Chandelier 出场正交策略：以 10 周期真实波幅漂移效率 > 0.45 过滤 20 周期破位，完全用 Wilder Parabolic SAR (0.02/0.20) 随极值加速收紧止损离场，彻底切断与常规吊灯策略的尾部共跌。',
+    bestFor: '多策略组合的终极降回撤拼图（全 52 内置最高相关性仅 0.363、历史最大回撤仅 7.38%、2022 熊市 +4.5%、4/4 全交易所原生盈利）。',
+    caution: 'SAR 加速收紧会在长波段中提前兑现利润，单策略绝对收益低于宽吊灯策略，核心价值在于把组合回撤砍半。',
+    eaFile: 'AuLab_TrDriftParabolicSar_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · r≤0.36 · 6.5Y 1h +25.6% (dd 7.4%, 夏普 0.83, PF 1.61, 4所全正) · OOS +1.87% (PF 2.44)',
+  },
+  builtin_vr4_tr_drift: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 计量持续性方差比 × 真实波幅漂移：在 48 根小时对数收益计算无偏 Lo-MacKinlay 方差比 VR(4) > 1.10 锁定趋势正自相关区间，结合 10 周期净实体 TR 效率 >= 0.40 与 20 周期破位、IAR 定仓及 5L/3S 非对称吊灯。',
+    bestFor: '1h 黄金全天候低回撤跨所引擎（7/7 正年份、MDD 仅 8.84%、PF 2.28、4/4 全交易所正收益，COMEX GC 斩获 +33.1%）。',
+    caution: '震荡市 VR(4) <= 1.10 期间自动空仓回避，124 笔偏低频。',
+    eaFile: 'AuLab_Vr4TrDrift_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 7/7正年 · 6.5Y 1h +53.1% (dd 8.8%, 夏普 0.99, RM 6.01x, PF 2.28, 4所全正) · OOS +0.23% (PF 1.19)',
+  },
+  builtin_calm_atr_qstick: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 零 Donchian 平静波动发射台 × Chande Qstick(10)：仅在相对波动率 ATR(14)/Close 处于前 100 根有效读数 ≤ 35% 平静分位时放行 Qstick(10)/ATR > 0.25 信号，配 SMA(48)、IAR 定仓与 5L/5S 对称吊灯。',
+    bestFor: '2022 熊市危机 Alpha 与跨交易所全天候部署（高摩擦全 5 周期全正、2022 压力 +12.08%、2023 +33.04%，4/4 全交易所 GC +19.1% / AU +7.4%）。',
+    caution: '极端高波动爆发中段会被 ≤35% 平静门槛拦截，专注捕捉波动起爆前夕的首段趋势。',
+    eaFile: 'AuLab_CalmAtrQstick_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 4所全正 · 6.5Y 1h +189.8% (dd 24.3%, 夏普 1.12, RM 7.80x, 2022 +14.5%) · OOS +1.14% (PF 1.12, 14笔)',
+  },
+  builtin_supertrend_iar_trend: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 零 Donchian + 零 Chandelier 原生波动带策略：以 HL2 中价锚定的 Supertrend(10, 3.0) 状态翻转叠加 SMA(48) 顺势入场，由 Supertrend 反向翻转与初始 ATR 保护止损双重护航，配 IAR 逆波动定仓。',
+    bestFor: '1h 黄金全天候无吊灯趋势主干（7/7 正年份、全 5 周期全正、2023 年斩获 +42.5%、OTC 13 笔 +5.93% PF 1.95、最大相关 0.40）。',
+    caution: '418 笔换手适中，在剧烈来回扫盘的短期期货窗口波动偏大。',
+    eaFile: 'AuLab_SupertrendIar_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 双零架构 · 6.5Y 1h +97.7% (dd 14.6%, 夏普 1.08, RM 6.67x, 7/7年正) · OOS +5.93% (PF 1.95, 13笔)',
+  },
+  builtin_bop_vr4_commitment: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 零 Donchian Igor Livshin 力量平衡 × 方差比持续性：要求 10 周期纯 OHLC 力量平衡 |BOP| > 0.30、48 小时方差比 VR(4) > 1.10 且收盘突破前 Bar 与 10 期前收盘，配 IAR 定仓与 5L/5S 对称吊灯。',
+    bestFor: '1h 黄金高盈亏比全周期组合增强腿（6.5Y 夏普 1.192、PF 2.20、高摩擦夏普 1.026、全 5 周期全正含 2022 +10.84%，W86 组合阶梯首位入选）。',
+    caution: '属精选低频动量（166 笔），要求实体主导度与序列正相关同时满足。',
+    eaFile: 'AuLab_BopVr4Commitment_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 5/5全正 · 6.5Y 1h +114.4% (dd 14.3%, 夏普 1.19, RM 7.98x, PF 2.20, 2022 +10.8%) · OOS +0.50% (PF 1.16)',
+  },
+  builtin_ehlers_rvi_vigor: {
+    principle:
+      '🚀 双通道全过 (DUAL_PASS) · 零 Donchian John Ehlers 相对活力指数 (RVI-10)：以 4 阶对称 FIR 滤波平滑 10 周期 (C-O)/(H-L) 活力比值，要求 |RVI| > 0.25 且领先 4 阶 FIR 信号线，结合前 Bar 破位、SMA(48)、IAR 定仓与 5L/5S 对称吊灯。',
+    bestFor: '1h 黄金全周期抗摩擦与跨交易所部署（全 5 周期高摩擦 2bp+3bp 全部正收益，XAU/OTC/COMEX GC/SHFE AU 全 4 交易所原生盈利，AU +11.3% 夏普 2.98）。',
+    caution: '相对单笔最大回撤 22.4%，建议搭配低回撤 SAR/IB 策略等风险或风险平价 (WF-ERC) 组合运行。',
+    eaFile: 'AuLab_EhlersRviVigor_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 4所全正 · 6.5Y 1h +139.4% (dd 22.4%, 夏普 1.04, RM 6.22x, PF 1.61, 5/5压力全正) · OOS +4.01% (PF 1.59, 15笔)',
+  },
 };
 
 const CATEGORIES = ['全部', '趋势跟踪', '日内突破', '均值回归'] as const;

@@ -869,6 +869,136 @@ def _extract_overlays_and_hints(
         if pd.notna(sma20.iloc[-1]):
             hints.append(f"参考中轴 SMA(20): {float(sma20.iloc[-1]):.2f}")
 
+    elif strategy_id in (
+        "builtin_chande_qstick_trend",
+        "builtin_calm_atr_qstick",
+        "builtin_ehlers_rvi_vigor",
+    ):
+        sl_mult = float(params.get("trail_atr", 5.0))
+        sma48 = close.rolling(48).mean()
+        overlays.append(
+            LiveOverlaySeries(name="SMA(48)趋势中轴", color="#f59e0b", line_style="dashed", points=_series_to_points(ts_unix, sma48, min_time))
+        )
+        if pd.notna(sma48.iloc[-1]):
+            q10 = float((close - ordered["open"]).tail(10).mean())
+            q_ratio = q10 / last_atr if last_atr > 1e-9 else 0.0
+            hints.append(f"SMA(48): {float(sma48.iloc[-1]):.2f} | 10-Bar Qstick/ATR: {q_ratio:+.2f}")
+
+    elif strategy_id == "builtin_supertrend_iar_trend":
+        sl_mult = float(params.get("trail_atr", 5.0))
+        sma48 = close.rolling(48).mean()
+        atr10 = _wilder_atr(ordered, 10).to_numpy(dtype=float)
+        hl2 = ((ordered["high"] + ordered["low"]) * 0.5).to_numpy(dtype=float)
+        c_arr = close.to_numpy(dtype=float)
+        n_bars = len(ordered)
+        st_arr = np.full(n_bars, np.nan, dtype=float)
+        st_dir = 0
+        st_up = st_lo = 0.0
+        for idx in range(n_bars):
+            if idx < 10 or not np.isfinite(atr10[idx]):
+                continue
+            bu = hl2[idx] + 3.0 * atr10[idx]
+            bl = hl2[idx] - 3.0 * atr10[idx]
+            if st_dir == 0:
+                st_dir = -1
+                st_up, st_lo = bu, bl
+            else:
+                prev_c = c_arr[idx - 1]
+                st_up = min(bu, st_up) if prev_c <= st_up else bu
+                st_lo = max(bl, st_lo) if prev_c >= st_lo else bl
+                if st_dir < 0 and c_arr[idx] > st_up:
+                    st_dir = 1
+                elif st_dir > 0 and c_arr[idx] < st_lo:
+                    st_dir = -1
+            st_arr[idx] = st_lo if st_dir > 0 else st_up
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="Supertrend(10,3)", color="#10b981", points=_series_to_points(ts_unix, pd.Series(st_arr, index=ordered.index), min_time)),
+                LiveOverlaySeries(name="SMA(48)过滤线", color="#f59e0b", line_style="dashed", points=_series_to_points(ts_unix, sma48, min_time)),
+            ]
+        )
+        if np.isfinite(st_arr[-1]):
+            hints.append(f"Supertrend(10,3): {float(st_arr[-1]):.2f} ({'多头' if st_dir > 0 else '空头'})")
+
+    elif strategy_id == "builtin_monthly_open_week_ib":
+        sl_mult = float(params.get("trail_atr", 5.0))
+        ts_list = pd.to_datetime(ordered["timestamp"], utc=True)
+        day_keys = [assign_trading_day(ts.to_pydatetime(), "XAU") for ts in ts_list]
+        ib_hi = np.full(len(ordered), np.nan, dtype=float)
+        ib_lo = np.full(len(ordered), np.nan, dtype=float)
+        cur_day = None
+        started_boundary = False
+        cur_d_hi = cur_d_lo = 0.0
+        cur_month: tuple[int, int] | None = None
+        full_month = False
+        week_days: list[tuple[float, float]] = []
+        levels: tuple[float, float] | None = None
+        h_arr = ordered["high"].to_numpy(dtype=float)
+        l_arr = ordered["low"].to_numpy(dtype=float)
+        for idx, dkey in enumerate(day_keys):
+            sealed = None
+            if dkey == cur_day:
+                cur_d_hi = max(cur_d_hi, h_arr[idx])
+                cur_d_lo = min(cur_d_lo, l_arr[idx])
+            else:
+                if started_boundary and cur_day is not None:
+                    sealed = (cur_d_hi, cur_d_lo)
+                started_boundary = cur_day is not None
+                cur_day = dkey
+                cur_d_hi, cur_d_lo = h_arr[idx], l_arr[idx]
+            mkey = (dkey.year, dkey.month)
+            if mkey != cur_month:
+                full_month = cur_month is not None
+                cur_month = mkey
+                week_days.clear()
+                levels = None
+            elif full_month and sealed is not None and len(week_days) < 5:
+                week_days.append(sealed)
+                if len(week_days) == 5:
+                    levels = (max(x[0] for x in week_days), min(x[1] for x in week_days))
+            if levels is not None:
+                ib_hi[idx], ib_lo[idx] = levels
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="月度首周IB上沿", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, pd.Series(ib_hi, index=ordered.index), min_time)),
+                LiveOverlaySeries(name="月度首周IB下沿", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, pd.Series(ib_lo, index=ordered.index), min_time)),
+            ]
+        )
+        if np.isfinite(ib_hi[-1]) and np.isfinite(ib_lo[-1]):
+            hints.append(f"当月首周 IB 区间: [{float(ib_lo[-1]):.2f} ~ {float(ib_hi[-1]):.2f}]")
+
+    elif strategy_id in (
+        "builtin_soldiers_elder_power",
+        "builtin_tr_drift_parabolic_sar",
+        "builtin_vr4_tr_drift",
+    ):
+        sl_mult = float(params.get("trail_atr", 5.0))
+        hi20 = ordered["high"].shift(1).rolling(20).max()
+        lo20 = ordered["low"].shift(1).rolling(20).min()
+        overlays.extend(
+            [
+                LiveOverlaySeries(name="20周期突破上轨", color="#16a34a", line_style="dashed", points=_series_to_points(ts_unix, hi20, min_time)),
+                LiveOverlaySeries(name="20周期突破下轨", color="#dc2626", line_style="dashed", points=_series_to_points(ts_unix, lo20, min_time)),
+            ]
+        )
+        if pd.notna(hi20.iloc[-1]) and pd.notna(lo20.iloc[-1]):
+            hints.append(f"20期结构通道: [{float(lo20.iloc[-1]):.2f} ~ {float(hi20.iloc[-1]):.2f}]")
+
+    elif strategy_id in ("builtin_clv_tr_drift", "builtin_bop_vr4_commitment"):
+        sl_mult = float(params.get("trail_atr", 5.0))
+        sma10 = close.rolling(10).mean()
+        overlays.append(
+            LiveOverlaySeries(name="10周期短轴参考", color="#3b82f6", line_style="dashed", points=_series_to_points(ts_unix, sma10, min_time))
+        )
+        h_s = ordered["high"].tail(10)
+        l_s = ordered["low"].tail(10)
+        c_s = close.tail(10)
+        o_s = ordered["open"].tail(10)
+        rng = (h_s - l_s).replace(0, np.nan)
+        bop10 = float(((c_s - o_s) / rng).fillna(0.0).mean())
+        clv10 = float(((2.0 * c_s - h_s - l_s) / rng).fillna(0.0).mean())
+        hints.append(f"10-Bar CLV: {clv10:+.2f} | BOP: {bop10:+.2f}")
+
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])
         ema_macro = close.ewm(span=macro_p, adjust=False).mean()
