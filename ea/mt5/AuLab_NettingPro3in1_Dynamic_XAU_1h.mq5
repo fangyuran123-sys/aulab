@@ -4,11 +4,11 @@
 //|  Leg 1: 首2小时 IB × CLV 线性信念 + 1h SuperTrend(14, 4.5)       |
 //|  Leg 2: 8H 波动率升水 × Qstick(6) + 8H SuperTrend(10, 2.5) (+0h) |
 //|  Leg 3: 1h ATR 升水 × TR 漂移 + 5.0 ATR 收盘吊灯                 |
-//|  动态 IAR 0.04步长 + 净额抵消 + 宏观红灯/保本 + 服务端灾害硬止损   |
+//|  动态 IAR 0.04步长 + 净额抵消 + 离线非农/周一守卫 + 服务端灾害硬止损 |
 //+------------------------------------------------------------------+
 #property copyright "AuLab Quantitative Platform"
-#property version   "2.00"
-#property description "AuLab 机构孵化版 3合1动态Netting EA (首2hIB + 8H升水Qstick + 1h升水TR · 7/7正年份 · 0.04步长动态IAR · 灾害硬止损 + 宏观红灯自动保本)"
+#property version   "2.01"
+#property description "AuLab 机构孵化版 3合1动态Netting EA (零外部依赖独立版 · 首2hIB + 8H升水Qstick + 1h升水TR · 7/7正年份 · 0.04步长动态IAR · 8ATR/$1200灾害硬止损)"
 
 #include <Trade/Trade.mqh>
 
@@ -23,14 +23,11 @@ input bool            InpEnableLeg1_First2hIb  = true;         // 启用腿1: �
 input bool            InpEnableLeg2_Mtf8hCont  = true;         // 启用腿2: 8H 波动率升水 × Qstick SuperTrend(2.5)
 input bool            InpEnableLeg3_ContangoTr = true;         // 启用腿3: 1h ATR 升水 × TR 漂移吊灯(5.0)
 
-//--- 2. 服务端灾害硬止损 & 宏观红灯守卫
+//--- 2. 服务端灾害硬止损 & 离线宏观守卫 (零网络依赖，无需WebRequest)
 input double          InpCatastropheSlAtr      = 8.0;          // 服务端灾害硬止损倍数 (ATR14, 0=关闭; 平时由收盘线平仓，防黑天鹅/断网)
 input double          InpMaxLossUsd            = 1200.0;       // 服务端单笔灾害绝对兜底上限 (USD, 0=不限; 与ATR硬损取更紧者)
-input bool            InpBlockNfpWindow        = true;         // 每月首周五非农前后红灯禁开新仓 (美东 07:30-09:00)
+input bool            InpBlockNfpWindow        = true;         // 每月首周五非农前后禁开新仓 (美东 07:30-09:00，不影响老仓)
 input bool            InpBlockMondayOpen       = true;         // 周一开盘首小时薄流动性禁开新仓 (美东周日 18:00-19:00)
-input bool            InpMacroBreakevenOnRed   = true;         // 进入宏观红灯时，若净持仓浮盈 >= 触发阈值则自动推服务端保本止损
-input double          InpBreakevenTriggerAtr   = 1.0;          // 红灯自动推保本所需最小浮盈 (ATR14 倍数)
-input string          InpAuLabMacroUrl         = "";           // 可选: http://127.0.0.1:8000/api/macro-calendar (覆盖CPI/FOMC/PCE/NFP)
 input int             InpBrokerUtcOffsetHours  = 2;            // 券商服务器相对 UTC 偏移 (冬令时+2 / 夏令时+3 / 纯UTC填0)
 
 //--- 3. 实盘执行与可视化
@@ -38,7 +35,7 @@ input ulong           InpMagicNumber           = 0;            // Magic号 (净�
 input int             InpMaxSpreadPoints       = 80;           // 开仓/加仓最大允许点差 (Points, 0=不限; 平仓/减仓不受限)
 input uint            InpSlippagePoints        = 30;           // 允许滑点 (Points)
 input bool            InpShowDashboard         = true;         // 显示左上角暗色中文机构总控 HUD
-input bool            InpShowChartLines        = true;         // 图表绘制三腿止损与服务端灾害防线
+input bool            InpShowChartLines        = true;         // 图表绘制三腿离场线与服务端灾害防线
 
 //--- Global runtime & trade state
 CTrade                  g_trade;
@@ -47,8 +44,6 @@ bool                    g_initialized    = false;
 bool                    g_indReady       = false;
 datetime                g_lastBarTime    = 0;
 datetime                g_lastHudTs      = 0;
-datetime                g_lastHttpPoll   = 0;
-bool                    g_httpMacroRed   = false;
 string                  g_macroStatusTxt = "绿灯常规";
 bool                    g_hadRealPos     = false;
 int                     g_lastRealSign   = 0;
@@ -200,26 +195,6 @@ long Xau8hBucketId(const datetime serverBarTime)
    return dayKey * 10L + bIdx;
 }
 
-void PollAuLabMacroHttpIfEnabled()
-{
-   if(MQLInfoInteger(MQL_TESTER)) return;
-   if(StringLen(InpAuLabMacroUrl) < 10) { g_httpMacroRed = false; return; }
-   datetime nowTs = TimeCurrent();
-   if(g_lastHttpPoll > 0 && (nowTs - g_lastHttpPoll) < 300) return;
-   g_lastHttpPoll = nowTs;
-
-   char postData[];
-   char result[];
-   string headers = "";
-   int code = WebRequest("GET", InpAuLabMacroUrl, "", NULL, 2500, postData, 0, result, headers);
-   if(code == 200 && ArraySize(result) > 0)
-   {
-      string body = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
-      g_httpMacroRed = (StringFind(body, "\"guard_level\":\"RED\"") >= 0 ||
-                        StringFind(body, "\"guard_level\": \"RED\"") >= 0);
-   }
-}
-
 bool IsMacroEntryBlocked(const datetime serverBarTime, string &reasonOut)
 {
    reasonOut = "绿灯常规";
@@ -243,14 +218,6 @@ bool IsMacroEntryBlocked(const datetime serverBarTime, string &reasonOut)
          reasonOut = "红灯·非农NFP核弹窗";
          return true;
       }
-   }
-
-   // 3. Optional live AuLab /api/macro-calendar RED guard (CPI, FOMC, PCE, NFP)
-   PollAuLabMacroHttpIfEnabled();
-   if(g_httpMacroRed)
-   {
-      reasonOut = "红灯·AuLab宏观核弹";
-      return true;
    }
    return false;
 }
@@ -593,7 +560,7 @@ bool ComputeAllIndicatorsAndSignals()
 }
 
 //+------------------------------------------------------------------+
-//| Netting Position Sync + Server-Side Catastrophe SL & Breakeven   |
+//| Netting Position Sync + Server-Side Catastrophe Hard SL          |
 //+------------------------------------------------------------------+
 double GetActualNetLots(double &avgPxOut, double &floatPnlOut, double &curSlOut)
 {
@@ -679,7 +646,7 @@ void SyncNettingPosition()
       PrintFormat("[AuLab NetPro3] 净额同步完成 %.2f -> %.2f (delta=%+.2f)", actualNet, targetNet, delta);
 }
 
-void ApplyServerSafetyGuards(const bool isMacroRed)
+void ApplyServerSafetyGuards()
 {
    if(g_atr14 <= 1e-12) return;
    double avgPx = 0.0, floatPnl = 0.0, curSl = 0.0;
@@ -697,9 +664,8 @@ void ApplyServerSafetyGuards(const bool isMacroRed)
    double stopLvl = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * pt;
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double mkt = (side > 0) ? bid : ask;
 
-   // 1. Server-side Catastrophe SL distance = min(InpCatastropheSlAtr * ATR14, MaxLossUsd / position_value_per_price)
+   // Server-side Catastrophe SL distance = min(InpCatastropheSlAtr * ATR14, MaxLossUsd / position_value_per_price)
    double dist = 0.0;
    if(InpCatastropheSlAtr > 0.0) dist = InpCatastropheSlAtr * g_atr14;
    if(InpMaxLossUsd > 0.0 && perPrice > 1e-9)
@@ -710,18 +676,6 @@ void ApplyServerSafetyGuards(const bool isMacroRed)
    if(dist <= 0.0) return;
 
    double desiredSl = (side > 0) ? (avgPx - dist) : (avgPx + dist);
-
-   // 2. Macro RED breakeven upgrade: if floating profit >= trigger ATR, pull server SL to breakeven
-   if(isMacroRed && InpMacroBreakevenOnRed)
-   {
-      double unrealDist = (double)side * (mkt - avgPx);
-      if(unrealDist >= InpBreakevenTriggerAtr * g_atr14)
-      {
-         double beSl = avgPx + (double)side * (2.0 * pt);
-         if(side > 0) desiredSl = MathMax(desiredSl, beSl);
-         else         desiredSl = MathMin(desiredSl, beSl);
-      }
-   }
 
    // Respect broker stops level and never loosen an already tighter valid SL on the same side
    if(side > 0)
@@ -739,7 +693,6 @@ void ApplyServerSafetyGuards(const bool isMacroRed)
 
    if(curSl > 0.0 && MathAbs(desiredSl - curSl) < 10.0 * pt) return;
 
-   // Apply to matching position(s)
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong tk = PositionGetTicket(i);
@@ -748,7 +701,7 @@ void ApplyServerSafetyGuards(const bool isMacroRed)
       if(InpMagicNumber > 0 && (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
       double tp = PositionGetDouble(POSITION_TP);
       if(g_trade.PositionModify(tk, desiredSl, tp))
-         PrintFormat("[AuLab NetPro3] 服务端防线已更新 SL=%.2f (%s)", desiredSl, isMacroRed ? "红灯保本/灾备" : "灾害硬止损");
+         PrintFormat("[AuLab NetPro3] 服务端灾害硬止损已更新 SL=%.2f", desiredSl);
    }
 }
 
@@ -908,8 +861,8 @@ void RenderDashboard()
 
    bool isRed = (StringFind(g_macroStatusTxt, "红灯") >= 0);
    UpsertHudLabel(pfx + "Hud_Mac", 26, 188,
-                  StringFormat("宏观守卫: %s%s  |  点差:%d/%d  |  倒计时:%s",
-                               g_macroStatusTxt, InpMacroBreakevenOnRed ? "(含保本)" : "", spread, InpMaxSpreadPoints, cd),
+                  StringFormat("离线守卫: %s  |  点差:%d/%d  |  倒计时:%s",
+                               g_macroStatusTxt, spread, InpMaxSpreadPoints, cd),
                   isRed ? clrOrangeRed : clrMediumSeaGreen, 9, isRed);
 
    UpsertHudLabel(pfx + "Hud_Foot", 26, 214,
@@ -981,9 +934,7 @@ void OnTick()
       if(nowTs != g_lastHudTs)
       {
          g_lastHudTs = nowTs;
-         bool isRedNow = IsMacroEntryBlocked(nowTs, g_macroStatusTxt);
-         if(isRedNow && InpMacroBreakevenOnRed && g_indReady)
-            ApplyServerSafetyGuards(true);
+         IsMacroEntryBlocked(nowTs, g_macroStatusTxt);
          RenderDashboard();
       }
       return;
@@ -1077,7 +1028,7 @@ void OnTick()
 
    // 3. Reconcile net target lots with MT5 Netting position & update server safety SL
    SyncNettingPosition();
-   ApplyServerSafetyGuards(macroBlocked);
+   ApplyServerSafetyGuards();
 
    double avgPx = 0.0, floatPnl = 0.0, curSl = 0.0;
    double actualNet = GetActualNetLots(avgPx, floatPnl, curSl);

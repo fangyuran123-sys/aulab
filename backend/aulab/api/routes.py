@@ -1966,7 +1966,7 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
         "timeframe": "1h",
         "hedging_magic": 202653,
         "recommended": True,
-        "summary": "🏆 机构级 7/7 全正年份动态 0.04 步长 Netting 旗舰（$10k 加压 2+3bp：稳健档 Sh 1.51 / MDD 18.4% / +493%，进取档 Sh 1.55 / +686%，OTC 实盘 Sh 2.11；无缝放量至 $100k+ 仍维持 Sh 1.52 / MDD 19%）：并行首2小时IB×CLV、+0h 8H升水×Qstick、1h ATR升水×TR三腿，内置 IAR 动态仓位、净额抵消、8 ATR/$1200 服务端灾害硬止损与宏观红灯浮盈自动推保本。",
+        "summary": "🏆 零外部依赖独立旗舰（7/7 全正年份 · $10k 加压 2+3bp：稳健档 Sh 1.51 / MDD 18.4% / +493%，进取档 Sh 1.55 / +686%，OTC 实盘 Sh 2.11；放量至 $100k+ 仍稳 Sh 1.52）：并行首2小时IB×CLV、+0h 8H升水×Qstick、1h ATR升水×TR三腿，内置 0.04 步长动态 IAR、净额抵消、离线非农/周一守卫与 8 ATR/$1200 服务端灾害硬止损。",
     },
 }
 
