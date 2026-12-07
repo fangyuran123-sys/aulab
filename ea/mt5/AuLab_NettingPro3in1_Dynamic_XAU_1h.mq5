@@ -7,8 +7,8 @@
 //|  动态 IAR 0.04步长 + 净额抵消 + 离线非农/周一守卫 + 服务端灾害硬止损 |
 //+------------------------------------------------------------------+
 #property copyright "AuLab Quantitative Platform"
-#property version   "2.01"
-#property description "AuLab 机构孵化版 3合1动态Netting EA (零外部依赖独立版 · 首2hIB + 8H升水Qstick + 1h升水TR · 7/7正年份 · 0.04步长动态IAR · 8ATR/$1200灾害硬止损)"
+#property version   "2.02"
+#property description "AuLab 3合1动态Netting EA (独立版 · 首2hIB + 8H升水Qstick + 1h升水TR · 0.04步长动态IAR · 灾害硬止损)"
 
 #include <Trade/Trade.mqh>
 
@@ -171,15 +171,15 @@ bool IsUsDstUtc(const datetime utcTs)
 
 datetime ServerToNyTime(const datetime serverTs)
 {
-   datetime utcTs = serverTs - (datetime)(InpBrokerUtcOffsetHours * 3600);
+   datetime utcTs = (datetime)((long)serverTs - (long)InpBrokerUtcOffsetHours * 3600);
    int nyShift = IsUsDstUtc(utcTs) ? -4 : -5;
-   return utcTs + (datetime)(nyShift * 3600);
+   return (datetime)((long)utcTs + (long)nyShift * 3600);
 }
 
 int XauTradingDayKey(const datetime serverBarTime)
 {
    // Trading day rolls at 17:00 America/New_York (+7h maps 17:00 -> 00:00 next day)
-   datetime shifted = ServerToNyTime(serverBarTime) + 7 * 3600;
+   datetime shifted = (datetime)((long)ServerToNyTime(serverBarTime) + 7 * 3600);
    MqlDateTime dt;
    TimeToStruct(shifted, dt);
    return dt.year * 10000 + dt.mon * 100 + dt.day;
@@ -187,12 +187,12 @@ int XauTradingDayKey(const datetime serverBarTime)
 
 long Xau8hBucketId(const datetime serverBarTime)
 {
-   datetime shifted = ServerToNyTime(serverBarTime) + 7 * 3600;
+   datetime shifted = (datetime)((long)ServerToNyTime(serverBarTime) + 7 * 3600);
    MqlDateTime dt;
    TimeToStruct(shifted, dt);
-   long dayKey = (long)dt.year * 10000L + (long)dt.mon * 100L + (long)dt.day;
+   long dayKey = (long)dt.year * (long)10000 + (long)dt.mon * (long)100 + (long)dt.day;
    long bIdx   = (long)(dt.hour / 8); // 0, 1, 2 (each 8 hours on NY trading day)
-   return dayKey * 10L + bIdx;
+   return dayKey * (long)10 + bIdx;
 }
 
 bool IsMacroEntryBlocked(const datetime serverBarTime, string &reasonOut)
@@ -590,7 +590,10 @@ double GetActualNetLots(double &avgPxOut, double &floatPnlOut, double &curSlOut)
 double ComputeTargetNetLots()
 {
    double rawSum = 0.0;
-   bool en[3] = { InpEnableLeg1_First2hIb, InpEnableLeg2_Mtf8hCont, InpEnableLeg3_ContangoTr };
+   bool en[3];
+   en[0] = InpEnableLeg1_First2hIb;
+   en[1] = InpEnableLeg2_Mtf8hCont;
+   en[2] = InpEnableLeg3_ContangoTr;
    for(int i = 0; i < 3; i++)
       if(en[i] && g_vPos[i] != 0) rawSum += g_vLots[i];
 
@@ -612,7 +615,7 @@ void SyncNettingPosition()
    long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
    if(isIncreasing && InpMaxSpreadPoints > 0 && spread > InpMaxSpreadPoints)
    {
-      PrintFormat("[AuLab NetPro3] 点差过高 %d > %d，暂缓加仓(平仓不受限)", spread, InpMaxSpreadPoints);
+      PrintFormat("[AuLab NetPro3] 点差过高 %d > %d，暂缓加仓(平仓不受限)", (int)spread, InpMaxSpreadPoints);
       return;
    }
 
@@ -620,7 +623,7 @@ void SyncNettingPosition()
    if(targetNet == 0.0 && actualNet != 0.0)
    {
       if(InpMagicNumber == 0)
-         ok = g_trade.PositionClose(_Symbol, InpSlippagePoints);
+         ok = g_trade.PositionClose(_Symbol, (ulong)InpSlippagePoints);
       else
       {
          ok = true;
@@ -630,7 +633,7 @@ void SyncNettingPosition()
             if(tk == 0 || !PositionSelectByTicket(tk)) continue;
             if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
             if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
-            if(!g_trade.PositionClose(tk, InpSlippagePoints)) ok = false;
+            if(!g_trade.PositionClose(tk, (ulong)InpSlippagePoints)) ok = false;
          }
       }
    }
@@ -834,7 +837,7 @@ void RenderDashboard()
       ? StringFormat("动态IAR×%.2f · 上限%.2f手", InpRiskScale, InpMaxNetLots)
       : StringFormat("固定%.2f/腿 · 上限%.2f手", InpFixedLotsPerLeg, InpMaxNetLots);
    UpsertHudLabel(pfx + "Hud_T", 26, 32,
-                  StringFormat("AuLab 机构孵化版 3合1动态Netting  |  %s · %s  |  %s",
+                  StringFormat("AuLab 3合1动态Netting EA  |  %s · %s  |  %s",
                                _Symbol, EnumToString(InpTimeframe), modeTag),
                   clrGold, 9, true);
 
@@ -862,7 +865,7 @@ void RenderDashboard()
    bool isRed = (StringFind(g_macroStatusTxt, "红灯") >= 0);
    UpsertHudLabel(pfx + "Hud_Mac", 26, 188,
                   StringFormat("离线守卫: %s  |  点差:%d/%d  |  倒计时:%s",
-                               g_macroStatusTxt, spread, InpMaxSpreadPoints, cd),
+                               g_macroStatusTxt, (int)spread, InpMaxSpreadPoints, cd),
                   isRed ? clrOrangeRed : clrMediumSeaGreen, 9, isRed);
 
    UpsertHudLabel(pfx + "Hud_Foot", 26, 214,

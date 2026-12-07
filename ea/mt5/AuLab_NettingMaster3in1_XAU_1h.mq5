@@ -711,7 +711,10 @@ void OnTick()
    }
 
    // 2. Evaluate virtual new entries (blocked if macro guard is RED)
-   bool enabledArr[3] = { InpEnableLeg1_BopVr4, InpEnableLeg2_ContangoTr, InpEnableLeg3_LondonNy };
+   bool enabledArr[3];
+   enabledArr[0] = InpEnableLeg1_BopVr4;
+   enabledArr[1] = InpEnableLeg2_ContangoTr;
+   enabledArr[2] = InpEnableLeg3_LondonNy;
    if(!macroBlocked)
    {
       for(int i = 0; i < 3; i++)

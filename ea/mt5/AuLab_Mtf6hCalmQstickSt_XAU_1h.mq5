@@ -117,9 +117,9 @@ long XauMacroBucketId(const datetime barTimeServer, const int macroHours)
    datetime shifted = ApproxUtcTime(barTimeServer) + 2 * 3600;
    MqlDateTime dt;
    TimeToStruct(shifted, dt);
-   long dayKey = (long)dt.year * 10000L + (long)dt.mon * 100L + (long)dt.day;
+   long dayKey = (long)dt.year * (long)10000 + (long)dt.mon * (long)100 + (long)dt.day;
    long bIdx   = (long)(dt.hour / macroHours);
-   return dayKey * 100L + bIdx;
+   return dayKey * (long)100 + bIdx;
 }
 
 //+------------------------------------------------------------------+
