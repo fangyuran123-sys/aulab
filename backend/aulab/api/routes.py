@@ -1808,6 +1808,105 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
         "recommended": True,
         "summary": "🚀 DUAL_PASS 数字滤波全天候策略（6.5Y 夏普 1.044 / +139.4% / PF 1.61 / 5/5 周期高摩擦全正 / 4交易所全正 SHFE AU +11.3% 夏普 2.98）· 零 Donchian，FIR 平滑 Ehlers RVI(10) > 0.25 领先信号线。",
     },
+    "AuLab_First2hIbClvSt_XAU_1h.mq5": {
+        "strategy_id": "builtin_first2h_ib_clv_st",
+        "title": "首2小时开盘区间×CLV线性信念 SuperTrend (Wave-3 总冠军 · 1.438 加压)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202641,
+        "recommended": True,
+        "summary": "🏆 DUAL_PASS 零吊灯 1h 历史新高（加压夏普 1.438 / MDD 9.15% / 7/7年全正 / OTC 加压 2.124 / 30bp 极端摩擦存活）· 首2h开盘区间突破 × CLV(6) 线性 [0.5, 1.0] 信念仓位 + 宽 SuperTrend(14, 4.5)。",
+    },
+    "AuLab_ContangoTrDriftChand_XAU_1h.mq5": {
+        "strategy_id": "builtin_contango_tr_drift_chand",
+        "title": "ATR波动率升水×TR漂移 吊灯趋势 (W108 · 7/7年全正 · 4所3x全赚)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202642,
+        "recommended": True,
+        "summary": "🏆 DUAL_PASS 波动率期限结构主力（加压夏普 1.172 / +113.2% / 7/7年全正 / 5/5区间全正 / 3x成本 GC +40.6%、AU +1.0%）· 仅在 ATR(5)/ATR(20) < 0.85 升水压缩期结合 TR Drift(10) >= 0.35 触发。",
+    },
+    "AuLab_ContangoTrDriftSt_XAU_1h.mq5": {
+        "strategy_id": "builtin_contango_tr_drift_st",
+        "title": "ATR波动率升水×TR漂移 SuperTrend (W113 · 零吊灯 · OTC 3.35)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202643,
+        "recommended": True,
+        "summary": "🚀 DUAL_PASS 零吊灯波动率升水策略（Duka 加压 0.862 / 实盘 OTC 加压 3.35 PF 6.87 / 3x成本 GC +48.6%、AU +1.33%）· 升水压缩 + TR Drift(10) 搭配 SuperTrend(10, 3.0)。",
+    },
+    "AuLab_CalmL1MedianSt_XAU_1h.mq5": {
+        "strategy_id": "builtin_calm_l1_median_st",
+        "title": "冷静波动 L1中位数交叉 SuperTrend (W159 · 极低相关 0.353 · GC +49.9%)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202644,
+        "recommended": True,
+        "summary": "⭐ DUAL_PASS 零吊灯顺序统计量正交主力（全62内置 max |r| 仅 0.353 / 与 W133 仅 +0.107 / GC +49.9% 夏普 2.81 / 推高 Apex-Med 至 1.583）· 冷静波动门控 × L1 Median(12/48) + 宽 SuperTrend。",
+    },
+    "AuLab_Mtf6hCalmQstickSt_XAU_1h.mq5": {
+        "strategy_id": "builtin_mtf_6h_calm_qstick_st",
+        "title": "6H 冷静波动×Qstick SuperTrend (W155 · 1h零延迟托管 · 7/7年全正)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202645,
+        "recommended": True,
+        "summary": "🏆 DUAL_PASS 零吊灯 +0h 6H 跨周期主力（100% +0h 同柱成交 / 加压夏普 1.141 / +147.2% / 7/7年全正 / 5/5区间全正 / 将 H1-P2-Clean 抬升至 H1-P2-Plus 1.561）· 挂在 H1 图表自动封柱 6H。",
+    },
+    "AuLab_Mtf6hStochLockSt_XAU_1h.mq5": {
+        "strategy_id": "builtin_mtf_6h_stoch_lock_st",
+        "title": "6H 嵌入式Stoch趋势锁 SuperTrend (W162 · 1h托管 · 双样本提夏普降回撤)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202646,
+        "recommended": True,
+        "summary": "🏆 DUAL_PASS 零吊灯 +0h 6H 趋势锁主力（加压夏普 1.058 / 5/5区间全正 / GC +50.3% / 在历史与冻结 OTC 双样本 × Plain/Deadband 双规则全线抬升 H1-P2-Clean 并降回撤）。",
+    },
+    "AuLab_Mtf8hEhlersRviSar_XAU_1h.mq5": {
+        "strategy_id": "builtin_mtf_8h_ehlers_rvi_sar",
+        "title": "8H Ehlers RVI 慢速抛物线SAR (W155 · 1h托管 · OTC 2.82 · GC +53.6%)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202647,
+        "recommended": True,
+        "summary": "🏆 DUAL_PASS 零吊灯 +0h 8H 全市场主力（100% +0h 成交 r=1.000 / 7/7年全正 / 2022 +18.3% / OTC 加压 2.82 PF 9.67 / 3x 成本 GC +50.2%、AU +3.6%）· 挂 H1 自动封柱 8H。",
+    },
+    "AuLab_Mtf8hContangoQstickSt_XAU_1h.mq5": {
+        "strategy_id": "builtin_mtf_8h_contango_qstick_st",
+        "title": "8H 波动率升水×Qstick SuperTrend (W155 · 组合LOO头号功勋 · 1.280 加压)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202648,
+        "recommended": True,
+        "summary": "🏆 +0h 8H 宏观核心支柱（99.1% +0h 成交 / 加压夏普 1.280 / MDD 10.9% / 样本外 2.129 / W144 组合留一法 #1 功勋 +0.085 P2 / GC +26.5%、AU +6.15%）· H1-P2-Plus/Apex 核心腿。",
+    },
+    "AuLab_Mtf12hDualClvWicksar_XAU_1h.mq5": {
+        "strategy_id": "builtin_mtf_12h_dual_clv_wicksar",
+        "title": "12H 双周期CLV 影线抛物线SAR (W167 · 1h托管 · MDD 9.99% · 12/12宽度正)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202649,
+        "recommended": True,
+        "summary": "🏆 DUAL_PASS 零吊灯 +0h 12H 半日盘主力（加压夏普 0.933 / MDD 仅 9.99% / 7/7年全正 / 2022 +11.45% / 12/12 宽度全正 / GC +27.3%、AU +0.71% / 双样本双规则抬升 H1-P2-Clean）。",
+    },
+    "AuLab_Mtf1dWickSar_XAU_1h.mq5": {
+        "strategy_id": "builtin_mtf_1d_wick_sar",
+        "title": "日线 SMA20×CLV 影线抛物线SAR (W155 · 1h托管 · MDD 3.39% 稳压锚)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202650,
+        "recommended": True,
+        "summary": "🏆 +0h 1d 日线宏观稳压锚（98.4% +0h 成交 / 加压夏普 0.852 / 全历史 MDD 仅 3.39% / 7/7年全正 / max |r|=0.370 / W144 留一法独占 -1.30pp 回撤压降）· H1-P2-Plus/Apex 核心压舱石。",
+    },
+    "AuLab_Mtf1dDualClvWicksar_XAU_1h.mq5": {
+        "strategy_id": "builtin_mtf_1d_dual_clv_wicksar",
+        "title": "日线双周期CLV 影线抛物线SAR (W155 · 1h托管 · 四市场3x全赚)",
+        "category": "Wave-3 跨周期核心",
+        "timeframe": "1h",
+        "hedging_magic": 202651,
+        "recommended": True,
+        "summary": "🏆 +0h 1d 四市场全胜日线主力（97.6% +0h 成交 / 加压夏普 0.807 / MDD 9.22% / 4交易所 3x 全赚：OTC +2.05% PF 2.28、GC +34.4%、AU +6.0%）· H1-P2-Plus/Apex 宏观核心腿。",
+    },
 }
 
 _MAGIC_INPUT_RE = re.compile(
@@ -2041,7 +2140,14 @@ def analyze_saved_portfolio(
             )
 
     try:
-        return analyze_portfolio_legs(legs, base_capital=payload.base_capital)
+        return analyze_portfolio_legs(
+            legs,
+            base_capital=payload.base_capital,
+            allocation_mode=payload.allocation_mode,
+            erc_lookback_days=payload.erc_lookback_days,
+            deadband_pct=payload.deadband_pct,
+            rebalance_turnover_bps=payload.rebalance_turnover_bps,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -2099,6 +2205,10 @@ async def simulate_portfolio(
         "warmup_bars": payload.warmup_bars,
         "close_on_end": payload.close_on_end,
         "base_capital": payload.base_capital,
+        "allocation_mode": payload.allocation_mode,
+        "erc_lookback_days": payload.erc_lookback_days,
+        "deadband_pct": payload.deadband_pct,
+        "rebalance_turnover_bps": payload.rebalance_turnover_bps,
         "legs": legs_payload,
     }
 

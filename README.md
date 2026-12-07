@@ -117,9 +117,14 @@ make dev
 
 ---
 
-## 内置策略库（62 个，自动扫描注册）
+## 内置策略库（73 个，自动扫描注册）
 
 所有内置策略位于 `backend/aulab/strategies/builtin/`，均继承自 `aulab.sdk.BaseGoldStrategy`：
+
+- **Wave-3 多周期零吊灯生产主力（11 个，全部原生 `1h` 托管运行，配套 MT5 EA `Magic 202641–202651`）**：
+  - `1h` 零吊灯 & 波动率期限结构：`builtin_first2h_ib_clv_st`（W133/W168 总冠军，线性 CLV 信念仓位，加压夏普 1.438 / MDD 9.15% / OTC 2.124）、`builtin_contango_tr_drift_chand`（W108，7/7 年全正 / 4 所 3x 全赚）、`builtin_contango_tr_drift_st`（W113，零吊灯 / OTC 加压 3.35）、`builtin_calm_l1_median_st`（W159，L1 滚动中位数，全 62 内置 `max |r| = 0.353` / GC +49.9%）
+  - `+0h` 交易日时钟托管 `6H / 8H / 12H / 1d` 跨周期集群（零改引擎、`99.37%` 同柱成交）：`builtin_mtf_6h_calm_qstick_st`（6H 冷静 Qstick，7/7 年全正）、`builtin_mtf_6h_stoch_lock_st`（6H 嵌入式 Stoch 锁，双样本提夏普降回撤）、`builtin_mtf_8h_ehlers_rvi_sar`（8H Ehlers RVI Slow-SAR，OTC 2.82 / GC +53.6%）、`builtin_mtf_8h_contango_qstick_st`（8H 升水 Qstick，W144 LOO #1 功勋）、`builtin_mtf_12h_dual_clv_wicksar`（12H 半日盘双 CLV Wick-SAR，MDD 9.99% / 12/12 宽度正）、`builtin_mtf_1d_wick_sar`（1d 稳压锚，MDD 3.39% / W144 LOO `-1.30pp` MDD）、`builtin_mtf_1d_dual_clv_wicksar`（1d 双 CLV，4 所 3x 全赚）
+  - **机构级组合配置引擎**：`backend/aulab/engine/portfolio.py` 与前端组合页面现已支持严格因果月度 **`WF-ERC`（85/15 收缩协方差）** 及 **`3pp Deadband` 死区调仓**（降低 40% 年化换手，纯 `1h` 组合 `H1-P2-Plus` 加压夏普 `1.530` / MDD `2.46%`，`H1-Wave3-Apex` 达 `1.538` 且 `30bp RT` 极端摩擦仍 `1.002`）。
 
 - **百赛道零寻优双通道全过新锐（Milestone-1，10 个，配套 MT5 EA `Magic 202631–202640`）**：
   - 零 Donchian 纯实体/拍卖微结构：`builtin_chande_qstick_trend`（全周期 #1 夏普 1.43 / RM 18.3x）、`builtin_clv_tr_drift`（#1 PF 2.75）、`builtin_bop_vr4_commitment`（BOP × VR(4)，PF 2.20）、`builtin_ehlers_rvi_vigor`（Ehlers RVI-10，5/5 压力全正 + 4 所全赚）、`builtin_calm_atr_qstick`（平静波动发射台，2022 压力 +12.1% + 4 所全赚）

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import type { EaCatalogItem, EaPreviewResponse } from '../api/types';
 
-const CATEGORIES = ['全部', '实盘核心组合', '趋势跟踪', '日内突破'] as const;
+const CATEGORIES = ['全部', 'Wave-3 跨周期核心', '实盘核心组合', '趋势跟踪', '日内突破'] as const;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -102,7 +102,7 @@ export function EaCenterView() {
               🧪 锁仓模式账号（模拟盘多策略实验推荐）
             </div>
             <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.6 }}>
-              下载 <strong>锁仓版 (Hedging)</strong>：每个策略已自动预填唯一非 0 <code>MagicNumber</code>（202601~202640）。
+              下载 <strong>锁仓版 (Hedging)</strong>：每个策略已自动预填唯一非 0 <code>MagicNumber</code>（202601~202651）。
               在 MT5 中开多个 <code>XAUUSD H1</code> 图表、<strong>一图挂一个独立 EA</strong>，多空仓位互不打架，可直接按 Magic 核对每套策略的真实实盘盈亏。
             </div>
           </div>

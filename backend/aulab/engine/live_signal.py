@@ -999,6 +999,127 @@ def _extract_overlays_and_hints(
         clv10 = float(((2.0 * c_s - h_s - l_s) / rng).fillna(0.0).mean())
         hints.append(f"10-Bar CLV: {clv10:+.2f} | BOP: {bop10:+.2f}")
 
+    elif strategy_id == "builtin_first2h_ib_clv_st":
+        st_mult = float(params.get("st_mult", 4.5))
+        sl_mult = st_mult
+        atr14 = _wilder_atr(ordered, 14).to_numpy(dtype=float)
+        hl2 = ((ordered["high"] + ordered["low"]) * 0.5).to_numpy(dtype=float)
+        c_arr = close.to_numpy(dtype=float)
+        st_arr = np.full(len(ordered), np.nan, dtype=float)
+        st_dir = 0
+        st_up = st_lo = 0.0
+        for idx in range(len(ordered)):
+            if idx < 14 or not np.isfinite(atr14[idx]):
+                continue
+            bu = hl2[idx] + st_mult * atr14[idx]
+            bl = hl2[idx] - st_mult * atr14[idx]
+            if st_dir == 0:
+                st_dir = -1
+                st_up, st_lo = bu, bl
+            else:
+                prev_c = c_arr[idx - 1]
+                st_up = min(bu, st_up) if prev_c <= st_up else bu
+                st_lo = max(bl, st_lo) if prev_c >= st_lo else bl
+                if st_dir < 0 and c_arr[idx] > st_up:
+                    st_dir = 1
+                elif st_dir > 0 and c_arr[idx] < st_lo:
+                    st_dir = -1
+            st_arr[idx] = st_lo if st_dir > 0 else st_up
+        overlays.append(
+            LiveOverlaySeries(
+                name=f"SuperTrend(14,{st_mult:g})",
+                color="#10b981",
+                points=_series_to_points(ts_unix, pd.Series(st_arr, index=ordered.index), min_time),
+            )
+        )
+        h6 = ordered["high"].tail(6)
+        l6 = ordered["low"].tail(6)
+        c6 = close.tail(6)
+        r6 = (h6 - l6).replace(0, np.nan)
+        clv6_val = float(((2.0 * c6 - h6 - l6) / r6).fillna(0.0).mean())
+        hints.append(
+            f"首2h IB × CLV(6): {clv6_val:+.2f} | 宽SuperTrend: {'多头' if st_dir > 0 else '空头'}"
+        )
+
+    elif strategy_id in ("builtin_contango_tr_drift_chand", "builtin_contango_tr_drift_st"):
+        sl_mult = float(
+            params.get("trail_atr", 5.0)
+            if strategy_id == "builtin_contango_tr_drift_chand"
+            else params.get("st_mult", 3.0)
+        )
+        sma48 = close.rolling(48).mean()
+        overlays.append(
+            LiveOverlaySeries(
+                name="SMA(48)趋势中轴",
+                color="#f59e0b",
+                line_style="dashed",
+                points=_series_to_points(ts_unix, sma48, min_time),
+            )
+        )
+        atr5 = _wilder_atr(ordered, 5)
+        atr20 = _wilder_atr(ordered, 20)
+        ratio = (
+            float(atr5.iloc[-1]) / float(atr20.iloc[-1])
+            if pd.notna(atr5.iloc[-1]) and pd.notna(atr20.iloc[-1]) and float(atr20.iloc[-1]) > 1e-9
+            else 1.0
+        )
+        hints.append(f"ATR(5)/ATR(20): {ratio:.2f} ({'升水压缩<0.85' if ratio < 0.85 else '常规/贴水'})")
+
+    elif strategy_id == "builtin_calm_l1_median_st":
+        sl_mult = float(params.get("st_mult", 4.5))
+        med12 = close.rolling(12).median()
+        med48 = close.rolling(48).median()
+        overlays.extend(
+            [
+                LiveOverlaySeries(
+                    name="L1中位数(12)",
+                    color="#3b82f6",
+                    points=_series_to_points(ts_unix, med12, min_time),
+                ),
+                LiveOverlaySeries(
+                    name="L1中位数(48)",
+                    color="#f59e0b",
+                    line_style="dashed",
+                    points=_series_to_points(ts_unix, med48, min_time),
+                ),
+            ]
+        )
+        if pd.notna(med12.iloc[-1]) and pd.notna(med48.iloc[-1]):
+            hints.append(
+                f"L1 Median(12/48): {float(med12.iloc[-1]):.2f} / {float(med48.iloc[-1]):.2f}"
+            )
+
+    elif strategy_id in (
+        "builtin_mtf_6h_calm_qstick_st",
+        "builtin_mtf_6h_stoch_lock_st",
+        "builtin_mtf_8h_ehlers_rvi_sar",
+        "builtin_mtf_8h_contango_qstick_st",
+        "builtin_mtf_12h_dual_clv_wicksar",
+        "builtin_mtf_1d_wick_sar",
+        "builtin_mtf_1d_dual_clv_wicksar",
+    ):
+        sl_mult = float(params.get("exit_width", 2.5))
+        cadence_map = {
+            "builtin_mtf_6h_calm_qstick_st": ("6H", 120),
+            "builtin_mtf_6h_stoch_lock_st": ("6H", 120),
+            "builtin_mtf_8h_ehlers_rvi_sar": ("8H", 160),
+            "builtin_mtf_8h_contango_qstick_st": ("8H", 192),
+            "builtin_mtf_12h_dual_clv_wicksar": ("12H", 120),
+            "builtin_mtf_1d_wick_sar": ("1d", 240),
+            "builtin_mtf_1d_dual_clv_wicksar": ("1d", 240),
+        }
+        cadence_label, ma_len = cadence_map[strategy_id]
+        macro_ma = close.rolling(min(ma_len, max(20, len(close) // 2))).mean()
+        overlays.append(
+            LiveOverlaySeries(
+                name=f"{cadence_label} 宏观参考轴",
+                color="#a855f7",
+                line_style="dashed",
+                points=_series_to_points(ts_unix, macro_ma, min_time),
+            )
+        )
+        hints.append(f"托管周期: {cadence_label} (+0h 交易日整点封柱) | 初始止损宽度: {sl_mult:g} ATR")
+
     elif "ema_filter_period" in params and int(params.get("ema_filter_period", 0)) > 0:
         macro_p = int(params["ema_filter_period"])
         ema_macro = close.ewm(span=macro_p, adjust=False).mean()

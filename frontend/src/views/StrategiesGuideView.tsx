@@ -746,6 +746,94 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
     eaFile: 'AuLab_EhlersRviVigor_XAU_1h.mq5',
     benchmark: '🚀 DUAL_PASS · 4所全正 · 6.5Y 1h +139.4% (dd 22.4%, 夏普 1.04, RM 6.22x, PF 1.61, 5/5压力全正) · OOS +4.01% (PF 1.59, 15笔)',
   },
+  builtin_first2h_ib_clv_st: {
+    principle:
+      '🏆 Wave-3 零吊灯 1h 总冠军 (W133/W168 DUAL_PASS)：按品种交易日时钟记录首 2 小时开盘区间 (First-2h IB)，突破叠加 CLV(6) 同向确认，采用平滑线性 [0.5, 1.0] CLV 信念仓位与宽 SuperTrend(14, 4.5) 翻转止损。',
+    bestFor: '1h 黄金全周期核心主力（加压夏普 1.438、MDD 仅 9.15%、7/7 年全正、OTC 加压 2.124、30bp 极端摩擦存活），全线抬升 WF-ERC 组合并降回撤。',
+    caution: 'conviction_floor=0.50 为默认平滑线性分级；设为 1.0 可切换回未分级原版 W133。切勿强加保本/时间止损。',
+    eaFile: 'AuLab_First2hIbClvSt_XAU_1h.mq5',
+    benchmark: '🏆 DUAL_PASS · 零吊灯 1h 历史新高 · Duka 加压夏普 1.438 (MDD 9.15%, 7/7年全正) · OTC 加压 2.124 · 30bp RT 存活',
+  },
+  builtin_contango_tr_drift_chand: {
+    principle:
+      '🏆 Wave-3 波动率期限结构主力 (W108 DUAL_PASS)：仅在波动率升水压缩态 ATR(5)/ATR(20) < 0.85 时触发，叠加前 Bar 破位、SMA(48) 与 10 周期 TR 实体漂移效率 >= 0.35，对称 5.0 ATR 收盘吊灯止损。',
+    bestFor: '全天候抗摩擦部署（7/7 年全正、5/5 加压区间全正、COMEX GC 3x 成本 +40.6%、SHFE AU 3x 成本 +1.0%）。',
+    caution: '属精选低频趋势（6.5 年约 89 笔），单月可能空仓等待升水压缩窗口。',
+    eaFile: 'AuLab_ContangoTrDriftChand_XAU_1h.mq5',
+    benchmark: '🏆 DUAL_PASS · 7/7年全正 · 4所3x全赚 · Duka 加压 1.172 (+113.2%, MDD 14.5%) · GC 3x +40.6%',
+  },
+  builtin_contango_tr_drift_st: {
+    principle:
+      '🚀 Wave-3 零吊灯波动率升水主力 (W113 DUAL_PASS)：与 W108 共享升水压缩 + TR Drift(10) 入场机制，出场替换为零 Chandelier 的 SuperTrend(10, 3.0) 翻转止损。',
+    bestFor: '高爆发实盘 OTC 与期货跨市场移植（实盘 OTC 加压夏普 3.35 PF 6.87，COMEX GC 3x +48.6%，SHFE AU 3x +1.33%）。',
+    caution: '单腿胜率约 44%~47%，靠高盈亏比取胜，适合与多周期策略共同做 WF-ERC 风险平价。',
+    eaFile: 'AuLab_ContangoTrDriftSt_XAU_1h.mq5',
+    benchmark: '🚀 DUAL_PASS · 零吊灯 · OTC 加压夏普 3.35 (+11.4%, PF 6.87) · GC 3x +48.6% · AU 3x +1.33%',
+  },
+  builtin_calm_l1_median_st: {
+    principle:
+      '⭐ Wave-3 非参数顺序统计量正交主力 (W159 DUAL_PASS)：以抗极值 L1 滚动中位数 Median(12)/Median(48) 交叉叠加 CLV(6) 确认，受冷静波动门控（ATR<=前60中位）保护，宽 SuperTrend(14, 4.5) 离场。',
+    bestFor: '极低相关性组合分散（全 62 内置 max |r| 仅 0.353，与 W133 仅 +0.107，COMEX GC +49.9% 夏普 2.81），同步抬升 P1/P2 与 Apex-Med（1.583）。',
+    caution: '2022 震荡年微亏 -3.6%，但 2023 (+28.1%) 与 2024–26 (+36.7%) 强补齐组合短板。',
+    eaFile: 'AuLab_CalmL1MedianSt_XAU_1h.mq5',
+    benchmark: '⭐ DUAL_PASS · 零吊灯 · max |r| 0.353 · GC +49.9% (夏普 2.81) · 抬升因果 P1(+0.043)/P2(+0.015)',
+  },
+  builtin_mtf_6h_calm_qstick_st: {
+    principle:
+      '🏆 Wave-3 零延迟 +0h 6H 跨周期主力 (W155 DUAL_PASS)：运行在 1h 图表内，按交易日时钟实时封柱 6H 宏观 K 线（100% +0h 同柱成交），冷静波动 × 6H Qstick(14) 入场，6H SuperTrend(14, 3.0) 离场。',
+    bestFor: '跨周期降噪核心腿（7/7 年全正、5/5 区间全正、与 W133 相关仅 0.303），单腿把 H1-P2-Clean 抬升至 H1-P2-Plus (1.561)。',
+    caution: '仅在 6H 交易日封柱时刻触发决策，盘中小波动不发信号。',
+    eaFile: 'AuLab_Mtf6hCalmQstickSt_XAU_1h.mq5',
+    benchmark: '🏆 DUAL_PASS · 零吊灯 · 100% +0h 6H · Duka 加压 1.141 (+147.2%, 7/7年全正) · 样本外 1.799',
+  },
+  builtin_mtf_6h_stoch_lock_st: {
+    principle:
+      '🏆 Wave-3 零延迟 +0h 6H 趋势锁主力 (W162 DUAL_PASS)：1h 引擎内封柱 6H K 线，捕捉 6H 随机指标 %K(14) 首次连续 3 根钝化锁死（>=80/<=20）+ CLV(6) 确认，6H SuperTrend(14, 3.0) 翻转离场。',
+    bestFor: '强趋势延续与组合全面增益（历史与冻结 OTC 双样本 × Plain/Deadband 双规则全线抬升 H1-P2-Clean 并降回撤，GC +50.3%）。',
+    caution: 'OTC 样本笔数较少（3 笔），建议作为 H1-Wave3-Apex 多周期组合的一员而非单独重仓。',
+    eaFile: 'AuLab_Mtf6hStochLockSt_XAU_1h.mq5',
+    benchmark: '🏆 DUAL_PASS · 零吊灯 · +0h 6H · Duka 加压 1.058 (5/5区间全正) · GC +50.3% · 双样本提夏普降回撤',
+  },
+  builtin_mtf_8h_ehlers_rvi_sar: {
+    principle:
+      '🏆 Wave-3 零延迟 +0h 8H 全市场主力 (W155 DUAL_PASS)：1h 引擎内封柱 8H K 线（100% +0h 同柱成交 r=1.000），8H 破位 + SMA(20) + Ehlers 对称加权 RVI(6) 入场，8H 慢速抛物线 Slow-SAR(2.5 ATR) 追踪离场。',
+    bestFor: '四交易所全天候部署（7/7 年全正、2022 +18.3%、OTC 加压 2.82 PF 9.67、3x 成本 GC +50.2% 与 AU +3.6%）。',
+    caution: '属中长波段 8H 策略，持仓数日至数周，需预留足够历史 H1 K 线用于 8H 封柱预热。',
+    eaFile: 'AuLab_Mtf8hEhlersRviSar_XAU_1h.mq5',
+    benchmark: '🏆 DUAL_PASS · 零吊灯 · +0h 8H r=1.000 · 7/7年全正 · OTC 2.82 (PF 9.67) · GC +53.6% · AU +4.12%',
+  },
+  builtin_mtf_8h_contango_qstick_st: {
+    principle:
+      '🏆 Wave-3 组合留一法 #1 功勋 (W155 +0h 8H 宏观支柱)：1h 内封柱 8H K 线（99.1% +0h），8H 波动率升水 ATR(5)/ATR(20)<0.85 × Qstick(6) 入场，8H SuperTrend(10, 2.5) 翻转止损。',
+    bestFor: 'H1-P2-Plus / H1-Wave3-Apex 风险平价核心引擎（Duka 加压 1.280、MDD 10.9%、样本外 2.129，W144 LOO 贡献 +0.085 P2 / +0.140 P3，GC +26.5%、AU +6.15%）。',
+    caution: '因 8H 低频精选（6.5 年 58 笔），主要定位为多周期组合核心支柱而非高频独立策略。',
+    eaFile: 'AuLab_Mtf8hContangoQstickSt_XAU_1h.mq5',
+    benchmark: '🏆 W144 LOO #1 (+0.085 P2) · 零吊灯 +0h 8H · Duka 加压 1.280 (MDD 10.9%, 样本外 2.129) · AU +6.15%',
+  },
+  builtin_mtf_12h_dual_clv_wicksar: {
+    principle:
+      '🏆 Wave-3 半日盘跨周期主力 (W167 DUAL_PASS)：按交易日时钟拆分为 2 根 12H 全球半日盘 K 线，10 期（5日）动量方向与 5 期 CLV 同向共振入场，12H 慢速影线抛物线 Wick-SAR(2.5 ATR, af 0.01/0.10) 离场。',
+    bestFor: '低回撤跨周期平滑（MDD 仅 9.99%、7/7 年全正、2022 +11.45%、双数据源 12/12 止损宽度全正、GC +27.3%、AU +0.71%，双样本双规则抬升 H1-P2-Clean）。',
+    caution: '每交易日仅封柱 2 次（亚欧早盘与美盘尾盘），适合耐心持有波段趋势。',
+    eaFile: 'AuLab_Mtf12hDualClvWicksar_XAU_1h.mq5',
+    benchmark: '🏆 DUAL_PASS · 零吊灯 +0h 12H · Duka 加压 0.933 (MDD 9.99%, 7/7年全正, 12/12宽度正) · GC +27.3%',
+  },
+  builtin_mtf_1d_wick_sar: {
+    principle:
+      '🏆 Wave-3 日线宏观稳压锚 (W102/W155 +0h 1d)：1h 内按交易日时钟封柱 1d 日线（98.4% +0h 成交），日线收盘穿越 SMA(20) × CLV(5) > 0.25 入场，日线影线抛物线 Wick-SAR(2.5 ATR) 离场。',
+    bestFor: '组合终极回撤压舱石（全历史 MDD 仅 3.39%、7/7 年全正、max |r|=0.370，W144 留一法独占 -1.30pp 回撤压降）。',
+    caution: '需 60 个交易日 ATR 预热（约 1400 根 1h K 线），适合中长期组合配置。',
+    eaFile: 'AuLab_Mtf1dWickSar_XAU_1h.mq5',
+    benchmark: '🏆 W144 LOO #2 (-1.30pp MDD) · 零吊灯 +0h 1d · Duka 加压 0.852 (MDD 3.39%, 7/7年全正)',
+  },
+  builtin_mtf_1d_dual_clv_wicksar: {
+    principle:
+      '🏆 Wave-3 四市场全胜日线主力 (W122/W155 +0h 1d)：1h 内封柱 1d 日线（97.6% +0h 成交），20 日动量方向与 5 日 CLV 同向共振入场，日线影线抛物线 Wick-SAR(2.5 ATR) 离场。',
+    bestFor: '短预热（20 日）跨市场宏观趋势（四交易所 3x 成本全正：OTC +2.05% PF 2.28、COMEX GC +34.4%、SHFE AU +6.0%，W144 留一法 +0.048 / -0.30pp）。',
+    caution: '日线低频持仓周期长，与 1h/6H/8H/12H 策略构成完整五层多周期梳状结构。',
+    eaFile: 'AuLab_Mtf1dDualClvWicksar_XAU_1h.mq5',
+    benchmark: '🏆 四市场 3x 全赚 · 零吊灯 +0h 1d · Duka 加压 0.807 (MDD 9.22%) · OTC PF 2.28 · GC 3x +34.4% · AU 3x +6.0%',
+  },
 };
 
 const CATEGORIES = ['全部', '趋势跟踪', '日内突破', '均值回归'] as const;

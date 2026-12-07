@@ -7,6 +7,7 @@ import type {
   DataSourcePreview,
   InstrumentCode,
   InstrumentSpec,
+  PortfolioAllocationMode,
   PortfolioAnalysisResponse,
   PortfolioSimulateLegPayload,
   RollAdjustMethod,
@@ -32,13 +33,53 @@ interface SavedSelection {
 interface PortfolioTemplate {
   name: string;
   desc: string;
+  allocationMode?: PortfolioAllocationMode;
   legs: PortfolioSimulateLegPayload[];
 }
 
 const PORTFOLIO_TEMPLATES: PortfolioTemplate[] = [
   {
+    name: 'Wave-3 五周期六核精简 (推荐)',
+    desc: '1h首2hIB×CLV + 1h升水吊灯 + 6H冷静Qstick + 8H Ehlers RVI + 12H双CLV抛物线 + 1d双CLV抛物线 (月度WF-ERC+3pp死区)',
+    allocationMode: 'wf_erc_deadband',
+    legs: [
+      { label: '首2hIB×CLV(1h)', strategy_id: 'builtin_first2h_ib_clv_st', timeframe: '1h', weight: 1, params: {} },
+      { label: 'ATR升水×TR(1h)', strategy_id: 'builtin_contango_tr_drift_chand', timeframe: '1h', weight: 1, params: {} },
+      { label: '冷静Qstick(6H托管)', strategy_id: 'builtin_mtf_6h_calm_qstick_st', timeframe: '1h', weight: 1, params: {} },
+      { label: 'Ehlers RVI(8H托管)', strategy_id: 'builtin_mtf_8h_ehlers_rvi_sar', timeframe: '1h', weight: 1, params: {} },
+      { label: '双CLV抛物线(12H托管)', strategy_id: 'builtin_mtf_12h_dual_clv_wicksar', timeframe: '1h', weight: 1, params: {} },
+      { label: '双CLV抛物线(1d托管)', strategy_id: 'builtin_mtf_1d_dual_clv_wicksar', timeframe: '1h', weight: 1, params: {} },
+    ],
+  },
+  {
+    name: 'Wave-3 旗舰 H1-Wave3-Apex (18腿)',
+    desc: 'M1-10 + 首2hIB线性CLV + W108升水 + 6H冷静/Stoch + 8H升水/RVI + 1d双锚 (WF-ERC+3pp死区 · 1.538加压 / 30bp仍1.002)',
+    allocationMode: 'wf_erc_deadband',
+    legs: [
+      { label: 'Chande Qstick(1h)', strategy_id: 'builtin_chande_qstick_trend', timeframe: '1h', weight: 1, params: {} },
+      { label: '月度首周IB(1h)', strategy_id: 'builtin_monthly_open_week_ib', timeframe: '1h', weight: 1, params: {} },
+      { label: '三兵Elder(1h)', strategy_id: 'builtin_soldiers_elder_power', timeframe: '1h', weight: 1, params: {} },
+      { label: 'CLV×TR漂移(1h)', strategy_id: 'builtin_clv_tr_drift', timeframe: '1h', weight: 1, params: {} },
+      { label: 'TR漂移SAR(1h)', strategy_id: 'builtin_tr_drift_parabolic_sar', timeframe: '1h', weight: 1, params: {} },
+      { label: 'VR4×TR漂移(1h)', strategy_id: 'builtin_vr4_tr_drift', timeframe: '1h', weight: 1, params: {} },
+      { label: '平静波动Qstick(1h)', strategy_id: 'builtin_calm_atr_qstick', timeframe: '1h', weight: 1, params: {} },
+      { label: 'SuperTrend IAR(1h)', strategy_id: 'builtin_supertrend_iar_trend', timeframe: '1h', weight: 1, params: {} },
+      { label: 'BOP×VR4(1h)', strategy_id: 'builtin_bop_vr4_commitment', timeframe: '1h', weight: 1, params: {} },
+      { label: 'Ehlers RVI(1h)', strategy_id: 'builtin_ehlers_rvi_vigor', timeframe: '1h', weight: 1, params: {} },
+      { label: '首2hIB×CLV(1h)', strategy_id: 'builtin_first2h_ib_clv_st', timeframe: '1h', weight: 1, params: {} },
+      { label: 'ATR升水吊灯(1h)', strategy_id: 'builtin_contango_tr_drift_chand', timeframe: '1h', weight: 1, params: {} },
+      { label: '6H冷静Qstick', strategy_id: 'builtin_mtf_6h_calm_qstick_st', timeframe: '1h', weight: 1, params: {} },
+      { label: '6H Stoch锁', strategy_id: 'builtin_mtf_6h_stoch_lock_st', timeframe: '1h', weight: 1, params: {} },
+      { label: '8H升水Qstick', strategy_id: 'builtin_mtf_8h_contango_qstick_st', timeframe: '1h', weight: 1, params: {} },
+      { label: '8H Ehlers RVI', strategy_id: 'builtin_mtf_8h_ehlers_rvi_sar', timeframe: '1h', weight: 1, params: {} },
+      { label: '1d SMA20抛物线', strategy_id: 'builtin_mtf_1d_wick_sar', timeframe: '1h', weight: 1, params: {} },
+      { label: '1d双CLV抛物线', strategy_id: 'builtin_mtf_1d_dual_clv_wicksar', timeframe: '1h', weight: 1, params: {} },
+    ],
+  },
+  {
     name: '实盘稳健三叉戟',
     desc: 'SMC纯扫荡(1h) + 日内突破(15m) + Kalman+Hurst(1h)',
+    allocationMode: 'fixed_weights',
     legs: [
       {
         label: 'SMC纯扫荡(1h)',
@@ -66,6 +107,7 @@ const PORTFOLIO_TEMPLATES: PortfolioTemplate[] = [
   {
     name: 'SMC 15m+1h 双频共振',
     desc: 'SMC+FVG五维评分55(15m) + SMC纯扫荡(1h)',
+    allocationMode: 'fixed_weights',
     legs: [
       {
         label: 'SMC+FVG评分55(15m)',
@@ -86,6 +128,7 @@ const PORTFOLIO_TEMPLATES: PortfolioTemplate[] = [
   {
     name: '长牛高收益互补双核',
     desc: 'RSRS+Keltner双引擎(1h) + SMC+FVG(1h)',
+    allocationMode: 'fixed_weights',
     legs: [
       {
         label: 'RSRS+Keltner(1h)',
@@ -106,6 +149,7 @@ const PORTFOLIO_TEMPLATES: PortfolioTemplate[] = [
   {
     name: '低回撤趋势双核',
     desc: 'SMC+FVG(1h) + ADX纯趋势腿(1h)',
+    allocationMode: 'fixed_weights',
     legs: [
       {
         label: 'SMC+FVG(1h)',
@@ -125,7 +169,10 @@ const PORTFOLIO_TEMPLATES: PortfolioTemplate[] = [
   },
 ];
 
-const LEG_COLORS = ['#3b82f6', '#10b981', '#a855f7', '#06b6d4', '#f97316', '#ec4899'];
+const LEG_COLORS = [
+  '#3b82f6', '#10b981', '#a855f7', '#06b6d4', '#f97316', '#ec4899',
+  '#14b8a6', '#8b5cf6', '#eab308', '#f43f5e', '#6366f1', '#22c55e',
+];
 
 const TIMEFRAME_MINUTES: Record<string, number> = {
   '1m': 1,
@@ -149,6 +196,10 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
   const [endDate, setEndDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [warmupBars, setWarmupBars] = useState<number>(250);
   const [baseCapital, setBaseCapital] = useState<number>(10000);
+  const [allocationMode, setAllocationMode] = useState<PortfolioAllocationMode>('wf_erc_deadband');
+  const [ercLookbackDays, setErcLookbackDays] = useState<number>(252);
+  const [deadbandPct, setDeadbandPct] = useState<number>(3.0);
+  const [turnoverBps, setTurnoverBps] = useState<number>(5.0);
   const [costModel, setCostModel] = useState<TradingCostModel | null>(null);
   const [legs, setLegs] = useState<PortfolioSimulateLegPayload[]>(() => PORTFOLIO_TEMPLATES[0].legs);
 
@@ -247,6 +298,9 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
   }, [currentDs]);
 
   function applyTemplate(tpl: PortfolioTemplate) {
+    if (tpl.allocationMode) {
+      setAllocationMode(tpl.allocationMode);
+    }
     const minMinutes = TIMEFRAME_MINUTES[currentDs?.source_timeframe ?? '1m'] ?? 1;
     setLegs(
       tpl.legs.map((l) => ({
@@ -271,7 +325,7 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
   }
 
   function addLeg() {
-    if (legs.length >= 6 || strategies.length === 0) return;
+    if (legs.length >= 24 || strategies.length === 0) return;
     const first = strategies[0];
     const minMinutes = TIMEFRAME_MINUTES[currentDs?.source_timeframe ?? '1m'] ?? 1;
     const tf =
@@ -300,7 +354,7 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
       const next = { ...prev };
       if (next[run.id]) {
         delete next[run.id];
-      } else if (Object.keys(next).length < 8) {
+      } else if (Object.keys(next).length < 24) {
         next[run.id] = {
           runId: run.id,
           weight: 1,
@@ -331,6 +385,10 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
         close_on_end: true,
         cost_override: costModel,
         base_capital: baseCapital,
+        allocation_mode: allocationMode,
+        erc_lookback_days: ercLookbackDays,
+        deadband_pct: deadbandPct,
+        rebalance_turnover_bps: turnoverBps,
         legs,
       });
       setAnalysis(res);
@@ -354,7 +412,14 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
     setError('');
     setLoading(true);
     try {
-      const res = await api.analyzePortfolio({ items, base_capital: baseCapital });
+      const res = await api.analyzePortfolio({
+        items,
+        base_capital: baseCapital,
+        allocation_mode: allocationMode,
+        erc_lookback_days: ercLookbackDays,
+        deadband_pct: deadbandPct,
+        rebalance_turnover_bps: turnoverBps,
+      });
       setAnalysis(res);
     } catch (err) {
       setError(String(err));
@@ -665,12 +730,61 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
               </label>
             </div>
 
+            <div className="grid-4">
+              <label>
+                <span className="field-label">组合配置器 (Allocator)</span>
+                <select
+                  value={allocationMode}
+                  onChange={(e) => setAllocationMode(e.target.value as PortfolioAllocationMode)}
+                >
+                  <option value="wf_erc_deadband">月度 WF-ERC + 死区调仓 (推荐)</option>
+                  <option value="wf_erc">月度 WF-ERC (严格因果风险平价)</option>
+                  <option value="fixed_weights">固定权重 (静态叠加)</option>
+                </select>
+              </label>
+              <label>
+                <span className="field-label">ERC 滚动窗口 (交易日)</span>
+                <input
+                  type="number"
+                  min={30}
+                  max={504}
+                  disabled={allocationMode === 'fixed_weights'}
+                  value={ercLookbackDays}
+                  onChange={(e) => setErcLookbackDays(Math.max(30, Math.min(504, Number(e.target.value) || 252)))}
+                />
+              </label>
+              <label>
+                <span className="field-label">死区阈值 (pp)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  step={0.5}
+                  disabled={allocationMode !== 'wf_erc_deadband'}
+                  value={deadbandPct}
+                  onChange={(e) => setDeadbandPct(Math.max(0, Math.min(20, Number(e.target.value) || 0)))}
+                />
+              </label>
+              <label>
+                <span className="field-label">调仓换手成本 (bp)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  step={1}
+                  disabled={allocationMode === 'fixed_weights'}
+                  value={turnoverBps}
+                  onChange={(e) => setTurnoverBps(Math.max(0, Math.min(50, Number(e.target.value) || 0)))}
+                />
+              </label>
+            </div>
+
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span className="field-label" style={{ margin: 0 }}>
-                  组合子策略配置 ({legs.length}/6)
+                  组合子策略配置 ({legs.length}/24)
                 </span>
-                <button type="button" className="secondary" disabled={legs.length >= 6} onClick={addLeg}>
+                <button type="button" className="secondary" disabled={legs.length >= 24} onClick={addLeg}>
                   + 添加子策略
                 </button>
               </div>
@@ -929,7 +1043,13 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
                   ? analysis.metrics.calmar_ratio.toFixed(2)
                   : '--'}
               </div>
-              <div className="kpi-sub">年化波动率 {analysis.metrics.volatility_pct ?? '--'}%</div>
+              <div className="kpi-sub">
+                年化波动率 {analysis.metrics.volatility_pct ?? '--'}%
+                {analysis.metrics.annualized_turnover_pct !== null &&
+                analysis.metrics.annualized_turnover_pct !== undefined
+                  ? ` · 换手 ${analysis.metrics.annualized_turnover_pct.toFixed(1)}%/年 (${analysis.metrics.rebalance_count ?? 0}次)`
+                  : ''}
+              </div>
             </div>
 
             <div className="kpi-card">
@@ -946,7 +1066,8 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
               </div>
               <div className="kpi-sub">
                 重叠区间 {analysis.metrics.overlap_start.slice(0, 10)} ~ {analysis.metrics.overlap_end.slice(0, 10)} (
-                {analysis.metrics.correlation_days} 日)
+                {analysis.metrics.correlation_days} 日
+                {analysis.metrics.effective_n ? ` · 有效腿数 ${analysis.metrics.effective_n.toFixed(1)}` : ''})
               </div>
             </div>
           </section>

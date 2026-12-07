@@ -627,6 +627,9 @@ class ArenaRunDetail(BaseModel):
     finished_at: datetime | None = None
 
 
+PortfolioAllocationMode = Literal["fixed_weights", "wf_erc", "wf_erc_deadband"]
+
+
 class PortfolioSavedLegSpec(BaseModel):
     """Reference to a completed Backtest Run included in a portfolio analysis."""
 
@@ -638,8 +641,12 @@ class PortfolioSavedLegSpec(BaseModel):
 class PortfolioAnalyzeRequest(BaseModel):
     """Analyze correlation and combined equity curve from saved Backtest Runs."""
 
-    items: list[PortfolioSavedLegSpec] = Field(min_length=2, max_length=8)
+    items: list[PortfolioSavedLegSpec] = Field(min_length=2, max_length=24)
     base_capital: float = Field(default=10000.0, gt=0.0, le=1e9)
+    allocation_mode: PortfolioAllocationMode = "fixed_weights"
+    erc_lookback_days: int = Field(default=252, ge=30, le=504)
+    deadband_pct: float = Field(default=3.0, ge=0.0, le=20.0)
+    rebalance_turnover_bps: float = Field(default=5.0, ge=0.0, le=50.0)
 
 
 class PortfolioSimulateLegSpec(BaseModel):
@@ -666,7 +673,11 @@ class PortfolioSimulateRequest(BaseModel):
     close_on_end: bool = True
     cost_override: TradingCostModel | None = None
     base_capital: float = Field(default=10000.0, gt=0.0, le=1e9)
-    legs: list[PortfolioSimulateLegSpec] = Field(min_length=2, max_length=8)
+    allocation_mode: PortfolioAllocationMode = "fixed_weights"
+    erc_lookback_days: int = Field(default=252, ge=30, le=504)
+    deadband_pct: float = Field(default=3.0, ge=0.0, le=20.0)
+    rebalance_turnover_bps: float = Field(default=5.0, ge=0.0, le=50.0)
+    legs: list[PortfolioSimulateLegSpec] = Field(min_length=2, max_length=24)
 
 
 class PortfolioLegSummary(BaseModel):
@@ -718,6 +729,10 @@ class PortfolioSummaryMetrics(BaseModel):
     overlap_end: datetime
     sample_bars: int
     correlation_days: int
+    allocation_mode: PortfolioAllocationMode = "fixed_weights"
+    annualized_turnover_pct: float | None = None
+    rebalance_count: int = 0
+    effective_n: float | None = None
 
 
 class PortfolioAnalysisResponse(BaseModel):

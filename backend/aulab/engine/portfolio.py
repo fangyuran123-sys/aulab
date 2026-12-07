@@ -27,6 +27,7 @@ from aulab.domain import (
     DataSourceMapping,
     EquityPoint,
     InstrumentCode,
+    PortfolioAllocationMode,
     PortfolioAnalysisResponse,
     PortfolioCurvePoint,
     PortfolioLegSummary,
@@ -145,10 +146,150 @@ def _downsample_indices(length: int, dd_idx: int, max_points: int = MAX_CURVE_PO
     return sorted(indices)
 
 
+def _solve_shrunk_erc_weights(returns_window: np.ndarray) -> np.ndarray:
+    """Solve Equal Risk Contribution weights on 85% sample + 15% diagonal shrunk covariance."""
+    n = returns_window.shape[1]
+    if returns_window.shape[0] < 2:
+        return np.full(n, 1.0 / n, dtype=float)
+    sample = np.cov(returns_window, rowvar=False, ddof=1)
+    sample = np.atleast_2d(np.nan_to_num(sample, nan=0.0, posinf=0.0, neginf=0.0))
+    diag_vals = np.maximum(np.diag(sample), 1e-10)
+    cov = 0.85 * sample + 0.15 * np.diag(diag_vals)
+    cov = 0.5 * (cov + cov.T)
+    np.fill_diagonal(cov, np.maximum(np.diag(cov), 1e-10))
+
+    inv_vol = 1.0 / np.sqrt(np.diag(cov))
+    w = inv_vol / float(inv_vol.sum())
+    for _ in range(400):
+        mrc = cov @ w
+        rc = w * mrc
+        total_var = float(rc.sum())
+        if total_var <= 1e-18:
+            return np.full(n, 1.0 / n, dtype=float)
+        target = total_var / n
+        w_next = w * np.sqrt(target / np.maximum(rc, 1e-18))
+        w_next = np.clip(w_next, 1e-6, 1.0)
+        w_next /= float(w_next.sum())
+        if float(np.max(np.abs(w_next - w))) < 1e-10:
+            return w_next
+        w = w_next
+    return w
+
+
+def _apply_deadband(
+    w_curr: np.ndarray,
+    w_target: np.ndarray,
+    deadband_frac: float,
+) -> np.ndarray:
+    """Trade only sleeves whose drift exceeds deadband_frac, redistributing residual mass."""
+    if deadband_frac <= 0.0:
+        return w_target.copy()
+    breached = np.abs(w_target - w_curr) >= deadband_frac
+    if not breached.any():
+        return w_curr.copy()
+    w_new = w_curr.copy()
+    residual = max(0.0, 1.0 - float(w_curr[~breached].sum()))
+    target_breached_sum = float(w_target[breached].sum())
+    if target_breached_sum > 1e-12:
+        w_new[breached] = residual * (w_target[breached] / target_breached_sum)
+    else:
+        w_new[breached] = residual / int(breached.sum())
+    total = float(w_new.sum())
+    return w_new / total if total > 1e-12 else w_target.copy()
+
+
+def _simulate_wf_erc_curve(
+    norm_df: pd.DataFrame,
+    initial_weights: list[float],
+    session_inst: InstrumentCode,
+    allocation_mode: PortfolioAllocationMode,
+    erc_lookback_days: int,
+    deadband_pct: float,
+    rebalance_turnover_bps: float,
+) -> tuple[pd.Series, list[float], float, int, float]:
+    """Strictly causal monthly Walk-Forward ERC (+ optional deadband) aligned onto bar timestamps."""
+    daily_norm = _daily_frame_by_session(norm_df, session_inst)
+    daily_rets = daily_norm.pct_change().fillna(0.0)
+    n_days, n_legs = daily_rets.shape
+
+    w_curr = np.array(initial_weights, dtype=float)
+    w_curr = w_curr / float(w_curr.sum())
+    min_fit_days = min(60, erc_lookback_days)
+    band_frac = (deadband_pct / 100.0) if allocation_mode == "wf_erc_deadband" else 0.0
+    cost_rate = rebalance_turnover_bps / 10000.0
+
+    nav = 1.0
+    total_turnover = 0.0
+    rebalance_count = 0
+    eff_ns: list[float] = []
+    last_ym: tuple[int, int] | None = None
+
+    day_start_nav: dict[Any, float] = {}
+    day_start_weights: dict[Any, np.ndarray] = {}
+    day_prev_leg_nav: dict[Any, np.ndarray] = {}
+    prev_leg_vals = daily_norm.iloc[0].to_numpy(dtype=float)
+
+    for i, td in enumerate(daily_rets.index):
+        ym = (td.year, td.month)
+        if last_ym is not None and ym != last_ym and i >= min_fit_days:
+            hist_start = max(0, i - erc_lookback_days)
+            hist_window = daily_rets.iloc[hist_start:i].to_numpy(dtype=float)
+            w_target = _solve_shrunk_erc_weights(hist_window)
+            w_new = _apply_deadband(w_curr, w_target, band_frac)
+            turnover = float(np.abs(w_new - w_curr).sum())
+            if turnover > 1e-9:
+                nav *= max(1e-6, 1.0 - turnover * cost_rate)
+                total_turnover += turnover
+                rebalance_count += 1
+                w_curr = w_new
+        last_ym = ym
+
+        day_start_nav[td] = nav
+        day_start_weights[td] = w_curr.copy()
+        day_prev_leg_nav[td] = prev_leg_vals.copy()
+
+        r_day = daily_rets.iloc[i].to_numpy(dtype=float)
+        port_r = float(np.dot(w_curr, r_day))
+        nav *= max(1e-6, 1.0 + port_r)
+        grown = w_curr * np.maximum(1e-6, 1.0 + r_day)
+        g_sum = float(grown.sum())
+        if g_sum > 1e-12:
+            w_curr = grown / g_sum
+        eff_ns.append(1.0 / max(1e-12, float(np.sum(w_curr**2))))
+        prev_leg_vals = daily_norm.iloc[i].to_numpy(dtype=float)
+
+    # Project daily-marked causal WF-ERC NAV smoothly onto each bar timestamp.
+    ts_df = pd.DataFrame({"timestamp": pd.to_datetime(norm_df.index, utc=True)})
+    bar_tds = add_trading_day_column(ts_df, session_inst)["trading_day"].to_numpy()
+    norm_vals = norm_df.to_numpy(dtype=float)
+    bar_nav = np.empty(len(norm_df), dtype=float)
+    fallback_w = w_curr
+    for idx, td in enumerate(bar_tds):
+        s_nav = day_start_nav.get(td, nav)
+        s_w = day_start_weights.get(td, fallback_w)
+        p_leg = day_prev_leg_nav.get(td, norm_vals[idx])
+        rel = np.where(p_leg > 1e-12, norm_vals[idx] / p_leg - 1.0, 0.0)
+        bar_nav[idx] = max(1e-6, s_nav * (1.0 + float(np.dot(s_w, rel))))
+
+    ann_turnover_pct = round((total_turnover / max(1, n_days)) * 252.0 * 100.0, 2)
+    eff_n = round(float(np.mean(eff_ns)) if eff_ns else float(n_legs), 2)
+    return (
+        pd.Series(bar_nav, index=norm_df.index),
+        [float(x) for x in w_curr],
+        ann_turnover_pct,
+        rebalance_count,
+        eff_n,
+    )
+
+
 def analyze_portfolio_legs(
     legs: list[PortfolioLegInput],
     base_capital: float = 10000.0,
     instrument: InstrumentCode | None = None,
+    allocation_mode: PortfolioAllocationMode = "fixed_weights",
+    erc_lookback_days: int = 252,
+    deadband_pct: float = 3.0,
+    rebalance_turnover_bps: float = 5.0,
 ) -> PortfolioAnalysisResponse:
     """Align equity curves over their common overlap window and compute correlation & overlay."""
     if len(legs) < 2:
@@ -205,9 +346,31 @@ def analyze_portfolio_legs(
         raise ValueError("Insufficient overlapping timestamps across selected legs")
 
     norm_df = aligned.divide(aligned.iloc[0], axis=1)
-    portfolio_norm = pd.Series(0.0, index=norm_df.index)
-    for label, w in zip(labels, norm_weights, strict=True):
-        portfolio_norm = portfolio_norm + norm_df[label] * w
+    ann_turnover_pct: float | None = None
+    rebalance_count = 0
+    effective_n: float | None = round(1.0 / max(1e-12, sum(w * w for w in norm_weights)), 2)
+
+    if allocation_mode == "fixed_weights":
+        portfolio_norm = pd.Series(0.0, index=norm_df.index)
+        for label, w in zip(labels, norm_weights, strict=True):
+            portfolio_norm = portfolio_norm + norm_df[label] * w
+        effective_weights = norm_weights
+    else:
+        (
+            portfolio_norm,
+            effective_weights,
+            ann_turnover_pct,
+            rebalance_count,
+            effective_n,
+        ) = _simulate_wf_erc_curve(
+            norm_df=norm_df,
+            initial_weights=norm_weights,
+            session_inst=session_inst,
+            allocation_mode=allocation_mode,
+            erc_lookback_days=erc_lookback_days,
+            deadband_pct=deadband_pct,
+            rebalance_turnover_bps=rebalance_turnover_bps,
+        )
     portfolio_equity = portfolio_norm * base_capital
 
     p_ret, p_ann, p_dd, p_sharpe, p_sortino, p_calmar, p_vol = _curve_stats(
@@ -215,7 +378,7 @@ def analyze_portfolio_legs(
     )
 
     leg_summaries: list[PortfolioLegSummary] = []
-    for label, leg, w in zip(labels, legs, norm_weights, strict=True):
+    for label, leg, w in zip(labels, legs, effective_weights, strict=True):
         leg_eq = norm_df[label] * base_capital
         l_ret, l_ann, l_dd, l_sharpe, _, l_calmar, l_vol = _curve_stats(leg_eq, session_inst)
         leg_summaries.append(
@@ -236,7 +399,9 @@ def analyze_portfolio_legs(
             )
         )
 
-    weighted_avg_dd = sum(ls.max_drawdown_pct * w for ls, w in zip(leg_summaries, norm_weights, strict=True))
+    weighted_avg_dd = sum(
+        ls.max_drawdown_pct * w for ls, w in zip(leg_summaries, effective_weights, strict=True)
+    )
     dd_reduction = round(weighted_avg_dd - p_dd, 4)
 
     # Trading-session daily return Pearson correlation matrix
@@ -313,6 +478,10 @@ def analyze_portfolio_legs(
         overlap_end=overlap_end.to_pydatetime(),
         sample_bars=len(portfolio_equity),
         correlation_days=corr_days,
+        allocation_mode=allocation_mode,
+        annualized_turnover_pct=ann_turnover_pct,
+        rebalance_count=rebalance_count,
+        effective_n=effective_n,
     )
     return PortfolioAnalysisResponse(
         metrics=metrics,
@@ -448,5 +617,13 @@ def run_portfolio_simulation_job(job: dict[str, Any]) -> dict[str, Any]:
             )
         )
 
-    analysis = analyze_portfolio_legs(leg_inputs, base_capital=base_capital, instrument=instrument)
+    analysis = analyze_portfolio_legs(
+        leg_inputs,
+        base_capital=base_capital,
+        instrument=instrument,
+        allocation_mode=job.get("allocation_mode", "fixed_weights"),
+        erc_lookback_days=int(job.get("erc_lookback_days", 252)),
+        deadband_pct=float(job.get("deadband_pct", 3.0)),
+        rebalance_turnover_bps=float(job.get("rebalance_turnover_bps", 5.0)),
+    )
     return {"portfolio": analysis.model_dump(mode="json")}

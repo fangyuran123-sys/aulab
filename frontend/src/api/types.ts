@@ -511,6 +511,8 @@ export interface LiveChartPreset {
   datasource_id?: string;
 }
 
+export type PortfolioAllocationMode = 'fixed_weights' | 'wf_erc' | 'wf_erc_deadband';
+
 export interface PortfolioSavedLegPayload {
   run_id: string;
   weight: number;
@@ -520,6 +522,10 @@ export interface PortfolioSavedLegPayload {
 export interface PortfolioAnalyzePayload {
   items: PortfolioSavedLegPayload[];
   base_capital: number;
+  allocation_mode?: PortfolioAllocationMode;
+  erc_lookback_days?: number;
+  deadband_pct?: number;
+  rebalance_turnover_bps?: number;
 }
 
 export interface PortfolioSimulateLegPayload {
@@ -542,6 +548,10 @@ export interface PortfolioSimulatePayload {
   close_on_end: boolean;
   cost_override?: TradingCostModel | null;
   base_capital: number;
+  allocation_mode?: PortfolioAllocationMode;
+  erc_lookback_days?: number;
+  deadband_pct?: number;
+  rebalance_turnover_bps?: number;
   legs: PortfolioSimulateLegPayload[];
 }
 
@@ -588,6 +598,10 @@ export interface PortfolioSummaryMetrics {
   overlap_end: string;
   sample_bars: number;
   correlation_days: number;
+  allocation_mode?: PortfolioAllocationMode;
+  annualized_turnover_pct?: number | null;
+  rebalance_count?: number;
+  effective_n?: number | null;
 }
 
 export interface PortfolioAnalysisResponse {
