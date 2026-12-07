@@ -1950,6 +1950,15 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
         "recommended": True,
         "summary": "🏆 +0h 1d 四市场全胜日线主力（97.6% +0h 成交 / 加压夏普 0.807 / MDD 9.22% / 4交易所 3x 全赚：OTC +2.05% PF 2.28、GC +34.4%、AU +6.0%）· H1-P2-Plus/Apex 宏观核心腿。",
     },
+    "AuLab_NettingMaster3in1_XAU_1h.mq5": {
+        "strategy_id": "builtin_bop_vr4_commitment",
+        "title": "净持仓 3合1 主控EA (BOP×VR4 + 升水TR + 欧美时段 · 内置宏观红灯)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202652,
+        "recommended": True,
+        "summary": "🛡️ 专为净持仓(Netting)+固定0.04手券商打造：单图并行3条低相关虚拟腿并净额抵消调仓（6/7年正收益，Max 0.08手6.5Y +$19,898，Max 0.12手 +$25,199 / 近2月 +$2,598），内置非农/周一开盘与可选本机 AuLab HTTP 红灯禁开新仓守卫 + 暗色总控 HUD。",
+    },
 }
 
 _MAGIC_INPUT_RE = re.compile(
