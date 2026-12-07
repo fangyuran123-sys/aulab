@@ -36,28 +36,99 @@ const SweepView = lazy(() =>
 const TelegramAlertsView = lazy(() =>
   import('./views/TelegramAlertsView').then((m) => ({ default: m.TelegramAlertsView })),
 );
+const TradeJournalView = lazy(() =>
+  import('./views/TradeJournalView').then((m) => ({ default: m.TradeJournalView })),
+);
 const WorkbenchView = lazy(() =>
   import('./views/WorkbenchView').then((m) => ({ default: m.WorkbenchView })),
 );
 
-type ActiveView = 'monitor' | 'macro' | 'live' | 'telegram' | 'ea' | 'strategies' | 'leaderboard' | 'portfolio' | 'workbench' | 'sweep' | 'report' | 'history';
+type ActiveView =
+  | 'monitor'
+  | 'macro'
+  | 'live'
+  | 'journal'
+  | 'telegram'
+  | 'ea'
+  | 'strategies'
+  | 'leaderboard'
+  | 'portfolio'
+  | 'workbench'
+  | 'sweep'
+  | 'report'
+  | 'history';
 
-const VALID_VIEWS = new Set<ActiveView>([
-  'monitor',
-  'macro',
-  'live',
-  'telegram',
-  'ea',
-  'strategies',
-  'leaderboard',
-  'portfolio',
-  'workbench',
-  'sweep',
-  'report',
-  'history',
-]);
+type WorkspaceKey = 'live_ops' | 'alpha_hub' | 'lab';
+type ThemeMode = 'auto' | 'dark' | 'light';
+
+interface NavTabItem {
+  id: ActiveView;
+  label: string;
+  dot?: boolean;
+}
+
+const WORKSPACES: Array<{
+  key: WorkspaceKey;
+  label: string;
+  desc: string;
+  tabs: NavTabItem[];
+}> = [
+  {
+    key: 'live_ops',
+    label: '实盘作战',
+    desc: '盯盘 · 日历 · 复盘 · EA',
+    tabs: [
+      { id: 'monitor', label: '监控首页' },
+      { id: 'macro', label: '宏观日历' },
+      { id: 'live', label: '实时看盘' },
+      { id: 'journal', label: '实盘复盘' },
+      { id: 'telegram', label: 'TG 推送', dot: true },
+      { id: 'ea', label: 'EA 下载' },
+    ],
+  },
+  {
+    key: 'alpha_hub',
+    label: '投研组合',
+    desc: '排行 · 风险平价 · 手册',
+    tabs: [
+      { id: 'leaderboard', label: '策略排行榜' },
+      { id: 'portfolio', label: '组合分析' },
+      { id: 'strategies', label: '策略手册' },
+    ],
+  },
+  {
+    key: 'lab',
+    label: '策略工坊',
+    desc: '回测 · 寻优 · 数据源',
+    tabs: [
+      { id: 'workbench', label: '策略工作台' },
+      { id: 'sweep', label: '参数寻优' },
+      { id: 'report', label: '回测报告' },
+      { id: 'history', label: '历史与数据源' },
+    ],
+  },
+];
+
+const VIEW_TO_WORKSPACE = new Map<ActiveView, WorkspaceKey>(
+  WORKSPACES.flatMap((ws) => ws.tabs.map((t) => [t.id, ws.key] as const)),
+);
+
+const VALID_VIEWS = new Set<ActiveView>(
+  WORKSPACES.flatMap((ws) => ws.tabs.map((t) => t.id)),
+);
 const STORAGE_VIEW_KEY = 'aulab:active_view';
 const STORAGE_RUN_KEY = 'aulab:selected_run_id';
+const STORAGE_THEME_KEY = 'aulab:theme_mode';
+
+function loadThemeMode(): ThemeMode {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_THEME_KEY);
+    if (raw === 'dark' || raw === 'light' || raw === 'auto') return raw;
+  } catch {
+    // Ignore storage access errors.
+  }
+  return 'auto';
+}
 
 function resolveInitialView(): ActiveView {
   const hash = window.location.hash.replace(/^#/, '') as ActiveView;
@@ -87,11 +158,37 @@ export function App() {
   const [livePreset, setLivePreset] = useState<LiveChartPreset | null>(null);
   const [backendState, setBackendState] = useState<string>('connecting...');
   const [tgActive, setTgActive] = useState<boolean>(false);
-  const [isDark, setIsDark] = useState<boolean>(
+  const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemeMode);
+  const [osDark, setOsDark] = useState<boolean>(
     () => window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
+  const isDark = themeMode === 'auto' ? osDark : themeMode === 'dark';
 
   const prevViewRef = useRef<ActiveView>(view);
+  const lastViewByWsRef = useRef<Record<WorkspaceKey, ActiveView>>({
+    live_ops: 'monitor',
+    alpha_hub: 'leaderboard',
+    lab: 'workbench',
+  });
+
+  useEffect(() => {
+    const ws = VIEW_TO_WORKSPACE.get(view);
+    if (ws) lastViewByWsRef.current[ws] = view;
+  }, [view]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_THEME_KEY, themeMode);
+    } catch {
+      // Ignore storage access errors.
+    }
+    const root = document.documentElement;
+    if (themeMode === 'auto') {
+      root.removeAttribute('data-theme');
+    } else {
+      root.setAttribute('data-theme', themeMode);
+    }
+  }, [themeMode]);
 
   useEffect(() => {
     try {
@@ -125,7 +222,7 @@ export function App() {
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = (e: MediaQueryListEvent) => setIsDark(e.matches);
+    const onChange = (e: MediaQueryListEvent) => setOsDark(e.matches);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
@@ -208,131 +305,107 @@ export function App() {
     setView('live');
   }
 
+  const activeWorkspaceKey: WorkspaceKey = VIEW_TO_WORKSPACE.get(view) ?? 'live_ops';
+  const activeWorkspace = WORKSPACES.find((w) => w.key === activeWorkspaceKey) ?? WORKSPACES[0];
+
+  function handleSelectWorkspace(wsKey: WorkspaceKey) {
+    if (wsKey === activeWorkspaceKey) return;
+    const target = lastViewByWsRef.current[wsKey] ?? WORKSPACES.find((w) => w.key === wsKey)?.tabs[0]?.id ?? 'monitor';
+    setView(target);
+  }
+
+  function cycleThemeMode() {
+    setThemeMode((prev) => (prev === 'auto' ? 'dark' : prev === 'dark' ? 'light' : 'auto'));
+  }
+
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">Au</span>
-          <div>
-            <div className="brand-title">AuLab</div>
-            <div className="brand-sub">黄金量化工作台</div>
+      <header className="topbar-shell">
+        <div className="topbar-primary">
+          <button
+            type="button"
+            className="brand brand-btn"
+            onClick={() => setView('monitor')}
+            title="回到监控首页"
+          >
+            <span className="brand-mark">Au</span>
+            <div className="brand-copy">
+              <div className="brand-title">AuLab</div>
+              <div className="brand-sub">黄金量化作战台</div>
+            </div>
+          </button>
+
+          {/* Primary 3-Workspace Switcher */}
+          <nav className="ws-switcher" aria-label="工作区切换">
+            {WORKSPACES.map((ws) => {
+              const active = ws.key === activeWorkspaceKey;
+              return (
+                <button
+                  key={ws.key}
+                  type="button"
+                  className={`ws-btn ${active ? 'is-active' : ''}`}
+                  aria-pressed={active}
+                  onClick={() => handleSelectWorkspace(ws.key)}
+                  title={ws.desc}
+                >
+                  <span className="ws-label">{ws.label}</span>
+                  <span className="ws-desc">{ws.desc}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="topbar-meta">
+            <button
+              type="button"
+              className={`meta-pill ${tgActive ? 'is-live' : ''}`}
+              onClick={() => setView('telegram')}
+              title={tgActive ? 'Telegram 后台推送运行中，点击配置' : 'Telegram 推送未开启，点击配置'}
+            >
+              <span
+                className="status-dot"
+                style={{ background: tgActive ? 'var(--pos)' : 'var(--muted)' }}
+              />
+              TG {tgActive ? '运行中' : '暂停'}
+            </button>
+            <span className="meta-pill mono" title={`后端状态：${backendState}`}>
+              <span
+                className="status-dot"
+                style={{
+                  background: backendState.startsWith('error') ? 'var(--neg)' : 'var(--pos)',
+                }}
+              />
+              {backendState.startsWith('error') ? '离线' : '在线'}
+            </span>
+            <button
+              type="button"
+              className="meta-pill theme-btn"
+              onClick={cycleThemeMode}
+              title={`切换主题（当前：${themeMode === 'auto' ? '跟随系统' : themeMode === 'dark' ? '深色' : '浅色'}）`}
+              aria-label="切换浅色或深色主题"
+            >
+              {themeMode === 'dark' ? '🌙 深色' : themeMode === 'light' ? '☀️ 浅色' : '🌗 自动'}
+            </button>
           </div>
         </div>
 
-        <nav className="nav-links" aria-label="主导航">
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'monitor' ? 'page' : undefined}
-            onClick={() => setView('monitor')}
-          >
-            监控首页
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'macro' ? 'page' : undefined}
-            onClick={() => setView('macro')}
-          >
-            宏观日历
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'live' ? 'page' : undefined}
-            onClick={() => setView('live')}
-          >
-            实时看盘
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'telegram' ? 'page' : undefined}
-            onClick={() => setView('telegram')}
-          >
-            {tgActive && <span className="status-dot" title="后台推送运行中" />}
-            TG 信号推送
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'ea' ? 'page' : undefined}
-            onClick={() => setView('ea')}
-          >
-            EA 下载中心
-          </button>
-
-          <span className="nav-divider" aria-hidden="true" />
-
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'leaderboard' ? 'page' : undefined}
-            onClick={() => setView('leaderboard')}
-          >
-            策略排行榜
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'portfolio' ? 'page' : undefined}
-            onClick={() => setView('portfolio')}
-          >
-            组合分析
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'strategies' ? 'page' : undefined}
-            onClick={() => setView('strategies')}
-          >
-            策略介绍
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'workbench' ? 'page' : undefined}
-            onClick={() => setView('workbench')}
-          >
-            策略工作台
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'sweep' ? 'page' : undefined}
-            onClick={() => setView('sweep')}
-          >
-            参数寻优
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'report' ? 'page' : undefined}
-            onClick={() => setView('report')}
-          >
-            回测报告
-          </button>
-          <button
-            type="button"
-            className="nav-btn"
-            aria-current={view === 'history' ? 'page' : undefined}
-            onClick={() => setView('history')}
-          >
-            历史与数据源
-          </button>
+        {/* Clean Secondary Sub-Nav for Active Workspace (only 3-6 tabs!) */}
+        <nav className="subnav-bar" aria-label={`${activeWorkspace.label}子导航`}>
+          <div className="subnav-inner">
+            {activeWorkspace.tabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className="subnav-btn"
+                aria-current={view === tab.id ? 'page' : undefined}
+                onClick={() => setView(tab.id)}
+              >
+                {tab.dot && tgActive && <span className="status-dot" title="后台推送运行中" />}
+                <span>{tab.label}</span>
+              </button>
+            ))}
+          </div>
         </nav>
-
-        <div className="topbar-meta">
-          <span className="badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <span
-              className="status-dot"
-              style={{
-                background: backendState.startsWith('error') ? 'var(--neg)' : 'var(--pos)',
-              }}
-            />
-            {backendState}
-          </span>
-        </div>
       </header>
 
       <main className="main-area">
@@ -347,6 +420,7 @@ export function App() {
             />
           )}
           {view === 'macro' && <MacroCalendarView />}
+          {view === 'journal' && <TradeJournalView isDark={isDark} />}
           {view === 'live' && (
             <LiveChartView
               datasources={datasources}

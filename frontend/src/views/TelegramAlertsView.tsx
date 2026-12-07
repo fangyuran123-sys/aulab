@@ -136,6 +136,10 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
   const [showTokenEditor, setShowTokenEditor] = useState<boolean>(false);
   const [defaultChatId, setDefaultChatId] = useState<string>('');
   const [pollSec, setPollSec] = useState<number>(20);
+  const [macroAlertsEnabled, setMacroAlertsEnabled] = useState<boolean>(true);
+  const [macroChatId, setMacroChatId] = useState<string>('');
+  const [macroYellowEnabled, setMacroYellowEnabled] = useState<boolean>(true);
+  const [macroRedEnabled, setMacroRedEnabled] = useState<boolean>(true);
   const [watches, setWatches] = useState<TelegramWatchTarget[]>([]);
   const [expandedRuleId, setExpandedRuleId] = useState<string | null>(null);
 
@@ -153,6 +157,10 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
       setEnabled(data.enabled);
       setDefaultChatId(data.chat_id);
       setPollSec(data.poll_interval_sec);
+      setMacroAlertsEnabled(data.macro_alerts_enabled ?? true);
+      setMacroChatId(data.macro_chat_id ?? '');
+      setMacroYellowEnabled(data.macro_yellow_enabled ?? true);
+      setMacroRedEnabled(data.macro_red_enabled ?? true);
       setWatches(data.watches);
       setShowTokenEditor(!data.has_bot_token);
     } catch (err) {
@@ -183,6 +191,10 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
         lot_oz: cfg?.lot_oz ?? 100,
         poll_interval_sec: pollSec,
         watches,
+        macro_alerts_enabled: macroAlertsEnabled,
+        macro_chat_id: macroChatId.trim(),
+        macro_yellow_enabled: macroYellowEnabled,
+        macro_red_enabled: macroRedEnabled,
       });
       setCfg(saved);
       setBotTokenInput('');
@@ -201,7 +213,7 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
     }
   }
 
-  async function handleTestChat(chatId: string, label: string) {
+  async function handleTestChat(chatId: string, label: string, macroTest = false) {
     setBusy(true);
     setStatusMsg('');
     setErrorMsg('');
@@ -210,8 +222,11 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
         bot_token: botTokenInput.trim() ? botTokenInput.trim() : null,
         chat_id: chatId.trim() || defaultChatId.trim(),
         label,
+        macro_test: macroTest,
       });
-      setStatusMsg(`已向 ${chatId.trim() || defaultChatId.trim()} 发送测试消息，请查收 Telegram`);
+      setStatusMsg(
+        `已向 ${chatId.trim() || defaultChatId.trim()} 发送${macroTest ? '宏观群组预警预览' : '测试消息'}，请查收 Telegram`,
+      );
     } catch (err) {
       setErrorMsg(`测试发送失败: ${String(err)}`);
     } finally {
@@ -342,6 +357,67 @@ export function TelegramAlertsView({ datasources, strategies }: Props) {
               <option value={60}>每 60 秒</option>
             </select>
           </label>
+        </div>
+
+        {/* Proactive Macro Group Alert Settings */}
+        <div className="tg-macro-panel">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <strong style={{ fontSize: 14 }}>🚨 黄金宏观核弹群组主动预警（NFP / CPI / FOMC / PCE）</strong>
+              <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                即使不配置策略监控，也会在重大数据前自动推送到你的 Telegram 群组，防踩雷追单。
+              </div>
+            </div>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={macroAlertsEnabled}
+                onChange={(e) => setMacroAlertsEnabled(e.target.checked)}
+              />
+              <strong>开启宏观主动预警</strong>
+            </label>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: 12, alignItems: 'end', marginTop: 10 }}>
+            <label>
+              <span>专属群组 Chat ID（推荐填群 ID 如 -100xxxxxxxxxx；留空则发往全局默认）</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input
+                  type="text"
+                  placeholder="例如 -1001234567890（把 Bot 拉进群即可接收）"
+                  value={macroChatId}
+                  onChange={(e) => setMacroChatId(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => void handleTestChat(macroChatId, '宏观核弹群组', true)}
+                >
+                  测试群推送
+                </button>
+              </div>
+            </label>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, paddingBottom: 6, fontSize: 12.5 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={macroYellowEnabled}
+                  onChange={(e) => setMacroYellowEnabled(e.target.checked)}
+                />
+                <span>🟡 数据前 4 小时黄灯提醒</span>
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={macroRedEnabled}
+                  onChange={(e) => setMacroRedEnabled(e.target.checked)}
+                />
+                <span>🔴 数据前 1 小时红灯禁开预警</span>
+              </label>
+            </div>
+          </div>
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>

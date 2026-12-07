@@ -39,6 +39,8 @@ from aulab.domain import (
     DataSourceMapping,
     EquityPoint,
     InstrumentCode,
+    JournalAnalysisResponse,
+    JournalAnalyzeRequest,
     LeaderboardEntry,
     LiveChartRequest,
     LiveChartResponse,
@@ -74,9 +76,12 @@ from aulab.engine.sweep import expand_param_combinations
 from aulab.engine.telegram_notifier import (
     _PENDING_BOOTSTRAP_PREFIX,
     _TG_STATE_LOCK,
+    format_telegram_macro_alert,
     mask_bot_token,
+    parse_macro_alert_config,
     send_telegram_message,
 )
+from aulab.engine.trade_journal import analyze_mt5_statement, build_sample_journal_report
 from aulab.engine.worker import cancel_run_subprocess, run_job_in_subprocess
 from aulab.strategies.builtin import BUILTIN_STRATEGIES
 
@@ -1067,6 +1072,7 @@ def _tg_row_to_view(row: TelegramAlertConfigRow | None) -> TelegramConfigView:
             ],
         )
     raw_watches = json.loads(row.watches_json or "[]")
+    macro_cfg = parse_macro_alert_config(getattr(row, "macro_config_json", "{}"))
     return TelegramConfigView(
         enabled=bool(row.enabled),
         has_bot_token=bool(row.bot_token.strip()),
@@ -1078,6 +1084,10 @@ def _tg_row_to_view(row: TelegramAlertConfigRow | None) -> TelegramConfigView:
         lot_oz=float(row.lot_oz),
         poll_interval_sec=int(row.poll_interval_sec),
         watches=[TelegramWatchTarget(**w) for w in raw_watches],
+        macro_alerts_enabled=bool(macro_cfg["macro_alerts_enabled"]),
+        macro_chat_id=str(macro_cfg["macro_chat_id"]),
+        macro_yellow_enabled=bool(macro_cfg["macro_yellow_enabled"]),
+        macro_red_enabled=bool(macro_cfg["macro_red_enabled"]),
         last_checked_at=row.last_checked_at,
         last_sent_at=row.last_sent_at,
         last_error=row.last_error,
@@ -1118,6 +1128,14 @@ def update_telegram_config(body: TelegramConfigUpdate, request: Request) -> Tele
         row.lot_oz = float(body.lot_oz)
         row.poll_interval_sec = int(body.poll_interval_sec)
         row.watches_json = json.dumps([w.model_dump(mode="json") for w in body.watches])
+        row.macro_config_json = json.dumps(
+            {
+                "macro_alerts_enabled": body.macro_alerts_enabled,
+                "macro_chat_id": body.macro_chat_id.strip(),
+                "macro_yellow_enabled": body.macro_yellow_enabled,
+                "macro_red_enabled": body.macro_red_enabled,
+            }
+        )
 
         # Only bootstrap newly added watches without resetting last_checked_at for existing active watches.
         if row.last_checked_at is not None:
@@ -1151,12 +1169,34 @@ async def test_telegram_push(body: TelegramTestRequest, request: Request) -> dic
         raise HTTPException(status_code=422, detail="请先保存/填写 Bot Token 和目标 Chat ID")
 
     target_label = html.escape((body.label or "黄金 XAUUSD.OTC 全局默认").strip())
-    msg = (
-        "✅ <b>AuLab Telegram 信号推送连通测试成功</b>\n\n"
-        f"📌 <b>监控规则</b>：{target_label}\n"
-        f"💬 <b>目标 Chat</b>：<code>{html.escape(chat_id)}</code>\n"
-        "⏰ 开启后台推送后，K线收盘确认信号将实时发送到此对话。"
-    )
+    if body.macro_test:
+        cal = build_macro_calendar_timeline(now_utc=datetime.now(UTC), instrument="XAU", days_past=0, days_ahead=30)
+        next_ev = next((e for e in cal.events if e.impact == "CRITICAL"), cal.events[0] if cal.events else None)
+        if next_ev is not None:
+            from aulab.domain import MonitorMacroEvent
+
+            preview = MonitorMacroEvent(
+                code=next_ev.code,
+                impact=next_ev.impact,
+                title=next_ev.title,
+                release_time_utc=next_ev.release_time_utc,
+                minutes_until=next_ev.minutes_until,
+                guard_level="YELLOW",
+                guidance=next_ev.guidance,
+                forecast=next_ev.forecast,
+                previous=next_ev.previous,
+                source=next_ev.source,
+            )
+            msg = format_telegram_macro_alert(preview, is_test=True)
+        else:
+            msg = "⚠️ 【测试预览】<b>AuLab 黄金宏观核弹群组预警连通成功</b>"
+    else:
+        msg = (
+            "✅ <b>AuLab Telegram 信号推送连通测试成功</b>\n\n"
+            f"📌 <b>监控规则</b>：{target_label}\n"
+            f"💬 <b>目标 Chat</b>：<code>{html.escape(chat_id)}</code>\n"
+            "⏰ 开启后台推送后，K线收盘确认信号将实时发送到此对话。"
+        )
     try:
         await asyncio.to_thread(send_telegram_message, token, chat_id, msg)
         return {"ok": True}
@@ -1933,7 +1973,7 @@ def _resolve_ea_path(filename: str) -> Path:
 
 def _render_ea_variant(path: Path, mode: str | None) -> tuple[str, str, int]:
     """Return (download_filename, source_text, effective_magic) for hedging/netting/raw."""
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw = path.read_text(encoding="utf-8-sig", errors="replace")
     meta = _EA_METADATA.get(path.name, {})
     default_hedging_magic = int(meta.get("hedging_magic", 202699))
 
@@ -2427,3 +2467,23 @@ def trigger_macro_calendar_sync(
         days_ahead=days_ahead,
         monday_open_active=monday_open,
     )
+
+
+@router.post("/journal/analyze", response_model=JournalAnalysisResponse)
+def analyze_trade_journal(body: JournalAnalyzeRequest) -> JournalAnalysisResponse:
+    """Parse an uploaded MT5 HTML/CSV account history report and return attribution diagnostics."""
+    try:
+        return analyze_mt5_statement(
+            content_base64=body.content_base64,
+            filename=body.filename,
+            ea_metadata=_EA_METADATA,
+            broker_utc_offset_hours=body.broker_utc_offset_hours,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/journal/sample", response_model=JournalAnalysisResponse)
+def get_sample_trade_journal() -> JournalAnalysisResponse:
+    """Return a realistic demo reconciliation report showing EA vs manual & NFP attribution."""
+    return build_sample_journal_report(_EA_METADATA)

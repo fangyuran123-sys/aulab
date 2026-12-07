@@ -23,6 +23,7 @@ from aulab.domain import (
     DataSourceMapping,
     LiveChartResponse,
     LiveSignalEvent,
+    MonitorMacroEvent,
     SignalAiReviewResponse,
     TelegramWatchTarget,
 )
@@ -85,6 +86,68 @@ def send_telegram_message(
 
     if not payload.get("ok"):
         raise RuntimeError(f"Telegram API rejected message: {payload.get('description', payload)}")
+
+
+def parse_macro_alert_config(raw_json: str | None) -> dict[str, object]:
+    """Decode persisted macro alert settings with safe defaults."""
+    try:
+        parsed = json.loads(raw_json or "{}")
+        if not isinstance(parsed, dict):
+            parsed = {}
+    except Exception:
+        parsed = {}
+    return {
+        "macro_alerts_enabled": bool(parsed.get("macro_alerts_enabled", True)),
+        "macro_chat_id": str(parsed.get("macro_chat_id") or "").strip(),
+        "macro_yellow_enabled": bool(parsed.get("macro_yellow_enabled", True)),
+        "macro_red_enabled": bool(parsed.get("macro_red_enabled", True)),
+    }
+
+
+def format_telegram_macro_alert(
+    event: MonitorMacroEvent,
+    is_test: bool = False,
+) -> str:
+    """Format a proactive macro countdown alert for a Telegram group or chat."""
+    is_red = event.guard_level == "RED"
+    test_tag = "【测试预览】" if is_test else ""
+    header = (
+        f"🚨 {test_tag}<b>【黄金核弹红灯 · 禁开新仓】</b>"
+        if is_red
+        else f"⚠️ {test_tag}<b>【黄金宏观黄灯 · 提前戒备】</b>"
+    )
+    ny_tz = ZoneInfo("America/New_York")
+    bj_time = event.release_time_utc.astimezone(_SHANGHAI_TZ).strftime("%m-%d %H:%M")
+    ny_time = event.release_time_utc.astimezone(ny_tz).strftime("%H:%M")
+
+    mins = event.minutes_until
+    if mins <= 0:
+        cd_txt = "正在发布冲击中"
+    elif mins < 60:
+        cd_txt = f"{mins} 分钟后"
+    else:
+        h, m = divmod(mins, 60)
+        cd_txt = f"{h} 小时 {m} 分后" if m > 0 else f"{h} 小时后"
+
+    lines = [
+        header,
+        "",
+        f"📅 <b>事件</b>：{html.escape(event.title)}",
+        f"🕒 <b>公布时间</b>：北京时间 <b>{bj_time}</b>（美东 {ny_time} · {cd_txt}）",
+    ]
+    if event.forecast or event.previous:
+        fp_parts: list[str] = []
+        if event.forecast:
+            fp_parts.append(f"预期 <code>{html.escape(event.forecast)}</code>")
+        if event.previous:
+            fp_parts.append(f"前值 <code>{html.escape(event.previous)}</code>")
+        lines.append(f"📊 <b>市场口径</b>：{' · '.join(fp_parts)}")
+    lines.append(f"🛡 <b>风控红线</b>：{html.escape(event.guidance)}")
+    if is_red:
+        lines.append("⛔ <b>执行纪律</b>：数据前后禁止手动新开仓或追单，已有盈利单检查保护止损。")
+    else:
+        lines.append("⚖️ <b>执行纪律</b>：切勿在数据前缩量横盘时地板追空/追多，若确需轻仓请将手数减半。")
+    return "\n".join(lines)
 
 
 def _humanize_reason(reason: str) -> str:
@@ -260,7 +323,12 @@ def check_and_notify_once(
         raw_watches = json.loads(cfg.watches_json or "[]")
         watches = [TelegramWatchTarget(**w) for w in raw_watches]
         active_watches = [w for w in watches if w.enabled]
-        if not active_watches:
+        macro_cfg = parse_macro_alert_config(getattr(cfg, "macro_config_json", "{}"))
+        macro_alerts_enabled = bool(macro_cfg["macro_alerts_enabled"])
+        macro_chat_id = str(macro_cfg["macro_chat_id"])
+        macro_yellow_enabled = bool(macro_cfg["macro_yellow_enabled"])
+        macro_red_enabled = bool(macro_cfg["macro_red_enabled"])
+        if not active_watches and not macro_alerts_enabled:
             return 0
 
         bot_token = cfg.bot_token.strip()
@@ -308,6 +376,41 @@ def check_and_notify_once(
     sent_count = 0
     newly_seen: list[str] = []
     consumed_bootstraps: set[str] = set()
+
+    # Proactive gold macro event group alerts (T-4h YELLOW / T-1h RED for NFP, CPI, FOMC, PCE).
+    if macro_alerts_enabled:
+        target_macro_chat = macro_chat_id or default_chat_id
+        if target_macro_chat:
+            monday_open = is_monday_open_blackout(now, "XAU", blackout_minutes=60)
+            _, _, _, upcoming_macro, _ = evaluate_macro_guard(
+                now, "XAU", monday_open_active=monday_open, include_live_cache=True
+            )
+            for mev in upcoming_macro:
+                if mev.guard_level not in ("RED", "YELLOW"):
+                    continue
+                if mev.impact not in ("CRITICAL", "HIGH"):
+                    continue
+                if mev.guard_level == "RED" and not macro_red_enabled:
+                    continue
+                if mev.guard_level == "YELLOW" and not macro_yellow_enabled:
+                    continue
+                if mev.minutes_until < -10:
+                    continue
+                macro_dedup = f"macro:{mev.code}:{int(mev.release_time_utc.timestamp())}:{mev.guard_level}"
+                if macro_dedup in seen_set:
+                    continue
+                try:
+                    send_telegram_message(
+                        bot_token,
+                        target_macro_chat,
+                        format_telegram_macro_alert(mev),
+                    )
+                    seen_set.add(macro_dedup)
+                    newly_seen.append(macro_dedup)
+                    sent_count += 1
+                except Exception as exc:
+                    errors.append(f"宏观预警({mev.title}): {exc}")
+
     ai_settings = settings.model_copy(
         update={"decision_timeout_sec": min(float(settings.decision_timeout_sec), _TG_AI_MAX_TIMEOUT_SEC)}
     )

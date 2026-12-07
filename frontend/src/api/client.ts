@@ -9,6 +9,7 @@ import type {
   EaCatalogItem,
   EaPreviewResponse,
   InstrumentSpec,
+  JournalAnalysisResponse,
   LeaderboardEntry,
   LiveChartRequestPayload,
   LiveChartResponse,
@@ -160,7 +161,12 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  testTelegramPush: (body: { bot_token?: string | null; chat_id?: string | null; label?: string | null }) =>
+  testTelegramPush: (body: {
+    bot_token?: string | null;
+    chat_id?: string | null;
+    label?: string | null;
+    macro_test?: boolean;
+  }) =>
     apiFetch<{ ok: boolean }>('/api/telegram/test', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -267,4 +273,15 @@ export const api = {
       method: 'POST',
     });
   },
+
+  analyzeTradeJournal: (body: {
+    filename: string;
+    content_base64: string;
+    broker_utc_offset_hours: number;
+  }) =>
+    apiFetch<JournalAnalysisResponse>('/api/journal/analyze', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getSampleTradeJournal: () => apiFetch<JournalAnalysisResponse>('/api/journal/sample'),
 };

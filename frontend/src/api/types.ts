@@ -434,6 +434,10 @@ export interface TelegramConfigUpdatePayload {
   lot_oz: number;
   poll_interval_sec: number;
   watches: TelegramWatchTarget[];
+  macro_alerts_enabled?: boolean;
+  macro_chat_id?: string;
+  macro_yellow_enabled?: boolean;
+  macro_red_enabled?: boolean;
 }
 
 export interface TelegramConfigView {
@@ -447,6 +451,10 @@ export interface TelegramConfigView {
   lot_oz: number;
   poll_interval_sec: number;
   watches: TelegramWatchTarget[];
+  macro_alerts_enabled?: boolean;
+  macro_chat_id?: string;
+  macro_yellow_enabled?: boolean;
+  macro_red_enabled?: boolean;
   last_checked_at?: string | null;
   last_sent_at?: string | null;
   last_error?: string | null;
@@ -912,4 +920,76 @@ export interface MonitorAiReviewResponse {
   action_prob?: number | null;
   conviction_score?: number | null;
   summary: string;
+}
+
+export interface JournalTradeItem {
+  ticket: string;
+  symbol: string;
+  direction: 'BUY' | 'SELL';
+  volume_lots: number;
+  open_time_utc: string;
+  close_time_utc: string;
+  open_price: number;
+  close_price: number;
+  commission_usd: number;
+  swap_usd: number;
+  profit_usd: number;
+  net_pnl_usd: number;
+  magic: number;
+  is_manual: boolean;
+  strategy_id?: string | null;
+  strategy_name: string;
+  comment: string;
+  holding_hours: number;
+  session_label: string;
+  macro_guard_level: MacroGuardLevel;
+  macro_event_title: string;
+}
+
+export interface JournalBucketStats {
+  key: string;
+  label: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  net_pnl_usd: number;
+  avg_pnl_usd: number;
+  profit_factor?: number | null;
+  avg_holding_hours: number;
+}
+
+export interface JournalCurvePoint {
+  index: number;
+  close_time_utc: string;
+  cumulative_pnl_usd: number;
+  drawdown_usd: number;
+  trade_pnl_usd: number;
+  label: string;
+}
+
+export interface JournalAnalysisResponse {
+  filename: string;
+  broker_utc_offset_hours: number;
+  total_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  net_pnl_usd: number;
+  gross_profit_usd: number;
+  gross_loss_usd: number;
+  total_commission_usd: number;
+  total_swap_usd: number;
+  profit_factor?: number | null;
+  expectancy_usd: number;
+  max_drawdown_usd: number;
+  max_consecutive_losses: number;
+  avg_holding_hours: number;
+  ea_vs_manual: JournalBucketStats[];
+  by_strategy: JournalBucketStats[];
+  by_session: JournalBucketStats[];
+  by_macro_guard: JournalBucketStats[];
+  equity_curve: JournalCurvePoint[];
+  takeaways: string[];
+  trades: JournalTradeItem[];
 }

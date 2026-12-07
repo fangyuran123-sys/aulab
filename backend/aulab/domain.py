@@ -541,6 +541,10 @@ class TelegramConfigUpdate(BaseModel):
     lot_oz: float = Field(default=100.0, gt=0.0, le=1000.0)
     poll_interval_sec: int = Field(default=20, ge=10, le=300)
     watches: list[TelegramWatchTarget] = Field(default_factory=list)
+    macro_alerts_enabled: bool = True
+    macro_chat_id: str = ""
+    macro_yellow_enabled: bool = True
+    macro_red_enabled: bool = True
 
 
 class TelegramConfigView(BaseModel):
@@ -556,6 +560,10 @@ class TelegramConfigView(BaseModel):
     lot_oz: float
     poll_interval_sec: int
     watches: list[TelegramWatchTarget]
+    macro_alerts_enabled: bool = True
+    macro_chat_id: str = ""
+    macro_yellow_enabled: bool = True
+    macro_red_enabled: bool = True
     last_checked_at: datetime | None = None
     last_sent_at: datetime | None = None
     last_error: str | None = None
@@ -567,6 +575,7 @@ class TelegramTestRequest(BaseModel):
     bot_token: str | None = None
     chat_id: str | None = None
     label: str | None = None
+    macro_test: bool = False
 
 
 class LeaderboardEntry(BaseModel):
@@ -1062,3 +1071,94 @@ class MonitorAiReviewResponse(BaseModel):
     action_prob: float | None = None
     conviction_score: float | None = None
     summary: str
+
+
+# --- Live Trade Journal & MT5 Statement Reconciliation ----------------------
+
+
+class JournalAnalyzeRequest(BaseModel):
+    """Upload payload (base64 encoded HTML or CSV from MT5 Account History)."""
+
+    filename: str = "mt5_report.csv"
+    content_base64: str
+    broker_utc_offset_hours: int = Field(default=2, ge=-12, le=14)
+
+
+class JournalTradeItem(BaseModel):
+    """One parsed closed trade from an MT5 statement enriched with strategy & macro tags."""
+
+    ticket: str
+    symbol: str
+    direction: Literal["BUY", "SELL"]
+    volume_lots: float
+    open_time_utc: datetime
+    close_time_utc: datetime
+    open_price: float
+    close_price: float
+    commission_usd: float = 0.0
+    swap_usd: float = 0.0
+    profit_usd: float = 0.0
+    net_pnl_usd: float = 0.0
+    magic: int = 0
+    is_manual: bool = True
+    strategy_id: str | None = None
+    strategy_name: str = "手动干预 / 人工单"
+    comment: str = ""
+    holding_hours: float = 0.0
+    session_label: str = ""
+    macro_guard_level: MacroGuardLevel = "GREEN"
+    macro_event_title: str = ""
+
+
+class JournalBucketStats(BaseModel):
+    """Aggregated performance stats for one attribution bucket (strategy, session, macro, EA/manual)."""
+
+    key: str
+    label: str
+    trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    net_pnl_usd: float
+    avg_pnl_usd: float
+    profit_factor: float | None = None
+    avg_holding_hours: float = 0.0
+
+
+class JournalCurvePoint(BaseModel):
+    """Cumulative realized PnL & drawdown point after each closed trade."""
+
+    index: int
+    close_time_utc: datetime
+    cumulative_pnl_usd: float
+    drawdown_usd: float
+    trade_pnl_usd: float
+    label: str
+
+
+class JournalAnalysisResponse(BaseModel):
+    """Complete live MT5 reconciliation and attribution report."""
+
+    filename: str
+    broker_utc_offset_hours: int
+    total_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    net_pnl_usd: float
+    gross_profit_usd: float
+    gross_loss_usd: float
+    total_commission_usd: float
+    total_swap_usd: float
+    profit_factor: float | None = None
+    expectancy_usd: float
+    max_drawdown_usd: float
+    max_consecutive_losses: int
+    avg_holding_hours: float
+    ea_vs_manual: list[JournalBucketStats] = Field(default_factory=list)
+    by_strategy: list[JournalBucketStats] = Field(default_factory=list)
+    by_session: list[JournalBucketStats] = Field(default_factory=list)
+    by_macro_guard: list[JournalBucketStats] = Field(default_factory=list)
+    equity_curve: list[JournalCurvePoint] = Field(default_factory=list)
+    takeaways: list[str] = Field(default_factory=list)
+    trades: list[JournalTradeItem] = Field(default_factory=list)

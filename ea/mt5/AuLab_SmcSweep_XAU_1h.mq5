@@ -1,4 +1,4 @@
-//+------------------------------------------------------------------+
+﻿//+------------------------------------------------------------------+
 //|                                       AuLab_SmcSweep_XAU_1h.mq5  |
 //|   1:1 port of AuLab builtin_smc_sweep (IS/OOS + Multi-Start #1)  |
 //|  Default: Sweep+FVG 1h (fvg=true, lb=10, EMA 15/50, tr=3.5)      |

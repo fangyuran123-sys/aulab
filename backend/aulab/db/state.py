@@ -134,6 +134,7 @@ class TelegramAlertConfigRow(Base):
     poll_interval_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
     watches_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     sent_signal_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    macro_config_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -186,6 +187,30 @@ def _recover_interrupted_runs(store: StateStore) -> None:
             db.commit()
 
 
+def _ensure_additive_columns(engine: Engine, is_sqlite: bool, schema: str | None) -> None:
+    """Idempotently add newly introduced nullable/defaulted columns on existing DB tables."""
+    from sqlalchemy import inspect as sa_inspect
+
+    try:
+        insp = sa_inspect(engine)
+        tbl_schema = None if is_sqlite else schema
+        cols = {c["name"] for c in insp.get_columns("telegram_alert_config", schema=tbl_schema)}
+        if "macro_config_json" not in cols:
+            tbl = (
+                "telegram_alert_config"
+                if is_sqlite or not schema
+                else f"{_quote_ident(schema)}.telegram_alert_config"
+            )
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE {tbl} ADD COLUMN macro_config_json TEXT NOT NULL DEFAULT '{{}}'"
+                    )
+                )
+    except Exception as exc:
+        logger.warning("Additive schema check skipped: %s", exc)
+
+
 def init_state_store(settings: Settings) -> StateStore:
     """Initialize state tables in PG `aulab` schema, falling back to SQLite if PG write is unavailable."""
     dsn = settings.effective_state_dsn
@@ -201,6 +226,7 @@ def init_state_store(settings: Settings) -> StateStore:
             with pg_engine.begin() as conn:
                 conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema_q}"))
             Base.metadata.create_all(pg_engine)
+            _ensure_additive_columns(pg_engine, is_sqlite=False, schema=settings.state_schema)
             store = StateStore(pg_engine, is_sqlite=False)
             _seed_default_datasources(store)
             _recover_interrupted_runs(store)
@@ -227,6 +253,7 @@ def init_state_store(settings: Settings) -> StateStore:
         cursor.close()
 
     Base.metadata.create_all(sqlite_engine)
+    _ensure_additive_columns(sqlite_engine, is_sqlite=True, schema=None)
     store = StateStore(sqlite_engine, is_sqlite=True)
     _seed_default_datasources(store)
     _recover_interrupted_runs(store)
