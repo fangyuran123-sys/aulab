@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from aulab.config import Settings
-from aulab.data.session import TIMEFRAME_MINUTES
+from aulab.data.session import TIMEFRAME_MINUTES, detect_market_risk_windows
 from aulab.db.market_pg import load_bars_df
 from aulab.db.state import DataSourceConfigRow, StateStore, StrategyDraftRow, TelegramAlertConfigRow
 from aulab.domain import (
@@ -171,6 +171,13 @@ def format_telegram_signal(
     reason_zh = _humanize_reason(signal.reason)
     if reason_zh:
         lines.append(f"📝 <b>说明</b>：{html.escape(reason_zh)}")
+    if signal.action in ("BUY", "SELL"):
+        risk_alerts = detect_market_risk_windows(signal.timestamp, snapshot.instrument)
+        for alert in risk_alerts:
+            icon = "🚨" if alert.severity == "danger" else "⚠️"
+            lines.append(
+                f"{icon} <b>时段风控</b>：{html.escape(alert.title)} — {html.escape(alert.detail)}"
+            )
     if ai_review is not None:
         lines.append(f"🤖 <b>AI 复核</b>：{html.escape(ai_review.summary)}")
     lines.append(f"🕒 <b>K线时间</b>：{ts_bj}（北京时间）")

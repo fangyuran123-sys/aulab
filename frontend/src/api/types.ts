@@ -664,6 +664,10 @@ export interface MonitorTileItem {
   strategy_name: string;
   archetype: string;
   archetype_label: string;
+  family_key?: string | null;
+  family_label?: string | null;
+  family_role?: 'PRIMARY' | 'SIBLING' | null;
+  vote_weight?: number;
   timeframe: string;
   params: Record<string, number | boolean | string>;
   sharpe: number;
@@ -750,6 +754,13 @@ export interface MonitorShortTermRadar {
   scouts: MonitorScoutItem[];
 }
 
+export interface MonitorRiskAlert {
+  code: 'US_NFP' | 'MONDAY_OPEN' | 'US_MACRO_DATA';
+  severity: 'danger' | 'warning' | 'info';
+  title: string;
+  detail: string;
+}
+
 export interface MonitorMarketSummary {
   total_count: number;
   long_count: number;
@@ -774,6 +785,9 @@ export interface MonitorMarketSummary {
   recent_transitions: MonitorTransitionEvent[];
   takeaways: string[];
   short_term_radar?: MonitorShortTermRadar | null;
+  effective_strategy_count?: number;
+  family_dedup_count?: number;
+  risk_alerts?: MonitorRiskAlert[];
 }
 
 export interface MonitorBoardResponse {

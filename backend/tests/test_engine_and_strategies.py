@@ -482,6 +482,75 @@ def test_intraday_breakout_atr_breakeven_offset_locks_spread_buffer() -> None:
     assert res.trades[0].exit_price == pytest.approx(3602.5)
 
 
+def test_intraday_breakout_atr_skips_monday_open_first_hour() -> None:
+    # Build 15m XAU bars crossing Friday close -> Monday 07:00 Beijing (Sun 23:00 UTC).
+    # First 8 bars are quiet Friday afternoon, then bar 8 is Mon 07:00 Beijing jumping +20.
+    fri_start = datetime(2026, 12, 4, 19, 0, tzinfo=UTC)
+    times = [fri_start + timedelta(minutes=15 * i) for i in range(8)]
+    mon_start = datetime(2026, 12, 6, 23, 0, tzinfo=UTC)  # Mon 07:00 Beijing / Sun 18:00 EST
+    times += [mon_start + timedelta(minutes=15 * i) for i in range(8)]
+
+    rows = []
+    for i, ts in enumerate(times):
+        if i < 8:
+            op, hi, lo, cl = 3790.0, 3791.0, 3789.0, 3790.0
+        elif i == 8:
+            # Monday 07:00 Beijing breakout spike (must be blocked when skip_monday_open_min=60)
+            op, hi, lo, cl = 3791.0, 3818.0, 3790.0, 3810.0
+        else:
+            # Immediate pullback afterwards -> no later breakout
+            op, hi, lo, cl = 3805.0, 3806.0, 3792.0, 3795.0
+        rows.append(
+            {
+                "timestamp": ts,
+                "open": op,
+                "high": hi,
+                "low": lo,
+                "close": cl,
+                "volume": 100.0,
+                "contract": "XAUUSD.OTC",
+            }
+        )
+    bars = pd.DataFrame(rows)
+    cost = TradingCostModel(
+        initial_capital=10_000.0,
+        margin_rate=0.05,
+        contract_size=4.0,
+        commission_mode="ratio",
+        commission_value=0.0,
+        slippage_mode="bps",
+        slippage_value=0.0,
+    )
+
+    events_guarded: list[dict[str, object]] = []
+    run_backtest_from_df(
+        bars,
+        BUILTIN_STRATEGIES["builtin_intraday_breakout_atr"],
+        "XAU",
+        "15m",
+        cost,
+        {"lookback": 3, "atr_period": 5, "skip_monday_open_min": 60},
+        close_on_end=False,
+        signal_events_out=events_guarded,
+    )
+    assert events_guarded == []
+
+    events_unguarded: list[dict[str, object]] = []
+    run_backtest_from_df(
+        bars,
+        BUILTIN_STRATEGIES["builtin_intraday_breakout_atr"],
+        "XAU",
+        "15m",
+        cost,
+        {"lookback": 3, "atr_period": 5, "skip_monday_open_min": 0},
+        close_on_end=False,
+        signal_events_out=events_unguarded,
+    )
+    assert len(events_unguarded) >= 1
+    assert events_unguarded[0]["action"] == "BUY"
+    assert events_unguarded[0]["timestamp"] == mon_start
+
+
 def test_chan_zhongshu_strategy_builds_box_and_triggers_third_buy() -> None:
     from aulab.strategies.builtin import chan_zhongshu
 

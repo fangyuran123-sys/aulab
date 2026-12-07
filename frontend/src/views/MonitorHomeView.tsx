@@ -98,6 +98,7 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
   const [pinnedIds, setPinnedIds] = useState<string[]>(loadPinnedIds);
   const [pollSec, setPollSec] = useState<number>(30);
   const [filter, setFilter] = useState<TileFilter>('ALL');
+  const [hideSiblings, setHideSiblings] = useState<boolean>(false);
 
   const [board, setBoard] = useState<MonitorBoardResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -271,11 +272,12 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
   }
 
   const visibleTiles = useMemo(() => {
-    const tiles = board?.tiles ?? [];
+    const rawTiles = board?.tiles ?? [];
+    const tiles = hideSiblings ? rawTiles.filter((t) => t.family_role !== 'SIBLING') : rawTiles;
     if (filter === 'ALL') return tiles;
     if (filter === 'S_ONLY') return tiles.filter((t) => t.tier === 'S');
     return tiles.filter((t) => t.position_state === filter);
-  }, [board?.tiles, filter]);
+  }, [board?.tiles, filter, hideSiblings]);
 
   const summary = board?.summary;
   const consensusPct = summary ? Math.min(100, Math.max(0, (summary.weighted_consensus + 100) / 2)) : 50;
@@ -413,6 +415,19 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
           </div>
 
           <div className="monitor-pin-bar">
+            {(summary?.family_dedup_count ?? 0) > 0 && (
+              <button
+                type="button"
+                className={`monitor-dedup-toggle ${hideSiblings ? 'is-active' : ''}`}
+                aria-pressed={hideSiblings}
+                onClick={() => setHideSiblings((prev) => !prev)}
+                title="同骨架家族策略已自动按 1/N 降权并后置；开启后可隐藏同构克隆卡"
+              >
+                {hideSiblings
+                  ? `已隐藏 ${summary?.family_dedup_count} 套同构`
+                  : `隐藏同构 (${summary?.family_dedup_count})`}
+              </button>
+            )}
             {pinnedIds.map((sid) => (
               <span key={sid} className="monitor-pin-chip">
                 ★ {strategyNameMap.get(sid) ?? sid}
@@ -462,6 +477,25 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
         </div>
       )}
 
+      {summary?.risk_alerts && summary.risk_alerts.length > 0 && (
+        <div className="monitor-risk-stack" role="status" aria-label="时段与宏观数据风险提示">
+          {summary.risk_alerts.map((alert) => (
+            <div
+              key={alert.code}
+              className={`card monitor-risk-banner severity-${alert.severity}`}
+            >
+              <span className="risk-icon" aria-hidden="true">
+                {alert.severity === 'danger' ? '🚨' : '⚠️'}
+              </span>
+              <div className="risk-body">
+                <strong>{alert.title}</strong>
+                <span>{alert.detail}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Main Split Workspace: Left Strategy Matrix & Right Sidebar Start Flush */}
       <div className="monitor-layout">
         <section className="monitor-grid-section" aria-label="策略实时监控矩阵">
@@ -503,7 +537,10 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
                       : 'neg';
 
                 return (
-                  <article key={tile.strategy_id} className={`monitor-tile ${stateCls}`}>
+                  <article
+                    key={tile.strategy_id}
+                    className={`monitor-tile ${stateCls} ${tile.family_role === 'SIBLING' ? 'is-family-sibling' : ''}`}
+                  >
                     <button
                       type="button"
                       className="monitor-tile-btn"
@@ -527,6 +564,14 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
                           </h3>
                         </div>
                         <div className="tile-head-right">
+                          {tile.family_role === 'SIBLING' && (
+                            <span
+                              className="tile-sibling-badge"
+                              title={`同构家族：${tile.family_label ?? ''} · 共识投票降权为 ${Math.round((tile.vote_weight ?? 1) * 100)}%`}
+                            >
+                              同构降权
+                            </span>
+                          )}
                           {tile.is_fresh_signal && (
                             <span className="tile-new-badge" title="最近一根已收盘K线刚触发信号">
                               NEW
@@ -625,7 +670,11 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
                       {summary.weighted_consensus >= 0 ? '+' : ''}
                       {summary.weighted_consensus.toFixed(1)}
                     </div>
-                    <div className="consensus-sub">S/A 加权多空共识分（-100 ~ +100）</div>
+                    <div className="consensus-sub">
+                      {summary.family_dedup_count && summary.family_dedup_count > 0
+                        ? `同构去重加权（等效 ${summary.effective_strategy_count ?? summary.total_count} 套独立策略）`
+                        : 'S/A 加权多空共识分（-100 ~ +100）'}
+                    </div>
                   </div>
                   <div className="consensus-trio">
                     <span className="trio-item pos">

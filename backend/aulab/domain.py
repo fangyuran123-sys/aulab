@@ -780,6 +780,10 @@ class MonitorTileItem(BaseModel):
     strategy_name: str
     archetype: str
     archetype_label: str
+    family_key: str | None = None
+    family_label: str | None = None
+    family_role: Literal["PRIMARY", "SIBLING"] | None = None
+    vote_weight: float = 1.0
     timeframe: str
     params: dict[str, Any] = Field(default_factory=dict)
     sharpe: float
@@ -798,6 +802,15 @@ class MonitorTileItem(BaseModel):
     is_fresh_signal: bool = False
     forming_hint: str | None = None
     has_ea: bool = False
+
+
+class MonitorRiskAlert(BaseModel):
+    """Active liquidity or macro event risk window alert for live monitoring."""
+
+    code: Literal["US_NFP", "MONDAY_OPEN", "US_MACRO_DATA"]
+    severity: Literal["danger", "warning", "info"]
+    title: str
+    detail: str
 
 
 class MonitorArchetypeSummary(BaseModel):
@@ -905,6 +918,9 @@ class MonitorMarketSummary(BaseModel):
     recent_transitions: list[MonitorTransitionEvent] = Field(default_factory=list)
     takeaways: list[str] = Field(default_factory=list)
     short_term_radar: MonitorShortTermRadar | None = None
+    effective_strategy_count: int = 0
+    family_dedup_count: int = 0
+    risk_alerts: list[MonitorRiskAlert] = Field(default_factory=list)
 
 
 class MonitorBoardResponse(BaseModel):

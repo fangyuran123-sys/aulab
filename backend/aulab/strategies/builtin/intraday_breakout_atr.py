@@ -4,7 +4,7 @@ from datetime import date
 
 import backtrader as bt
 
-from aulab.data.session import assign_trading_day
+from aulab.data.session import assign_trading_day, is_monday_open_blackout
 from aulab.sdk import BaseGoldStrategy, ParamSpec
 
 
@@ -14,13 +14,23 @@ class IntradayBreakoutAtrStrategy(BaseGoldStrategy):
     category = "日内突破"
     description = (
         "在交易时段内跟踪 N 根 K 线高低点突破，限制每个交易日最大开仓次数、"
-        "过滤期货零成交量假K线，采用 ATR 动态止损与浮盈保本/移动保护，收盘前强平不过夜。"
+        "过滤周一开盘首小时跳空薄流动性与期货零成交量假K线，采用 ATR 动态止损与浮盈保本/移动保护，收盘前强平不过夜。"
     )
     default_timeframe = "15m"
     param_specs = (
         ParamSpec(name="lookback", label="突破回看根数", type="int", default=12, min=3, max=100, step=1),
         ParamSpec(name="max_trades_per_day", label="每日最多开仓次数", type="int", default=1, min=1, max=10, step=1),
         ParamSpec(name="close_before_min", label="收盘前强平(分)", type="int", default=15, min=0, max=60, step=5),
+        ParamSpec(
+            name="skip_monday_open_min",
+            label="周一开盘禁开(分)",
+            type="int",
+            default=60,
+            min=0,
+            max=180,
+            step=15,
+            description="跳过周一开盘后薄流动性跳空时段（XAU/GC 按美东周日18:00起算，自动适配夏/冬令时；0禁用）",
+        ),
         ParamSpec(name="atr_period", label="ATR 周期", type="int", default=14, min=5, max=60, step=1),
         ParamSpec(name="atr_stop_mult", label="ATR 止损倍数", type="float", default=2.5, min=0.5, max=6.0, step=0.25),
         ParamSpec(name="breakeven_atr", label="保本触发 ATR 倍数", type="float", default=2.0, min=0.0, max=5.0, step=0.2),
@@ -96,6 +106,11 @@ class IntradayBreakoutAtrStrategy(BaseGoldStrategy):
         if self._instrument in ("AU", "GC") and float(self.data.volume[0]) <= 0:
             return
         if self._trades_today >= int(self.param("max_trades_per_day")):
+            return
+        skip_monday_min = int(self.param("skip_monday_open_min"))
+        if skip_monday_min > 0 and is_monday_open_blackout(
+            self.bar_datetime(), self._instrument, blackout_minutes=skip_monday_min
+        ):
             return
 
         lots = int(self.param("lots"))

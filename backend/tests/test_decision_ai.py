@@ -300,6 +300,12 @@ def test_telegram_copilot_attaches_ai_and_degrades_gracefully(tmp_path: Path, mo
     plain_msg = format_telegram_signal(snap, sig, rule_name="X")
     assert "AI 复核" not in plain_msg
 
+    # Signal inside US NFP window attaches explicit risk-window warning
+    nfp_sig = sig.model_copy(update={"timestamp": datetime(2026, 12, 4, 13, 25, tzinfo=UTC)})
+    nfp_msg = format_telegram_signal(snap, nfp_sig, rule_name="X")
+    assert "时段风控" in nfp_msg
+    assert "非农" in nfp_msg
+
 
 def test_ai_api_routes_live_review_and_sweep_audit(tmp_path: Path, monkeypatch: Any) -> None:
     now = datetime.now(UTC)

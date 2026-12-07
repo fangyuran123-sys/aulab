@@ -9,6 +9,8 @@ from aulab.data.continuous import build_continuous_series
 from aulab.data.session import (
     assign_trading_day,
     cny_gram_to_usd_oz,
+    detect_market_risk_windows,
+    is_monday_open_blackout,
     resample_bars,
     usd_oz_to_cny_gram,
     validate_timeframe_order,
@@ -151,3 +153,38 @@ def test_market_pg_normalizes_naive_local_timestamps_to_utc() -> None:
     aware_utc = pd.Series([datetime(2026, 10, 12, 13, 0, 0, tzinfo=UTC)])
     normalized_aware = _normalize_timestamps_to_utc(aware_utc, "Asia/Shanghai")
     assert normalized_aware.iloc[0] == pd.Timestamp("2026-10-12T13:00:00Z")
+
+
+def test_monday_open_blackout_handles_dst_and_instruments() -> None:
+    # Winter EST: 2026-12-07 07:00 Beijing == 2026-12-06 23:00 UTC (Sun 18:00 EST)
+    assert is_monday_open_blackout(datetime(2026, 12, 6, 23, 0, tzinfo=UTC), "XAU", 60) is True
+    assert is_monday_open_blackout(datetime(2026, 12, 6, 23, 45, tzinfo=UTC), "XAU", 60) is True
+    assert is_monday_open_blackout(datetime(2026, 12, 7, 0, 0, tzinfo=UTC), "XAU", 60) is False
+    assert is_monday_open_blackout(datetime(2026, 12, 6, 23, 15, tzinfo=UTC), "XAU", 0) is False
+
+    # Summer EDT: 2026-07-06 06:00 Beijing == 2026-07-05 22:00 UTC (Sun 18:00 EDT)
+    assert is_monday_open_blackout(datetime(2026, 7, 5, 22, 0, tzinfo=UTC), "XAU", 60) is True
+    assert is_monday_open_blackout(datetime(2026, 7, 5, 23, 0, tzinfo=UTC), "XAU", 60) is False
+
+    # SHFE AU: Monday 09:00-09:59 Asia/Shanghai == 01:00-01:59 UTC
+    assert is_monday_open_blackout(datetime(2026, 12, 7, 1, 15, tzinfo=UTC), "AU", 60) is True
+    assert is_monday_open_blackout(datetime(2026, 12, 7, 2, 0, tzinfo=UTC), "AU", 60) is False
+
+
+def test_detect_market_risk_windows_nfp_macro_and_monday_open() -> None:
+    # First Friday of Dec 2026 at 21:25 Beijing (08:25 EST) -> US_NFP danger
+    nfp_alerts = detect_market_risk_windows(datetime(2026, 12, 4, 13, 25, tzinfo=UTC), "XAU")
+    assert [a.code for a in nfp_alerts] == ["US_NFP"]
+    assert nfp_alerts[0].severity == "danger"
+
+    # Second Friday at 21:25 Beijing -> regular US_MACRO_DATA warning (not NFP)
+    macro_alerts = detect_market_risk_windows(datetime(2026, 12, 11, 13, 25, tzinfo=UTC), "XAU")
+    assert [a.code for a in macro_alerts] == ["US_MACRO_DATA"]
+    assert macro_alerts[0].severity == "warning"
+
+    # Monday reopen first hour -> MONDAY_OPEN warning
+    mon_alerts = detect_market_risk_windows(datetime(2026, 12, 6, 23, 15, tzinfo=UTC), "XAU")
+    assert [a.code for a in mon_alerts] == ["MONDAY_OPEN"]
+
+    # Normal Tuesday afternoon Beijing (07:00 UTC / 02:00 EST) -> quiet
+    assert detect_market_risk_windows(datetime(2026, 12, 8, 7, 0, tzinfo=UTC), "XAU") == []

@@ -11,7 +11,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from aulab.data.session import TIMEFRAME_MINUTES, assign_trading_day, ensure_utc, resample_bars
+from aulab.data.session import (
+    TIMEFRAME_MINUTES,
+    assign_trading_day,
+    detect_market_risk_windows,
+    ensure_utc,
+    resample_bars,
+)
 from aulab.domain import (
     INSTRUMENT_PRESETS,
     InstrumentCode,
@@ -103,6 +109,79 @@ _STRATEGY_ARCHETYPE_MAP: dict[str, str] = {
     "builtin_intraday_orb": "session_momentum",
     "builtin_intraday_breakout": "session_momentum",
 }
+
+# Strategies sharing an identical execution skeleton (entry/exit/risk frame) are grouped
+# into one family so sibling clones cannot inflate consensus or crowd the top rows.
+_STRATEGY_FAMILY_MAP: dict[str, tuple[str, str]] = {
+    "builtin_chande_qstick_trend": ("iar_sma48_chandelier", "OHLC 动能·IAR 吊灯族"),
+    "builtin_bop_vr4_commitment": ("iar_sma48_chandelier", "OHLC 动能·IAR 吊灯族"),
+    "builtin_clv_tr_drift": ("iar_sma48_chandelier", "OHLC 动能·IAR 吊灯族"),
+    "builtin_ehlers_rvi_vigor": ("iar_sma48_chandelier", "OHLC 动能·IAR 吊灯族"),
+    "builtin_vr4_tr_drift": ("iar_sma48_chandelier", "OHLC 动能·IAR 吊灯族"),
+    "builtin_calm_atr_qstick": ("iar_sma48_chandelier", "OHLC 动能·IAR 吊灯族"),
+    "builtin_adaptive_regime_trend": ("kama_chandelier_family", "KAMA 自适应趋势族"),
+    "builtin_kama_chandelier": ("kama_chandelier_family", "KAMA 自适应趋势族"),
+    "builtin_session_risk_momentum": ("eu_us_session_family", "欧美时段突破族"),
+    "builtin_london_ny_momentum": ("eu_us_session_family", "欧美时段突破族"),
+}
+
+
+def _apply_family_dedup(tiles: list[MonitorTileItem]) -> list[MonitorTileItem]:
+    """Equalize consensus vote weight within isomorphic families and place clones after primaries."""
+    family_counts: dict[str, int] = {}
+    for tile in tiles:
+        fam = _STRATEGY_FAMILY_MAP.get(tile.strategy_id)
+        if fam is not None:
+            family_counts[fam[0]] = family_counts.get(fam[0], 0) + 1
+
+    seen_primary: set[str] = set()
+    primaries: list[MonitorTileItem] = []
+    siblings: list[MonitorTileItem] = []
+
+    for tile in tiles:
+        fam = _STRATEGY_FAMILY_MAP.get(tile.strategy_id)
+        if fam is None or family_counts.get(fam[0], 0) <= 1:
+            primaries.append(
+                tile.model_copy(
+                    update={
+                        "family_key": fam[0] if fam else None,
+                        "family_label": fam[1] if fam else None,
+                        "family_role": None,
+                        "vote_weight": 1.0,
+                    }
+                )
+            )
+            continue
+
+        fkey, flabel = fam
+        k = family_counts[fkey]
+        weight = round(1.0 / k, 4)
+        if fkey not in seen_primary:
+            seen_primary.add(fkey)
+            primaries.append(
+                tile.model_copy(
+                    update={
+                        "family_key": fkey,
+                        "family_label": flabel,
+                        "family_role": "PRIMARY",
+                        "vote_weight": weight,
+                    }
+                )
+            )
+        else:
+            siblings.append(
+                tile.model_copy(
+                    update={
+                        "family_key": fkey,
+                        "family_label": flabel,
+                        "family_role": "SIBLING",
+                        "vote_weight": weight,
+                    }
+                )
+            )
+
+    return primaries + siblings
+
 
 # Proven 15m / 30m early-warning scout strategies (fast turn radar ahead of 1h).
 _SHORT_TERM_SCOUTS: tuple[tuple[str, str, str], ...] = (
@@ -507,18 +586,23 @@ def build_market_summary(
     last_price: float,
     scouts: list[MonitorScoutItem] | None = None,
     scouts_available: bool = True,
+    now_utc: datetime | None = None,
+    instrument: InstrumentCode = "XAU",
 ) -> MonitorMarketSummary:
     """Synthesize the 6-layer deterministic market judgment panel from live tiles."""
     total = len(tiles)
     long_tiles = [t for t in tiles if t.position_state == "LONG"]
     short_tiles = [t for t in tiles if t.position_state == "SHORT"]
     flat_tiles = [t for t in tiles if t.position_state == "FLAT"]
+    family_dedup_count = sum(1 for t in tiles if t.family_role == "SIBLING")
+    effective_strategy_count = max(0, total - family_dedup_count)
 
-    # 1. Score-weighted consensus in [-100, +100]
-    weight_sum = sum(max(1.0, t.composite_score) for t in tiles)
+    # 1. Score-weighted consensus in [-100, +100] with isomorphic family vote equalization
+    weight_sum = sum(max(1.0, t.composite_score) * max(0.0, t.vote_weight) for t in tiles)
     if weight_sum > 0:
         signed_sum = sum(
             max(1.0, t.composite_score)
+            * max(0.0, t.vote_weight)
             * (1.0 if t.position_state == "LONG" else (-1.0 if t.position_state == "SHORT" else 0.0))
             for t in tiles
         )
@@ -690,6 +774,14 @@ def build_market_summary(
         takeaways.append(
             f"盘中异动雷达：当前未收盘 K 线有 {forming_alerts} 套策略正在试探触发边界，重点关注整点收盘确认。"
         )
+    if family_dedup_count > 0:
+        takeaways.append(
+            f"同构降权：已将 {family_dedup_count} 套同骨架策略折算合并为家族单票并后置，等效 {effective_strategy_count} 套独立策略投票，防止假共振。"
+        )
+
+    risk_alerts = (
+        detect_market_risk_windows(now_utc, instrument) if now_utc is not None else []
+    )
 
     radar = (
         _build_short_term_radar(scouts, consensus, available=scouts_available)
@@ -719,8 +811,11 @@ def build_market_summary(
         short_sl_cluster=short_cluster,
         forming_alert_count=forming_alerts,
         recent_transitions=transitions[:8],
-        takeaways=takeaways[:5],
+        takeaways=takeaways[:6],
         short_term_radar=radar,
+        effective_strategy_count=effective_strategy_count,
+        family_dedup_count=family_dedup_count,
+        risk_alerts=risk_alerts,
     )
 
 
@@ -767,6 +862,8 @@ def _refresh_cached_board(
         last_price,
         scouts=updated_scouts,
         scouts_available=scouts_available,
+        now_utc=now,
+        instrument=cached_payload["instrument"],
     )
     return MonitorBoardResponse(
         datasource_id=cached_payload["datasource_id"],
@@ -1165,6 +1262,7 @@ def build_monitor_board(
             )
         )
 
+    tiles = _apply_family_dedup(tiles)
     all_transitions.sort(key=lambda e: e.timestamp, reverse=True)
     scout_items, scouts_avail, _ = _evaluate_short_term_scouts(
         ordered_raw=ordered_raw,
@@ -1180,6 +1278,8 @@ def build_monitor_board(
         last_price,
         scouts=scout_items,
         scouts_available=scouts_avail,
+        now_utc=now,
+        instrument=instrument,
     )
 
     # Persist to bounded thread-safe in-memory caches

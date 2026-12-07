@@ -15,6 +15,7 @@ from aulab.domain import (
     PerformanceMetrics,
 )
 from aulab.engine.monitor_board import (
+    _apply_family_dedup,
     build_market_summary,
     build_monitor_board,
     clear_monitor_cache,
@@ -280,3 +281,58 @@ def test_build_market_summary_detects_strong_bull_and_divergence() -> None:
     assert summary_warn.short_term_radar is not None
     assert summary_warn.short_term_radar.alignment_code == "EARLY_PULLBACK"
     assert summary_warn.short_term_radar.short_count == 2
+
+
+def test_family_dedup_equalizes_votes_reorders_siblings_and_attaches_risk_alerts() -> None:
+    def _tile(sid: str, name: str, rank: int, score: float, state: str) -> MonitorTileItem:
+        return MonitorTileItem(
+            rank=rank,
+            tier="S",
+            composite_score=score,
+            strategy_id=sid,
+            strategy_name=name,
+            archetype="macro_trend",
+            archetype_label="宏观趋势派",
+            timeframe="1h",
+            sharpe=1.0,
+            total_return_pct=100.0,
+            max_drawdown_pct=10.0,
+            ret_mdd=10.0,
+            position_state=state,  # type: ignore[arg-type]
+        )
+
+    # 5 isomorphic IAR clones all LONG + 1 independent strategy FLAT (equal score=80.0).
+    # Without dedup: 5/6 LONG -> +83.3 (STRONG_BULL).
+    # With dedup: family counts as 1 vote vs 1 independent FLAT -> +50.0 (BULL_BIAS).
+    raw_tiles = [
+        _tile("builtin_chande_qstick_trend", "Qstick", 1, 80.0, "LONG"),
+        _tile("builtin_bop_vr4_commitment", "BOP", 2, 80.0, "LONG"),
+        _tile("builtin_clv_tr_drift", "CLV", 3, 80.0, "LONG"),
+        _tile("builtin_ehlers_rvi_vigor", "RVI", 4, 80.0, "LONG"),
+        _tile("builtin_vr4_tr_drift", "VR4", 5, 80.0, "LONG"),
+        _tile("builtin_range_filter_pullback", "Range Filter", 6, 80.0, "FLAT"),
+    ]
+    deduped = _apply_family_dedup(raw_tiles)
+
+    # Primary + independent stay ahead of the 4 sibling clones
+    assert [t.strategy_id for t in deduped[:2]] == [
+        "builtin_chande_qstick_trend",
+        "builtin_range_filter_pullback",
+    ]
+    assert deduped[0].family_role == "PRIMARY"
+    assert deduped[0].vote_weight == 0.2
+    assert all(t.family_role == "SIBLING" and t.vote_weight == 0.2 for t in deduped[2:])
+
+    summary = build_market_summary(
+        deduped,
+        [],
+        last_price=3770.0,
+        now_utc=datetime(2026, 12, 4, 13, 25, tzinfo=UTC),  # First Friday NFP window
+        instrument="XAU",
+    )
+    assert summary.weighted_consensus == 50.0
+    assert summary.regime_code == "BULL_BIAS"
+    assert summary.family_dedup_count == 4
+    assert summary.effective_strategy_count == 2
+    assert any("同构降权" in line for line in summary.takeaways)
+    assert [a.code for a in summary.risk_alerts] == ["US_NFP"]
