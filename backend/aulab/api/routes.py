@@ -1952,12 +1952,21 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
     },
     "AuLab_NettingMaster3in1_XAU_1h.mq5": {
         "strategy_id": "builtin_bop_vr4_commitment",
-        "title": "净持仓 3合1 主控EA (BOP×VR4 + 升水TR + 欧美时段 · 内置宏观红灯)",
+        "title": "净持仓 3合1 主控EA (BOP×VR4 + 升水TR + 欧美时段 · 固定手数版)",
         "category": "实盘核心组合",
         "timeframe": "1h",
         "hedging_magic": 202652,
         "recommended": True,
-        "summary": "🛡️ 专为净持仓(Netting)+固定0.04手券商打造：单图并行3条低相关虚拟腿并净额抵消调仓（6/7年正收益，Max 0.08手6.5Y +$19,898，Max 0.12手 +$25,199 / 近2月 +$2,598），内置非农/周一开盘与可选本机 AuLab HTTP 红灯禁开新仓守卫 + 暗色总控 HUD。",
+        "summary": "🛡️ 专为净持仓(Netting)+固定0.04手小额测试打造：单图并行3条低相关虚拟腿并净额抵消调仓（6/7年正收益，Max 0.08手6.5Y +$19,898），内置非农/周一开盘与可选本机 AuLab HTTP 红灯禁开新仓守卫 + 暗色总控 HUD。",
+    },
+    "AuLab_NettingPro3in1_Dynamic_XAU_1h.mq5": {
+        "strategy_id": "builtin_first2h_ib_clv_st",
+        "title": "机构孵化版 · 3合1动态Netting主控EA (首2hIB + 8H升水Qstick + 1h升水TR)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202653,
+        "recommended": True,
+        "summary": "🏆 机构级 7/7 全正年份动态 0.04 步长 Netting 旗舰（$10k 加压 2+3bp：稳健档 Sh 1.51 / MDD 18.4% / +493%，进取档 Sh 1.55 / +686%，OTC 实盘 Sh 2.11；无缝放量至 $100k+ 仍维持 Sh 1.52 / MDD 19%）：并行首2小时IB×CLV、+0h 8H升水×Qstick、1h ATR升水×TR三腿，内置 IAR 动态仓位、净额抵消、8 ATR/$1200 服务端灾害硬止损与宏观红灯浮盈自动推保本。",
     },
 }
 
