@@ -11,17 +11,19 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from aulab.data.macro_calendar import evaluate_macro_guard
 from aulab.data.session import (
     TIMEFRAME_MINUTES,
     assign_trading_day,
-    detect_market_risk_windows,
     ensure_utc,
+    is_monday_open_blackout,
     resample_bars,
 )
 from aulab.domain import (
     INSTRUMENT_PRESETS,
     InstrumentCode,
     LeaderboardEntry,
+    MacroGuardLevel,
     MonitorArchetypeSummary,
     MonitorBoardResponse,
     MonitorMarketSummary,
@@ -139,6 +141,112 @@ _STRATEGY_FAMILY_MAP: dict[str, tuple[str, str]] = {
     "builtin_session_risk_momentum": ("eu_us_session_family", "欧美时段突破族"),
     "builtin_london_ny_momentum": ("eu_us_session_family", "欧美时段突破族"),
 }
+
+
+# Flagship 5-leg production core pool & their WF-ERC stressed risk-parity target weights (%).
+_CORE5_WEIGHTS_PCT: dict[str, float] = {
+    "builtin_london_ny_momentum": 25.5,
+    "builtin_first2h_ib_clv_st": 24.3,
+    "builtin_soldiers_elder_power": 19.5,
+    "builtin_chande_qstick_trend": 15.8,
+    "builtin_range_filter_pullback": 14.9,
+}
+
+
+def _annotate_tile_chase_guard(
+    tile: MonitorTileItem,
+    last_price: float,
+    atr_value: float,
+    macro_guard_level: MacroGuardLevel,
+) -> MonitorTileItem:
+    """Compute real-time anti-chase status, ATR drift, and SL distance for one monitor tile."""
+    is_core5 = tile.strategy_id in _CORE5_WEIGHTS_PCT
+    core5_w = _CORE5_WEIGHTS_PCT.get(tile.strategy_id)
+
+    if tile.position_state == "FLAT" or tile.entry_price is None or tile.entry_price <= 0:
+        return tile.model_copy(
+            update={
+                "is_core5": is_core5,
+                "core5_weight_pct": core5_w,
+                "drift_atr": None,
+                "sl_distance_pts": None,
+                "sl_distance_atr": None,
+                "chase_status": "FLAT",
+                "chase_label": "空仓待机",
+                "chase_reason": "",
+            }
+        )
+
+    sign = 1.0 if tile.position_state == "LONG" else -1.0
+    u_pts = round(sign * (last_price - tile.entry_price), 2)
+    u_pct = round((u_pts / tile.entry_price) * 100.0, 2)
+    safe_atr = atr_value if atr_value > 1e-6 else 0.0
+    drift_atr = round(u_pts / safe_atr, 2) if safe_atr > 0 else None
+
+    sl_dist_pts: float | None = None
+    sl_dist_atr: float | None = None
+    if tile.suggested_sl is not None:
+        sl_dist_pts = round(sign * (last_price - tile.suggested_sl), 2)
+        if safe_atr > 0:
+            sl_dist_atr = round(sl_dist_pts / safe_atr, 2)
+
+    if macro_guard_level == "RED":
+        chase_status = "MACRO_BLOCKED"
+        chase_label = "红灯禁追"
+        chase_reason = "高危宏观数据红灯窗口，禁止手动新开仓或追单"
+    elif tile.bars_held <= 2 and (drift_atr is None or abs(drift_atr) <= 0.65):
+        chase_status = "FRESH_ENTRY"
+        if macro_guard_level == "YELLOW":
+            chase_label = "黄灯轻仓"
+            chase_reason = (
+                f"刚触发 {tile.bars_held} 根（偏离 {drift_atr:+.2f} ATR），宏观黄灯窗口建议半仓"
+                if drift_atr is not None
+                else f"刚触发 {tile.bars_held} 根，宏观黄灯窗口建议半仓"
+            )
+        else:
+            chase_label = "可跟买点"
+            chase_reason = (
+                f"刚触发 {tile.bars_held} 根 · 距入场仅 {drift_atr:+.2f} ATR，可按风控手数入场"
+                if drift_atr is not None
+                else f"刚触发 {tile.bars_held} 根，可按风控手数入场"
+            )
+    elif (
+        tile.bars_held <= 6
+        and drift_atr is not None
+        and -0.85 <= drift_atr <= 0.35
+        and (sl_dist_atr is None or sl_dist_atr >= 0.8)
+    ):
+        chase_status = "PULLBACK_OK"
+        chase_label = "黄灯轻仓" if macro_guard_level == "YELLOW" else "回踩可轻仓"
+        chase_reason = f"持仓 {tile.bars_held} 根且价格仍在入场价附近（{drift_atr:+.2f} ATR），未走远可轻仓"
+    else:
+        chase_status = "DO_NOT_CHASE"
+        chase_label = "存量禁追"
+        if drift_atr is not None and drift_atr > 0.65:
+            chase_reason = (
+                f"已在 {tile.entry_price:.1f} 入场 {tile.bars_held} 根（已跑 +{drift_atr:.1f} ATR），切勿追尾"
+            )
+        elif drift_atr is not None and drift_atr < -0.85:
+            chase_reason = (
+                f"已反向回撤 {drift_atr:.1f} ATR，距止损偏近，切勿逆势接飞刀"
+            )
+        else:
+            chase_reason = f"存量持仓已运行 {tile.bars_held} 根 K 线，已过买点，禁止追单"
+
+    return tile.model_copy(
+        update={
+            "is_core5": is_core5,
+            "core5_weight_pct": core5_w,
+            "unrealized_pts": u_pts,
+            "unrealized_pct": u_pct,
+            "drift_atr": drift_atr,
+            "sl_distance_pts": sl_dist_pts,
+            "sl_distance_atr": sl_dist_atr,
+            "chase_status": chase_status,
+            "chase_label": chase_label,
+            "chase_reason": chase_reason,
+        }
+    )
 
 
 def _apply_family_dedup(tiles: list[MonitorTileItem]) -> list[MonitorTileItem]:
@@ -794,9 +902,55 @@ def build_market_summary(
             f"同构降权：已将 {family_dedup_count} 套同骨架策略折算合并为家族单票并后置，等效 {effective_strategy_count} 套独立策略投票，防止假共振。"
         )
 
-    risk_alerts = (
-        detect_market_risk_windows(now_utc, instrument) if now_utc is not None else []
+    if now_utc is not None:
+        monday_open = is_monday_open_blackout(now_utc, instrument, blackout_minutes=60)
+        (
+            macro_guard_level,
+            macro_guard_title,
+            macro_guard_detail,
+            upcoming_macro_events,
+            risk_alerts,
+        ) = evaluate_macro_guard(now_utc, instrument, monday_open_active=monday_open)
+    else:
+        macro_guard_level = "GREEN"
+        macro_guard_title = "宏观窗口正常 · 可按风控执行"
+        macro_guard_detail = ""
+        upcoming_macro_events = []
+        risk_alerts = []
+
+    fresh_actionable_count = sum(
+        1 for t in tiles if t.chase_status in ("FRESH_ENTRY", "PULLBACK_OK")
     )
+    do_not_chase_count = sum(
+        1 for t in tiles if t.chase_status in ("DO_NOT_CHASE", "MACRO_BLOCKED")
+    )
+
+    core5_tiles = [t for t in tiles if t.is_core5 or t.strategy_id in _CORE5_WEIGHTS_PCT]
+    core5_long = sum(1 for t in core5_tiles if t.position_state == "LONG")
+    core5_short = sum(1 for t in core5_tiles if t.position_state == "SHORT")
+    core5_flat = sum(1 for t in core5_tiles if t.position_state == "FLAT")
+    core5_w_sum = sum(_CORE5_WEIGHTS_PCT.get(t.strategy_id, 0.0) for t in core5_tiles)
+    if core5_w_sum > 0:
+        core5_signed = sum(
+            _CORE5_WEIGHTS_PCT.get(t.strategy_id, 0.0)
+            * (1.0 if t.position_state == "LONG" else (-1.0 if t.position_state == "SHORT" else 0.0))
+            for t in core5_tiles
+        )
+        core5_net_exposure_pct = round((core5_signed / core5_w_sum) * 100.0, 1)
+    else:
+        core5_net_exposure_pct = 0.0
+
+    # Prepend top-priority safety guard takeaways (macro guard + anti-chase reality check)
+    priority_takeaways: list[str] = []
+    if macro_guard_level == "RED":
+        priority_takeaways.append(f"🚨 {macro_guard_title}：{macro_guard_detail}")
+    elif macro_guard_level == "YELLOW":
+        priority_takeaways.append(f"⚠️ {macro_guard_title}：{macro_guard_detail}")
+    if holding_count > 0 and do_not_chase_count > 0 and fresh_actionable_count == 0:
+        priority_takeaways.append(
+            f"防追单提醒：当前 {holding_count} 套持仓策略全部为存量老单（0 套新鲜买点），看到一片同向切勿现价追单。"
+        )
+    takeaways = (priority_takeaways + takeaways)[:6]
 
     radar = (
         _build_short_term_radar(scouts, consensus, available=scouts_available)
@@ -826,11 +980,22 @@ def build_market_summary(
         short_sl_cluster=short_cluster,
         forming_alert_count=forming_alerts,
         recent_transitions=transitions[:8],
-        takeaways=takeaways[:6],
+        takeaways=takeaways,
         short_term_radar=radar,
         effective_strategy_count=effective_strategy_count,
         family_dedup_count=family_dedup_count,
         risk_alerts=risk_alerts,
+        macro_guard_level=macro_guard_level,
+        macro_guard_title=macro_guard_title,
+        macro_guard_detail=macro_guard_detail,
+        upcoming_macro_events=upcoming_macro_events,
+        fresh_actionable_count=fresh_actionable_count,
+        do_not_chase_count=do_not_chase_count,
+        core5_total_count=len(core5_tiles),
+        core5_long_count=core5_long,
+        core5_short_count=core5_short,
+        core5_flat_count=core5_flat,
+        core5_net_exposure_pct=core5_net_exposure_pct,
     )
 
 
@@ -849,17 +1014,14 @@ def _refresh_cached_board(
     base_scouts: list[MonitorScoutItem] = cached_payload.get("scouts", [])
     scouts_available: bool = bool(cached_payload.get("scouts_available", False))
 
-    updated_tiles: list[MonitorTileItem] = []
-    for t in base_tiles:
-        if t.position_state != "FLAT" and t.entry_price is not None and t.entry_price > 0:
-            sign = 1.0 if t.position_state == "LONG" else -1.0
-            u_pts = round(sign * (last_price - t.entry_price), 2)
-            u_pct = round((u_pts / t.entry_price) * 100.0, 2)
-            updated_tiles.append(
-                t.model_copy(update={"unrealized_pts": u_pts, "unrealized_pct": u_pct})
-            )
-        else:
-            updated_tiles.append(t)
+    inst: InstrumentCode = cached_payload["instrument"]
+    monday_open = is_monday_open_blackout(now, inst, blackout_minutes=60)
+    macro_level, _, _, _, _ = evaluate_macro_guard(now, inst, monday_open_active=monday_open)
+
+    updated_tiles: list[MonitorTileItem] = [
+        _annotate_tile_chase_guard(t, last_price, atr_value, macro_level)
+        for t in base_tiles
+    ]
 
     updated_scouts: list[MonitorScoutItem] = []
     for sc in base_scouts:
@@ -1278,6 +1440,14 @@ def build_monitor_board(
         )
 
     tiles = _apply_family_dedup(tiles)
+    monday_open_now = is_monday_open_blackout(now, instrument, blackout_minutes=60)
+    macro_level_now, _, _, _, _ = evaluate_macro_guard(
+        now, instrument, monday_open_active=monday_open_now
+    )
+    tiles = [
+        _annotate_tile_chase_guard(t, last_price, primary_atr, macro_level_now)
+        for t in tiles
+    ]
     all_transitions.sort(key=lambda e: e.timestamp, reverse=True)
     scout_items, scouts_avail, _ = _evaluate_short_term_scouts(
         ordered_raw=ordered_raw,

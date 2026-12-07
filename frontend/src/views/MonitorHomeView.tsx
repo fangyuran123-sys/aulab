@@ -16,10 +16,45 @@ interface Props {
   strategies: StrategySummary[];
   onApplyToLive: (preset: LiveChartPreset) => void;
   onOpenLeaderboard?: () => void;
+  onOpenMacroCalendar?: () => void;
 }
 
 const STORAGE_PINNED_KEY = 'aulab:monitor_pinned_ids';
+const STORAGE_EQUITY_KEY = 'aulab:monitor_manual_equity';
+const STORAGE_RISK_PCT_KEY = 'aulab:monitor_manual_risk_pct';
+const CORE5_IDS = [
+  'builtin_first2h_ib_clv_st',
+  'builtin_london_ny_momentum',
+  'builtin_soldiers_elder_power',
+  'builtin_chande_qstick_trend',
+  'builtin_range_filter_pullback',
+];
+const CORE5_SET = new Set(CORE5_IDS);
 const DEFAULT_PINNED_IDS = ['builtin_kobe_7in1'];
+
+function loadNumberStorage(key: string, fallback: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw) {
+      const val = Number(raw);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+  return fallback;
+}
+
+function formatMacroCountdownZh(minutes: number): string {
+  if (minutes <= 0) return '数据冲击中';
+  if (minutes < 60) return `${minutes} 分钟后`;
+  const days = Math.floor(minutes / 1440);
+  const rem = minutes % 1440;
+  const hours = Math.floor(rem / 60);
+  const mins = rem % 60;
+  if (days > 0) return hours > 0 ? `${days}天${hours}小时后` : `${days}天后`;
+  return mins > 0 ? `${hours}小时${mins}分后` : `${hours}小时后`;
+}
 
 function loadPinnedIds(): string[] {
   try {
@@ -36,7 +71,7 @@ function loadPinnedIds(): string[] {
   return DEFAULT_PINNED_IDS;
 }
 
-type TileFilter = 'ALL' | 'LONG' | 'SHORT' | 'FLAT' | 'S_ONLY';
+type TileFilter = 'CORE5' | 'ACTIONABLE' | 'ALL' | 'LONG' | 'SHORT' | 'FLAT' | 'S_ONLY';
 
 function formatBeijingShort(iso?: string | null): string {
   if (!iso) return '--';
@@ -83,7 +118,13 @@ function shortDatasourceLabel(ds: DataSourceMapping): string {
   return `${ds.instrument} ${ds.source_timeframe}`;
 }
 
-export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpenLeaderboard }: Props) {
+export function MonitorHomeView({
+  datasources,
+  strategies,
+  onApplyToLive,
+  onOpenLeaderboard,
+  onOpenMacroCalendar,
+}: Props) {
   const xauSources = useMemo(
     () => datasources.filter((d) => d.instrument === 'XAU'),
     [datasources],
@@ -97,8 +138,15 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
   const [minTier, setMinTier] = useState<'S' | 'A' | 'B'>('A');
   const [pinnedIds, setPinnedIds] = useState<string[]>(loadPinnedIds);
   const [pollSec, setPollSec] = useState<number>(30);
-  const [filter, setFilter] = useState<TileFilter>('ALL');
+  const [filter, setFilter] = useState<TileFilter>('CORE5');
   const [hideSiblings, setHideSiblings] = useState<boolean>(false);
+  const [manualEquity, setManualEquity] = useState<number>(() =>
+    loadNumberStorage(STORAGE_EQUITY_KEY, 50000),
+  );
+  const [manualRiskPct, setManualRiskPct] = useState<number>(() =>
+    loadNumberStorage(STORAGE_RISK_PCT_KEY, 0.5),
+  );
+  const [calcStrategyId, setCalcStrategyId] = useState<string>('');
 
   const [board, setBoard] = useState<MonitorBoardResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -128,7 +176,20 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
     }
   }, [pinnedIds]);
 
-  const pinnedKey = pinnedIds.join(',');
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_EQUITY_KEY, String(manualEquity));
+      window.localStorage.setItem(STORAGE_RISK_PCT_KEY, String(manualRiskPct));
+    } catch {
+      // Ignore storage access errors.
+    }
+  }, [manualEquity, manualRiskPct]);
+
+  const effectiveIncludeIds = useMemo(
+    () => Array.from(new Set([...CORE5_IDS, ...pinnedIds])),
+    [pinnedIds],
+  );
+  const pinnedKey = effectiveIncludeIds.join(',');
 
   const fetchBoard = useCallback(
     async (opts?: { force?: boolean; silent?: boolean }) => {
@@ -146,7 +207,7 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
           {
             datasource_id: datasourceId || undefined,
             min_tier: minTier,
-            include_ids: pinnedIds,
+            include_ids: effectiveIncludeIds,
             force_refresh: opts?.force,
           },
           ctrl.signal,
@@ -273,13 +334,62 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
 
   const visibleTiles = useMemo(() => {
     const rawTiles = board?.tiles ?? [];
+    if (filter === 'CORE5') {
+      const orderMap = new Map(CORE5_IDS.map((id, i) => [id, i]));
+      return rawTiles
+        .filter((t) => t.is_core5 || CORE5_SET.has(t.strategy_id))
+        .sort(
+          (a, b) =>
+            (orderMap.get(a.strategy_id) ?? 99) - (orderMap.get(b.strategy_id) ?? 99),
+        );
+    }
     const tiles = hideSiblings ? rawTiles.filter((t) => t.family_role !== 'SIBLING') : rawTiles;
+    if (filter === 'ACTIONABLE') {
+      return tiles.filter(
+        (t) => t.chase_status === 'FRESH_ENTRY' || t.chase_status === 'PULLBACK_OK',
+      );
+    }
     if (filter === 'ALL') return tiles;
     if (filter === 'S_ONLY') return tiles.filter((t) => t.tier === 'S');
     return tiles.filter((t) => t.position_state === filter);
   }, [board?.tiles, filter, hideSiblings]);
 
+  const calcTile = useMemo(() => {
+    const tiles = board?.tiles ?? [];
+    if (calcStrategyId) {
+      const found = tiles.find((t) => t.strategy_id === calcStrategyId);
+      if (found) return found;
+    }
+    return (
+      tiles.find((t) => t.chase_status === 'FRESH_ENTRY' || t.chase_status === 'PULLBACK_OK') ??
+      tiles.find((t) => (t.is_core5 || CORE5_SET.has(t.strategy_id)) && t.position_state !== 'FLAT') ??
+      tiles.find((t) => t.is_core5 || CORE5_SET.has(t.strategy_id)) ??
+      tiles[0] ??
+      null
+    );
+  }, [board?.tiles, calcStrategyId]);
+
   const summary = board?.summary;
+  const macroLevel = summary?.macro_guard_level ?? 'GREEN';
+  const effectiveRiskPct =
+    macroLevel === 'RED' ? 0 : macroLevel === 'YELLOW' ? manualRiskPct * 0.5 : manualRiskPct;
+  const calcSlDistUsd = useMemo(() => {
+    if (calcTile?.sl_distance_pts != null && calcTile.sl_distance_pts > 0.5) {
+      return calcTile.sl_distance_pts;
+    }
+    return Math.max(1.0, (board?.atr_value ?? 15) * 2.5);
+  }, [calcTile, board?.atr_value]);
+  const calcRiskBudgetUsd = (manualEquity * effectiveRiskPct) / 100;
+  // Standard MT5 XAU lot = 100 oz -> $1 move = $100 per 1.00 lot
+  const calcMaxLots =
+    calcSlDistUsd > 0 && calcRiskBudgetUsd > 0
+      ? Math.max(0.01, Math.floor((calcRiskBudgetUsd / (calcSlDistUsd * 100)) * 100) / 100)
+      : 0;
+
+  const core5Count = useMemo(
+    () => (board?.tiles ?? []).filter((t) => t.is_core5 || CORE5_SET.has(t.strategy_id)).length,
+    [board?.tiles],
+  );
   const consensusPct = summary ? Math.min(100, Math.max(0, (summary.weighted_consensus + 100) / 2)) : 50;
   const consensusClass =
     summary?.regime_code === 'STRONG_BULL' || summary?.regime_code === 'BULL_BIAS'
@@ -393,6 +503,13 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
           <div className="monitor-seg monitor-filter-seg" role="group" aria-label="按持仓状态筛选策略">
             {(
               [
+                { key: 'CORE5', label: '核心 5 腿', count: core5Count, dot: 'dot-core5' },
+                {
+                  key: 'ACTIONABLE',
+                  label: '可跟买点',
+                  count: summary?.fresh_actionable_count ?? 0,
+                  dot: 'dot-long',
+                },
                 { key: 'ALL', label: '全部', count: summary?.total_count ?? 0, dot: '' },
                 { key: 'LONG', label: '做多', count: summary?.long_count ?? 0, dot: 'dot-long' },
                 { key: 'SHORT', label: '做空', count: summary?.short_count ?? 0, dot: 'dot-short' },
@@ -477,11 +594,62 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
         </div>
       )}
 
+      {/* P1: Macro Event Red/Yellow/Green Guard & Upcoming Gold Catalysts */}
+      {summary && (
+        <section
+          className={`card monitor-macro-bar guard-${macroLevel.toLowerCase()}`}
+          role="status"
+          aria-label="黄金宏观事件红黄灯风控守卫"
+        >
+          <div className="macro-guard-main">
+            <span className={`macro-light light-${macroLevel.toLowerCase()}`} aria-hidden="true">
+              {macroLevel === 'RED' ? '🔴 红灯禁开' : macroLevel === 'YELLOW' ? '🟡 黄灯戒备' : '🟢 绿灯常规'}
+            </span>
+            <div className="macro-guard-text">
+              <strong>{summary.macro_guard_title ?? '宏观窗口正常'}</strong>
+              {summary.macro_guard_detail && <span>{summary.macro_guard_detail}</span>}
+            </div>
+            {onOpenMacroCalendar && (
+              <button
+                type="button"
+                className="monitor-text-link macro-open-link"
+                onClick={onOpenMacroCalendar}
+              >
+                完整时间轴 →
+              </button>
+            )}
+          </div>
+
+          {summary.upcoming_macro_events && summary.upcoming_macro_events.length > 0 && (
+            <div className="macro-event-strip">
+              {summary.upcoming_macro_events.slice(0, 3).map((ev) => (
+                <div
+                  key={`${ev.code}-${ev.release_time_utc}`}
+                  className={`macro-ev-chip ev-${ev.guard_level.toLowerCase()}`}
+                  title={ev.guidance}
+                >
+                  <span className={`ev-impact impact-${ev.impact.toLowerCase()}`}>
+                    {ev.impact === 'CRITICAL' ? '核弹' : '高危'}
+                  </span>
+                  <strong className="ev-title">{ev.title}</strong>
+                  <span className="ev-time mono">
+                    {formatBeijingShort(ev.release_time_utc)} BJT
+                  </span>
+                  <span className="ev-countdown mono">
+                    {formatMacroCountdownZh(ev.minutes_until)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
       {summary?.risk_alerts && summary.risk_alerts.length > 0 && (
         <div className="monitor-risk-stack" role="status" aria-label="时段与宏观数据风险提示">
           {summary.risk_alerts.map((alert) => (
             <div
-              key={alert.code}
+              key={`${alert.code}-${alert.title}`}
               className={`card monitor-risk-banner severity-${alert.severity}`}
             >
               <span className="risk-icon" aria-hidden="true">
@@ -536,10 +704,24 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
                       ? 'pos'
                       : 'neg';
 
+                const chaseStatus = tile.chase_status ?? 'FLAT';
+                const isChaseBlocked =
+                  chaseStatus === 'DO_NOT_CHASE' || chaseStatus === 'MACRO_BLOCKED';
+                const chaseBadgeCls =
+                  chaseStatus === 'FRESH_ENTRY'
+                    ? 'chase-fresh'
+                    : chaseStatus === 'PULLBACK_OK'
+                      ? 'chase-pullback'
+                      : chaseStatus === 'MACRO_BLOCKED'
+                        ? 'chase-blocked'
+                        : chaseStatus === 'DO_NOT_CHASE'
+                          ? 'chase-stale'
+                          : '';
+
                 return (
                   <article
                     key={tile.strategy_id}
-                    className={`monitor-tile ${stateCls} ${tile.family_role === 'SIBLING' ? 'is-family-sibling' : ''}`}
+                    className={`monitor-tile ${stateCls} ${tile.family_role === 'SIBLING' ? 'is-family-sibling' : ''} ${isChaseBlocked ? 'is-chase-stale' : ''} ${chaseStatus === 'FRESH_ENTRY' ? 'is-chase-fresh' : ''}`}
                   >
                     <button
                       type="button"
@@ -554,6 +736,11 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
                           <span className={`tile-tier tier-${tile.tier.toLowerCase()}`}>
                             {tile.tier}
                           </span>
+                          {(tile.is_core5 || CORE5_SET.has(tile.strategy_id)) && (
+                            <span className="tile-core5-badge" title={`实盘核心5腿 · WF-ERC 权重 ${tile.core5_weight_pct ?? ''}%`}>
+                              核心5腿
+                            </span>
+                          )}
                           {tile.pinned && (
                             <span className="tile-pin-star" title="自选常驻监控">
                               ★
@@ -572,9 +759,12 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
                               同构降权
                             </span>
                           )}
-                          {tile.is_fresh_signal && (
-                            <span className="tile-new-badge" title="最近一根已收盘K线刚触发信号">
-                              NEW
+                          {tile.position_state !== 'FLAT' && tile.chase_label && (
+                            <span
+                              className={`tile-chase-badge ${chaseBadgeCls}`}
+                              title={tile.chase_reason || tile.chase_label}
+                            >
+                              {tile.chase_label}
                             </span>
                           )}
                           <span className="tile-tf">{tile.timeframe}</span>
@@ -603,7 +793,15 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
                         )}
                       </div>
 
-                      {/* Row 3: Telemetry (Entry / SL / Bars held or Forming Hint) */}
+                      {/* Row 2.5: Explicit P0 Anti-Chase / Fresh Entry Strip */}
+                      {tile.position_state !== 'FLAT' && tile.chase_reason && (
+                        <div className={`tile-chase-strip ${chaseBadgeCls}`}>
+                          {isChaseBlocked ? '⛔ ' : '✅ '}
+                          {tile.chase_reason}
+                        </div>
+                      )}
+
+                      {/* Row 3: Telemetry (Entry / SL + Distance / Bars held or Forming Hint) */}
                       <div className="tile-telemetry">
                         {tile.position_state !== 'FLAT' ? (
                           <>
@@ -613,11 +811,23 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
                             </div>
                             <div className="tile-kv">
                               <span>止损参考</span>
-                              <strong className="mono">{tile.suggested_sl?.toFixed(2) ?? '--'}</strong>
+                              <strong className="mono">
+                                {tile.suggested_sl?.toFixed(2) ?? '--'}
+                                {tile.sl_distance_pts != null && (
+                                  <small className="tile-sl-dist">
+                                    {' '}
+                                    (${Math.abs(tile.sl_distance_pts).toFixed(0)})
+                                  </small>
+                                )}
+                              </strong>
                             </div>
                             <div className="tile-kv">
-                              <span>持仓</span>
-                              <strong className="mono">{tile.bars_held}根</strong>
+                              <span>持仓 / 偏离</span>
+                              <strong className="mono">
+                                {tile.bars_held}根
+                                {tile.drift_atr != null &&
+                                  ` · ${tile.drift_atr >= 0 ? '+' : ''}${tile.drift_atr.toFixed(1)}A`}
+                              </strong>
                             </div>
                           </>
                         ) : tile.forming_hint ? (
@@ -657,6 +867,127 @@ export function MonitorHomeView({ datasources, strategies, onApplyToLive, onOpen
             <div className="card monitor-side-card">正在聚合全部入围策略实时信号与市场结构…</div>
           ) : (
             <>
+              {/* P0: Core-5 WF-ERC Net Exposure & Actionable Reality Check */}
+              <section className="card monitor-side-card monitor-core5-card">
+                <div className="side-head-row">
+                  <span className="side-title">🛡️ 核心 5 腿实盘净敞口</span>
+                  <span className="side-hint">剔除多策略回声室</span>
+                </div>
+
+                <div className="core5-summary-row">
+                  <div>
+                    <div
+                      className={`core5-net-num mono ${
+                        (summary.core5_net_exposure_pct ?? 0) > 5
+                          ? 'pos'
+                          : (summary.core5_net_exposure_pct ?? 0) < -5
+                            ? 'neg'
+                            : ''
+                      }`}
+                    >
+                      {(summary.core5_net_exposure_pct ?? 0) >= 0 ? '+' : ''}
+                      {(summary.core5_net_exposure_pct ?? 0).toFixed(1)}%
+                    </div>
+                    <div className="consensus-sub">
+                      WF-ERC 加权净方向（{summary.core5_long_count ?? 0} 多 /{' '}
+                      {summary.core5_short_count ?? 0} 空 / {summary.core5_flat_count ?? 0} 平）
+                    </div>
+                  </div>
+                  <div className="core5-chase-counts">
+                    <span className="chase-cnt-pill is-fresh">
+                      可跟 <strong>{summary.fresh_actionable_count ?? 0}</strong>
+                    </span>
+                    <span className="chase-cnt-pill is-stale">
+                      禁追 <strong>{summary.do_not_chase_count ?? 0}</strong>
+                    </span>
+                  </div>
+                </div>
+              </section>
+
+              {/* P0: Manual Trade Risk & Lot-Size Guard Calculator */}
+              <section className="card monitor-side-card monitor-calc-card">
+                <div className="side-head-row">
+                  <span className="side-title">⚖️ 防重仓手动下单计算器</span>
+                  <span className={`calc-guard-pill guard-${macroLevel.toLowerCase()}`}>
+                    {macroLevel === 'RED'
+                      ? '红灯禁开'
+                      : macroLevel === 'YELLOW'
+                        ? '黄灯自动半仓'
+                        : '按止损定手'}
+                  </span>
+                </div>
+
+                <div className="calc-input-grid">
+                  <label className="calc-field">
+                    <span>账户净值 (USD)</span>
+                    <input
+                      type="number"
+                      min={1000}
+                      step={1000}
+                      value={manualEquity}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v) && v >= 0) setManualEquity(v);
+                      }}
+                    />
+                  </label>
+                  <label className="calc-field">
+                    <span>单笔上限风险 (%)</span>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={3}
+                      step={0.1}
+                      value={manualRiskPct}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v) && v > 0 && v <= 5) setManualRiskPct(v);
+                      }}
+                    />
+                  </label>
+                </div>
+
+                <label className="calc-field calc-select-field">
+                  <span>参考止损来源（当前 ATR {board?.atr_value.toFixed(1) ?? '--'}）</span>
+                  <select
+                    value={calcTile?.strategy_id ?? ''}
+                    onChange={(e) => setCalcStrategyId(e.target.value)}
+                  >
+                    {(board?.tiles ?? [])
+                      .filter((t) => t.is_core5 || CORE5_SET.has(t.strategy_id) || t.chase_status === 'FRESH_ENTRY')
+                      .map((t) => (
+                        <option key={t.strategy_id} value={t.strategy_id}>
+                          {t.strategy_name}（{t.position_state === 'FLAT' ? '默认2.5ATR' : `SL ${t.suggested_sl?.toFixed(1) ?? '--'}`}）
+                        </option>
+                      ))}
+                  </select>
+                </label>
+
+                <div className="calc-result-row">
+                  <div className="calc-res-box">
+                    <span>最大手数 (XAU)</span>
+                    <strong className="mono">
+                      {macroLevel === 'RED' ? '0.00 手' : `${calcMaxLots.toFixed(2)} 手`}
+                    </strong>
+                  </div>
+                  <div className="calc-res-box">
+                    <span>止损距离</span>
+                    <strong className="mono">${calcSlDistUsd.toFixed(1)}</strong>
+                  </div>
+                  <div className="calc-res-box">
+                    <span>止损最大亏</span>
+                    <strong className="mono neg">
+                      ${macroLevel === 'RED' ? '0' : (calcMaxLots * calcSlDistUsd * 100).toFixed(0)}
+                    </strong>
+                  </div>
+                </div>
+                {calcTile?.chase_status === 'DO_NOT_CHASE' && (
+                  <div className="calc-warn-line">
+                    ⛔ 所选策略当前为存量老单（{calcTile.chase_reason}），仅供核对止损，不建议现价追单。
+                  </div>
+                )}
+              </section>
+
               {/* Layer 1: Score-Weighted Consensus Thermometer & S-Tier Alignment */}
               <section className="card monitor-side-card">
                 <div className="side-head-row">

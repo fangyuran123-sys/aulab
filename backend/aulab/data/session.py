@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -175,55 +175,9 @@ def detect_market_risk_windows(
     instrument: InstrumentCode,
 ) -> list[MonitorRiskAlert]:
     """Detect deterministic weekly reopen & US macro data high-risk windows (DST-aware)."""
+    from aulab.data.macro_calendar import evaluate_macro_guard
+
     utc_dt = ensure_utc(ts_utc)
-    ny_dt = utc_dt.astimezone(_NY_TZ)
-    bj_dt = utc_dt.astimezone(_SH_TZ)
-    alerts: list[MonitorRiskAlert] = []
-
-    if is_monday_open_blackout(utc_dt, instrument, blackout_minutes=60):
-        win_txt = "周一 09:00–10:00" if instrument == "AU" else (
-            "周一 06:00–07:00（夏令时）" if bool(ny_dt.dst()) else "周一 07:00–08:00（冬令时）"
-        )
-        alerts.append(
-            MonitorRiskAlert(
-                code="MONDAY_OPEN",
-                severity="warning",
-                title="周一开盘薄流动性窗口",
-                detail=(
-                    f"当前处于 {win_txt} 周初跳空与薄流动性时段，点差放大且假突破频发，"
-                    "建议暂缓追多/追空突破，等待首小时消化企稳。"
-                ),
-            )
-        )
-
-    ny_t = ny_dt.time()
-    is_first_friday = ny_dt.weekday() == 4 and 1 <= ny_dt.day <= 7
-    if is_first_friday and time(8, 0) <= ny_t < time(9, 0):
-        bj_release = "20:30" if bool(ny_dt.dst()) else "21:30"
-        alerts.append(
-            MonitorRiskAlert(
-                code="US_NFP",
-                severity="danger",
-                title="美国非农（NFP）重磅数据窗口",
-                detail=(
-                    f"本月首个周五美东 08:30（北京时间 {bj_release}）为非农就业数据核心冲击窗，"
-                    "单分钟跳空可达 30–70 美元且常规止损易大幅滑点，建议提前 5–10 分钟减仓或避险。"
-                ),
-            )
-        )
-    elif ny_dt.weekday() in (1, 2, 3, 4) and time(8, 20) <= ny_t < time(8, 45):
-        bj_slot = bj_dt.strftime("%H:%M")
-        bj_release = "20:30" if bool(ny_dt.dst()) else "21:30"
-        alerts.append(
-            MonitorRiskAlert(
-                code="US_MACRO_DATA",
-                severity="warning",
-                title=f"美盘 {bj_release} 宏观数据发布窗口",
-                detail=(
-                    f"当前（北京时间 {bj_slot}）临近美东 08:30 核心经济数据时段（CPI / PCE / 零售 / 初请失业金等），"
-                    "谨防数据瞬间双向插针扫损。"
-                ),
-            )
-        )
-
+    monday_open = is_monday_open_blackout(utc_dt, instrument, blackout_minutes=60)
+    _, _, _, _, alerts = evaluate_macro_guard(utc_dt, instrument, monday_open_active=monday_open)
     return alerts

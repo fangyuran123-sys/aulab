@@ -669,10 +669,30 @@ export interface EaPreviewResponse {
   source: string;
 }
 
+export type MonitorChaseStatus =
+  | 'FRESH_ENTRY'
+  | 'PULLBACK_OK'
+  | 'DO_NOT_CHASE'
+  | 'MACRO_BLOCKED'
+  | 'FLAT';
+
+export type MacroGuardLevel = 'GREEN' | 'YELLOW' | 'RED';
+
+export type MacroEventCode =
+  | 'US_NFP'
+  | 'US_CPI'
+  | 'US_FOMC'
+  | 'US_PCE'
+  | 'US_CLAIMS'
+  | 'MONDAY_OPEN'
+  | 'US_MACRO_DATA';
+
 export interface MonitorTileItem {
   rank: number;
   tier: 'S' | 'A' | 'B' | 'C';
   pinned?: boolean;
+  is_core5?: boolean;
+  core5_weight_pct?: number | null;
   composite_score: number;
   strategy_id: string;
   strategy_name: string;
@@ -694,6 +714,12 @@ export interface MonitorTileItem {
   unrealized_pct?: number | null;
   bars_held: number;
   suggested_sl?: number | null;
+  drift_atr?: number | null;
+  sl_distance_pts?: number | null;
+  sl_distance_atr?: number | null;
+  chase_status?: MonitorChaseStatus;
+  chase_label?: string;
+  chase_reason?: string;
   last_action?: 'BUY' | 'SELL' | 'CLOSE' | null;
   last_action_time?: string | null;
   last_action_reason: string;
@@ -768,8 +794,55 @@ export interface MonitorShortTermRadar {
   scouts: MonitorScoutItem[];
 }
 
+export interface MonitorMacroEvent {
+  code: MacroEventCode;
+  impact: 'CRITICAL' | 'HIGH' | 'MEDIUM';
+  title: string;
+  release_time_utc: string;
+  minutes_until: number;
+  guard_level: MacroGuardLevel;
+  guidance: string;
+  forecast?: string;
+  previous?: string;
+  source?: 'live_sync' | 'builtin';
+}
+
+export interface MacroTimelineEvent {
+  id: string;
+  code: MacroEventCode;
+  impact: 'CRITICAL' | 'HIGH' | 'MEDIUM';
+  title: string;
+  raw_title: string;
+  release_time_utc: string;
+  minutes_until: number;
+  status: 'PAST' | 'ACTIVE' | 'UPCOMING';
+  guard_level: MacroGuardLevel;
+  yellow_window_start_utc?: string | null;
+  red_window_start_utc?: string | null;
+  red_window_end_utc?: string | null;
+  forecast: string;
+  previous: string;
+  source: 'live_sync' | 'builtin';
+  guidance: string;
+  gold_impact_note: string;
+}
+
+export interface MacroCalendarResponse {
+  server_time: string;
+  instrument: InstrumentCode;
+  guard_level: MacroGuardLevel;
+  guard_title: string;
+  guard_detail: string;
+  sync_source: 'forexfactory_live' | 'builtin_schedule';
+  last_synced_at?: string | null;
+  auto_sync_interval_hours: number;
+  live_event_count: number;
+  sync_error?: string | null;
+  events: MacroTimelineEvent[];
+}
+
 export interface MonitorRiskAlert {
-  code: 'US_NFP' | 'MONDAY_OPEN' | 'US_MACRO_DATA';
+  code: MacroEventCode;
   severity: 'danger' | 'warning' | 'info';
   title: string;
   detail: string;
@@ -802,6 +875,17 @@ export interface MonitorMarketSummary {
   effective_strategy_count?: number;
   family_dedup_count?: number;
   risk_alerts?: MonitorRiskAlert[];
+  macro_guard_level?: MacroGuardLevel;
+  macro_guard_title?: string;
+  macro_guard_detail?: string;
+  upcoming_macro_events?: MonitorMacroEvent[];
+  fresh_actionable_count?: number;
+  do_not_chase_count?: number;
+  core5_total_count?: number;
+  core5_long_count?: number;
+  core5_short_count?: number;
+  core5_flat_count?: number;
+  core5_net_exposure_pct?: number;
 }
 
 export interface MonitorBoardResponse {

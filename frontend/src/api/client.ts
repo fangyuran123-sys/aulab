@@ -14,6 +14,7 @@ import type {
   LiveChartResponse,
   MonitorAiReviewResponse,
   MonitorBoardResponse,
+  MacroCalendarResponse,
   MultiStartReport,
   OhlcvBar,
   PortfolioAnalysisResponse,
@@ -246,5 +247,24 @@ export const api = {
       `/api/live/monitor-board/ai-review${q ? `?${q}` : ''}`,
       { method: 'POST' },
     );
+  },
+
+  getMacroCalendar: (opts?: { days_past?: number; days_ahead?: number; instrument?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.instrument) qs.set('instrument', opts.instrument);
+    if (opts?.days_past != null) qs.set('days_past', String(opts.days_past));
+    if (opts?.days_ahead != null) qs.set('days_ahead', String(opts.days_ahead));
+    const q = qs.toString();
+    return apiFetch<MacroCalendarResponse>(`/api/macro-calendar${q ? `?${q}` : ''}`);
+  },
+  syncMacroCalendar: (opts?: { days_past?: number; days_ahead?: number; instrument?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.instrument) qs.set('instrument', opts.instrument);
+    if (opts?.days_past != null) qs.set('days_past', String(opts.days_past));
+    if (opts?.days_ahead != null) qs.set('days_ahead', String(opts.days_ahead));
+    const q = qs.toString();
+    return apiFetch<MacroCalendarResponse>(`/api/macro-calendar/sync${q ? `?${q}` : ''}`, {
+      method: 'POST',
+    });
   },
 };

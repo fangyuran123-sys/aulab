@@ -15,6 +15,9 @@ const LeaderboardView = lazy(() =>
 const LiveChartView = lazy(() =>
   import('./views/LiveChartView').then((m) => ({ default: m.LiveChartView })),
 );
+const MacroCalendarView = lazy(() =>
+  import('./views/MacroCalendarView').then((m) => ({ default: m.MacroCalendarView })),
+);
 const MonitorHomeView = lazy(() =>
   import('./views/MonitorHomeView').then((m) => ({ default: m.MonitorHomeView })),
 );
@@ -37,10 +40,11 @@ const WorkbenchView = lazy(() =>
   import('./views/WorkbenchView').then((m) => ({ default: m.WorkbenchView })),
 );
 
-type ActiveView = 'monitor' | 'live' | 'telegram' | 'ea' | 'strategies' | 'leaderboard' | 'portfolio' | 'workbench' | 'sweep' | 'report' | 'history';
+type ActiveView = 'monitor' | 'macro' | 'live' | 'telegram' | 'ea' | 'strategies' | 'leaderboard' | 'portfolio' | 'workbench' | 'sweep' | 'report' | 'history';
 
 const VALID_VIEWS = new Set<ActiveView>([
   'monitor',
+  'macro',
   'live',
   'telegram',
   'ea',
@@ -227,6 +231,14 @@ export function App() {
           <button
             type="button"
             className="nav-btn"
+            aria-current={view === 'macro' ? 'page' : undefined}
+            onClick={() => setView('macro')}
+          >
+            宏观日历
+          </button>
+          <button
+            type="button"
+            className="nav-btn"
             aria-current={view === 'live' ? 'page' : undefined}
             onClick={() => setView('live')}
           >
@@ -331,8 +343,10 @@ export function App() {
               strategies={strategies}
               onApplyToLive={handleApplyToLive}
               onOpenLeaderboard={() => setView('leaderboard')}
+              onOpenMacroCalendar={() => setView('macro')}
             />
           )}
+          {view === 'macro' && <MacroCalendarView />}
           {view === 'live' && (
             <LiveChartView
               datasources={datasources}

@@ -1,4 +1,4 @@
-//+------------------------------------------------------------------+
+﻿//+------------------------------------------------------------------+
 //|                               AuLab_LondonNyMomentum_XAU_1h.mq5  |
 //|     1:1 port of AuLab builtin_london_ny_momentum (1h default)    |
 //|  London-NY Core Session Breakout + Macro Slope + ATR Chandelier  |

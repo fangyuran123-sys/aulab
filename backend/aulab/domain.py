@@ -784,12 +784,38 @@ class SweepAiAuditResponse(BaseModel):
 # --- Monitor Homepage (4x4 Strategy Matrix & Market Synthesis) --------------
 
 
+MonitorChaseStatus = Literal[
+    "FRESH_ENTRY",
+    "PULLBACK_OK",
+    "DO_NOT_CHASE",
+    "MACRO_BLOCKED",
+    "FLAT",
+]
+MacroGuardLevel = Literal["GREEN", "YELLOW", "RED"]
+MacroEventCode = Literal[
+    "US_NFP",
+    "US_CPI",
+    "US_FOMC",
+    "US_PCE",
+    "US_CLAIMS",
+    "US_PPI",
+    "US_RETAIL",
+    "US_ADP",
+    "US_FED_SPEAK",
+    "US_GDP",
+    "MONDAY_OPEN",
+    "US_MACRO_DATA",
+]
+
+
 class MonitorTileItem(BaseModel):
     """Single strategy live status tile for the monitor dashboard."""
 
     rank: int
     tier: Literal["S", "A", "B", "C"]
     pinned: bool = False
+    is_core5: bool = False
+    core5_weight_pct: float | None = None
     composite_score: float
     strategy_id: str
     strategy_name: str
@@ -811,6 +837,12 @@ class MonitorTileItem(BaseModel):
     unrealized_pct: float | None = None
     bars_held: int = 0
     suggested_sl: float | None = None
+    drift_atr: float | None = None
+    sl_distance_pts: float | None = None
+    sl_distance_atr: float | None = None
+    chase_status: MonitorChaseStatus = "FLAT"
+    chase_label: str = "空仓待机"
+    chase_reason: str = ""
     last_action: Literal["BUY", "SELL", "CLOSE"] | None = None
     last_action_time: datetime | None = None
     last_action_reason: str = ""
@@ -819,10 +851,63 @@ class MonitorTileItem(BaseModel):
     has_ea: bool = False
 
 
+class MonitorMacroEvent(BaseModel):
+    """Upcoming or active high-impact gold macro catalyst with DST-aware countdown."""
+
+    code: MacroEventCode
+    impact: Literal["CRITICAL", "HIGH", "MEDIUM"]
+    title: str
+    release_time_utc: datetime
+    minutes_until: int
+    guard_level: MacroGuardLevel
+    guidance: str
+    forecast: str = ""
+    previous: str = ""
+    source: Literal["live_sync", "builtin"] = "builtin"
+
+
+class MacroTimelineEvent(BaseModel):
+    """Rich timeline item for the dedicated Gold Macro Event Calendar view."""
+
+    id: str
+    code: MacroEventCode
+    impact: Literal["CRITICAL", "HIGH", "MEDIUM"]
+    title: str
+    raw_title: str = ""
+    release_time_utc: datetime
+    minutes_until: int
+    status: Literal["PAST", "ACTIVE", "UPCOMING"]
+    guard_level: MacroGuardLevel
+    yellow_window_start_utc: datetime | None = None
+    red_window_start_utc: datetime | None = None
+    red_window_end_utc: datetime | None = None
+    forecast: str = ""
+    previous: str = ""
+    source: Literal["live_sync", "builtin"] = "builtin"
+    guidance: str
+    gold_impact_note: str
+
+
+class MacroCalendarResponse(BaseModel):
+    """Complete Gold Macro Event Calendar timeline + live sync status."""
+
+    server_time: datetime
+    instrument: InstrumentCode = "XAU"
+    guard_level: MacroGuardLevel
+    guard_title: str
+    guard_detail: str
+    sync_source: Literal["forexfactory_live", "builtin_schedule"]
+    last_synced_at: datetime | None = None
+    auto_sync_interval_hours: int = 6
+    live_event_count: int = 0
+    sync_error: str | None = None
+    events: list[MacroTimelineEvent] = Field(default_factory=list)
+
+
 class MonitorRiskAlert(BaseModel):
     """Active liquidity or macro event risk window alert for live monitoring."""
 
-    code: Literal["US_NFP", "MONDAY_OPEN", "US_MACRO_DATA"]
+    code: MacroEventCode
     severity: Literal["danger", "warning", "info"]
     title: str
     detail: str
@@ -936,6 +1021,17 @@ class MonitorMarketSummary(BaseModel):
     effective_strategy_count: int = 0
     family_dedup_count: int = 0
     risk_alerts: list[MonitorRiskAlert] = Field(default_factory=list)
+    macro_guard_level: MacroGuardLevel = "GREEN"
+    macro_guard_title: str = "宏观窗口正常"
+    macro_guard_detail: str = ""
+    upcoming_macro_events: list[MonitorMacroEvent] = Field(default_factory=list)
+    fresh_actionable_count: int = 0
+    do_not_chase_count: int = 0
+    core5_total_count: int = 0
+    core5_long_count: int = 0
+    core5_short_count: int = 0
+    core5_flat_count: int = 0
+    core5_net_exposure_pct: float = 0.0
 
 
 class MonitorBoardResponse(BaseModel):

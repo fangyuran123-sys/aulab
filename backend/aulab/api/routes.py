@@ -19,7 +19,8 @@ from pydantic import BaseModel
 from sqlalchemy.orm import defer
 
 from aulab.config import Settings
-from aulab.data.session import validate_timeframe_order
+from aulab.data.macro_calendar import build_macro_calendar_timeline, sync_live_macro_calendar
+from aulab.data.session import is_monday_open_blackout, validate_timeframe_order
 from aulab.db.market_pg import inspect_columns, inspect_tables, load_bars_df, preview_datasource
 from aulab.db.state import (
     ArenaRunRow,
@@ -37,9 +38,11 @@ from aulab.domain import (
     BacktestRequest,
     DataSourceMapping,
     EquityPoint,
+    InstrumentCode,
     LeaderboardEntry,
     LiveChartRequest,
     LiveChartResponse,
+    MacroCalendarResponse,
     MonitorAiReviewResponse,
     MonitorBoardResponse,
     MultiStartReport,
@@ -2387,3 +2390,40 @@ def review_live_monitor_board_ai(
         return review_monitor_board(board, settings)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"AI 宏观复核暂不可用: {exc}") from exc
+
+
+@router.get("/macro-calendar", response_model=MacroCalendarResponse)
+def get_macro_calendar(
+    instrument: InstrumentCode = Query(default="XAU"),
+    days_past: int = Query(default=7, ge=0, le=30),
+    days_ahead: int = Query(default=45, ge=1, le=120),
+) -> MacroCalendarResponse:
+    """Return chronological gold macro events timeline with live sync status and guard windows."""
+    now_utc = datetime.now(UTC)
+    monday_open = is_monday_open_blackout(now_utc, instrument, blackout_minutes=60)
+    return build_macro_calendar_timeline(
+        now_utc=now_utc,
+        instrument=instrument,
+        days_past=days_past,
+        days_ahead=days_ahead,
+        monday_open_active=monday_open,
+    )
+
+
+@router.post("/macro-calendar/sync", response_model=MacroCalendarResponse)
+def trigger_macro_calendar_sync(
+    instrument: InstrumentCode = Query(default="XAU"),
+    days_past: int = Query(default=7, ge=0, le=30),
+    days_ahead: int = Query(default=45, ge=1, le=120),
+) -> MacroCalendarResponse:
+    """Manually trigger an immediate online refresh from ForexFactory USD calendar JSON."""
+    sync_live_macro_calendar()
+    now_utc = datetime.now(UTC)
+    monday_open = is_monday_open_blackout(now_utc, instrument, blackout_minutes=60)
+    return build_macro_calendar_timeline(
+        now_utc=now_utc,
+        instrument=instrument,
+        days_past=days_past,
+        days_ahead=days_ahead,
+        monday_open_active=monday_open,
+    )

@@ -15,7 +15,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from aulab.config import Settings
-from aulab.data.session import TIMEFRAME_MINUTES, detect_market_risk_windows
+from aulab.data.macro_calendar import evaluate_macro_guard
+from aulab.data.session import TIMEFRAME_MINUTES, is_monday_open_blackout
 from aulab.db.market_pg import load_bars_df
 from aulab.db.state import DataSourceConfigRow, StateStore, StrategyDraftRow, TelegramAlertConfigRow
 from aulab.domain import (
@@ -147,6 +148,32 @@ def format_telegram_signal(
         f"📌 <b>策略</b>：{html.escape(strat_display)}",
     ]
 
+    macro_guard_level = "GREEN"
+    macro_guard_title = ""
+    macro_guard_detail = ""
+    risk_alerts = []
+    if signal.action in ("BUY", "SELL"):
+        monday_open = is_monday_open_blackout(signal.timestamp, snapshot.instrument, 60)
+        (
+            macro_guard_level,
+            macro_guard_title,
+            macro_guard_detail,
+            _upcoming,
+            risk_alerts,
+        ) = evaluate_macro_guard(
+            signal.timestamp, snapshot.instrument, monday_open_active=monday_open
+        )
+        if macro_guard_level == "RED":
+            lines.insert(
+                1,
+                f"🚨 <b>【宏观红灯 · 禁开新仓】{html.escape(macro_guard_title)}</b>",
+            )
+        elif macro_guard_level == "YELLOW":
+            lines.insert(
+                1,
+                f"⚠️ <b>【宏观黄灯 · 建议半仓防反杀】{html.escape(macro_guard_title)}</b>",
+            )
+
     if signal.action == "CLOSE":
         lines.append(f"🏷 <b>操作类型</b>：{html.escape(signal.order_type or '市价平仓 (Close Market)')}")
         lines.append(f"💵 <b>收盘参考价</b>：<code>{signal.price:.2f}</code>")
@@ -172,12 +199,13 @@ def format_telegram_signal(
     if reason_zh:
         lines.append(f"📝 <b>说明</b>：{html.escape(reason_zh)}")
     if signal.action in ("BUY", "SELL"):
-        risk_alerts = detect_market_risk_windows(signal.timestamp, snapshot.instrument)
         for alert in risk_alerts:
             icon = "🚨" if alert.severity == "danger" else "⚠️"
             lines.append(
                 f"{icon} <b>时段风控</b>：{html.escape(alert.title)} — {html.escape(alert.detail)}"
             )
+        if macro_guard_level == "GREEN" and macro_guard_detail:
+            lines.append(f"📅 <b>宏观日历</b>：{html.escape(macro_guard_detail)}")
     if ai_review is not None:
         lines.append(f"🤖 <b>AI 复核</b>：{html.escape(ai_review.summary)}")
     lines.append(f"🕒 <b>K线时间</b>：{ts_bj}（北京时间）")

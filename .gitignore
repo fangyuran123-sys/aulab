@@ -12,3 +12,4 @@ frontend/dist/
 Resource/
 *.exe
 .DS_Store
+.aulab_macro_calendar_cache.json
