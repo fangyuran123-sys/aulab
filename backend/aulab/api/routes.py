@@ -1961,12 +1961,21 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
     },
     "AuLab_NettingPro3in1_Dynamic_XAU_1h.mq5": {
         "strategy_id": "builtin_first2h_ib_clv_st",
-        "title": "机构孵化版 · 3合1动态Netting主控EA (首2hIB + 8H升水Qstick + 1h升水TR)",
+        "title": "3合1动态 Netting 主控EA (净持仓专用 · 首2hIB + 8H升水 + 1h升水TR)",
         "category": "实盘核心组合",
         "timeframe": "1h",
         "hedging_magic": 202653,
         "recommended": True,
-        "summary": "🏆 零外部依赖独立旗舰（7/7 全正年份 · $10k 加压 2+3bp：稳健档 Sh 1.51 / MDD 18.4% / +493%，进取档 Sh 1.55 / +686%，OTC 实盘 Sh 2.11；放量至 $100k+ 仍稳 Sh 1.52）：并行首2小时IB×CLV、+0h 8H升水×Qstick、1h ATR升水×TR三腿，内置 0.04 步长动态 IAR、净额抵消、离线非农/周一守卫与 8 ATR/$1200 服务端灾害硬止损。",
+        "summary": "🏆 净持仓(Netting)账户专用零依赖旗舰（7/7 全正年份 · $10k 加压 2+3bp：Sh 1.51 / MDD 18.5% / +493.7%，OTC Sh 2.06）：单图并行三腿并净额抵消调仓，内置 0.04 步长动态 IAR、离线非农/周一守卫与 8 ATR/$1200 灾害硬止损。",
+    },
+    "AuLab_HedgingPro3in1_Dynamic_XAU_1h.mq5": {
+        "strategy_id": "builtin_first2h_ib_clv_st",
+        "title": "3合1动态 锁仓主控EA (Hedging原生 · 绝不碰手工单 · 首2hIB + 8H升水 + 1h升水TR)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202660,
+        "recommended": True,
+        "summary": "🛡️ 专为锁仓(Hedging)账户打造，可与手工单同账户和平共处：三腿分配独立 Magic (202661/202662/202663) 各自开平与独立灾害硬止损，绝对不触碰手工单(Magic=0)；支持 0.04 步长动态 IAR、离线非农/周一守卫与单腿独立复盘归因。",
     },
 }
 

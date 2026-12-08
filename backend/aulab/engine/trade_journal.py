@@ -134,6 +134,10 @@ def _build_magic_lookup(ea_metadata: dict[str, dict[str, Any]]) -> dict[int, tup
             raw_title = str(meta.get("title") or sid)
             short_title = raw_title.split("(")[0].strip()
             lookup[magic] = (sid, short_title)
+    # Built-in sub-leg Magic numbers for AuLab_HedgingPro3in1_Dynamic_XAU_1h (Base 202660 + 1/2/3)
+    lookup.setdefault(202661, ("builtin_first2h_ib_clv_st", "3合1锁仓·腿1 首2hIB×CLV"))
+    lookup.setdefault(202662, ("builtin_mtf_8h_contango_qstick_st", "3合1锁仓·腿2 8H升水×Qstick"))
+    lookup.setdefault(202663, ("builtin_contango_tr_drift_chand", "3合1锁仓·腿3 1h升水×TR"))
     return lookup
 
 
