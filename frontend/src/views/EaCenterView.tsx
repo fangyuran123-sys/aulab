@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import type { EaCatalogItem, EaPreviewResponse } from '../api/types';
 
-const CATEGORIES = ['全部', 'Wave-3 跨周期核心', '实盘核心组合', '趋势跟踪', '日内突破'] as const;
+const CATEGORIES = ['全部', '实盘核心组合', 'Wave-3 跨周期核心', '趋势跟踪', '日内突破'] as const;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -99,11 +99,11 @@ export function EaCenterView() {
             }}
           >
             <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 4 }}>
-              🧪 锁仓模式账号（模拟盘多策略实验推荐）
+              🛡️ 锁仓模式账号（Hedging 实盘推荐 · 绝不碰手工单）
             </div>
             <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.6 }}>
-              下载 <strong>锁仓版 (Hedging)</strong>：每个策略已自动预填唯一非 0 <code>MagicNumber</code>（202601~202651）。
-              在 MT5 中开多个 <code>XAUUSD H1</code> 图表、<strong>一图挂一个独立 EA</strong>，多空仓位互不打架，可直接按 Magic 核对每套策略的真实实盘盈亏。
+              推荐直接挂 <strong>实盘核心组合</strong> 中的 <strong>A 组主力 (Magic 202660 → 61/62/63)</strong> 与{' '}
+              <strong>B 组 S4 互补 (Magic 202670 → 71/72/73)</strong>：单图三腿独立 Magic 持仓、完全不碰手工单 (Magic=0)，导出账单自动按腿拆账复盘。
             </div>
           </div>
           <div

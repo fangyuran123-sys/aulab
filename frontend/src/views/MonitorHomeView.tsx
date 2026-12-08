@@ -22,6 +22,20 @@ interface Props {
 const STORAGE_PINNED_KEY = 'aulab:monitor_pinned_ids';
 const STORAGE_EQUITY_KEY = 'aulab:monitor_manual_equity';
 const STORAGE_RISK_PCT_KEY = 'aulab:monitor_manual_risk_pct';
+const TEAM_A_IDS = [
+  'builtin_first2h_ib_clv_st',
+  'builtin_mtf_8h_contango_qstick_st',
+  'builtin_contango_tr_drift_chand',
+];
+const TEAM_B_S4_IDS = [
+  'builtin_smc_sweep',
+  'builtin_soldiers_elder_power',
+  'builtin_monthly_open_week_ib',
+];
+const LIVE_6_IDS = [...TEAM_A_IDS, ...TEAM_B_S4_IDS];
+const TEAM_A_SET = new Set(TEAM_A_IDS);
+const TEAM_B_S4_SET = new Set(TEAM_B_S4_IDS);
+const LIVE_6_SET = new Set(LIVE_6_IDS);
 const CORE5_IDS = [
   'builtin_first2h_ib_clv_st',
   'builtin_london_ny_momentum',
@@ -71,7 +85,17 @@ function loadPinnedIds(): string[] {
   return DEFAULT_PINNED_IDS;
 }
 
-type TileFilter = 'CORE5' | 'ACTIONABLE' | 'ALL' | 'LONG' | 'SHORT' | 'FLAT' | 'S_ONLY';
+type TileFilter =
+  | 'LIVE6'
+  | 'TEAM_A'
+  | 'TEAM_B'
+  | 'CORE5'
+  | 'ACTIONABLE'
+  | 'ALL'
+  | 'LONG'
+  | 'SHORT'
+  | 'FLAT'
+  | 'S_ONLY';
 
 function formatBeijingShort(iso?: string | null): string {
   if (!iso) return '--';
@@ -138,7 +162,7 @@ export function MonitorHomeView({
   const [minTier, setMinTier] = useState<'S' | 'A' | 'B'>('A');
   const [pinnedIds, setPinnedIds] = useState<string[]>(loadPinnedIds);
   const [pollSec, setPollSec] = useState<number>(30);
-  const [filter, setFilter] = useState<TileFilter>('CORE5');
+  const [filter, setFilter] = useState<TileFilter>('LIVE6');
   const [hideSiblings, setHideSiblings] = useState<boolean>(false);
   const [manualEquity, setManualEquity] = useState<number>(() =>
     loadNumberStorage(STORAGE_EQUITY_KEY, 50000),
@@ -186,7 +210,7 @@ export function MonitorHomeView({
   }, [manualEquity, manualRiskPct]);
 
   const effectiveIncludeIds = useMemo(
-    () => Array.from(new Set([...CORE5_IDS, ...pinnedIds])),
+    () => Array.from(new Set([...LIVE_6_IDS, ...CORE5_IDS, ...pinnedIds])),
     [pinnedIds],
   );
   const pinnedKey = effectiveIncludeIds.join(',');
@@ -334,6 +358,24 @@ export function MonitorHomeView({
 
   const visibleTiles = useMemo(() => {
     const rawTiles = board?.tiles ?? [];
+    if (filter === 'LIVE6') {
+      const orderMap = new Map(LIVE_6_IDS.map((id, i) => [id, i]));
+      return rawTiles
+        .filter((t) => LIVE_6_SET.has(t.strategy_id))
+        .sort((a, b) => (orderMap.get(a.strategy_id) ?? 99) - (orderMap.get(b.strategy_id) ?? 99));
+    }
+    if (filter === 'TEAM_A') {
+      const orderMap = new Map(TEAM_A_IDS.map((id, i) => [id, i]));
+      return rawTiles
+        .filter((t) => TEAM_A_SET.has(t.strategy_id))
+        .sort((a, b) => (orderMap.get(a.strategy_id) ?? 99) - (orderMap.get(b.strategy_id) ?? 99));
+    }
+    if (filter === 'TEAM_B') {
+      const orderMap = new Map(TEAM_B_S4_IDS.map((id, i) => [id, i]));
+      return rawTiles
+        .filter((t) => TEAM_B_S4_SET.has(t.strategy_id))
+        .sort((a, b) => (orderMap.get(a.strategy_id) ?? 99) - (orderMap.get(b.strategy_id) ?? 99));
+    }
     if (filter === 'CORE5') {
       const orderMap = new Map(CORE5_IDS.map((id, i) => [id, i]));
       return rawTiles
@@ -386,6 +428,18 @@ export function MonitorHomeView({
       ? Math.max(0.01, Math.floor((calcRiskBudgetUsd / (calcSlDistUsd * 100)) * 100) / 100)
       : 0;
 
+  const live6Count = useMemo(
+    () => (board?.tiles ?? []).filter((t) => LIVE_6_SET.has(t.strategy_id)).length,
+    [board?.tiles],
+  );
+  const teamACount = useMemo(
+    () => (board?.tiles ?? []).filter((t) => TEAM_A_SET.has(t.strategy_id)).length,
+    [board?.tiles],
+  );
+  const teamBCount = useMemo(
+    () => (board?.tiles ?? []).filter((t) => TEAM_B_S4_SET.has(t.strategy_id)).length,
+    [board?.tiles],
+  );
   const core5Count = useMemo(
     () => (board?.tiles ?? []).filter((t) => t.is_core5 || CORE5_SET.has(t.strategy_id)).length,
     [board?.tiles],
@@ -503,6 +557,9 @@ export function MonitorHomeView({
           <div className="monitor-seg monitor-filter-seg" role="group" aria-label="按持仓状态筛选策略">
             {(
               [
+                { key: 'LIVE6', label: 'A+B 实盘 6 腿', count: live6Count, dot: 'dot-core5' },
+                { key: 'TEAM_A', label: 'A 组主力', count: teamACount, dot: 'dot-s' },
+                { key: 'TEAM_B', label: 'B 组 S4', count: teamBCount, dot: 'dot-long' },
                 { key: 'CORE5', label: '核心 5 腿', count: core5Count, dot: 'dot-core5' },
                 {
                   key: 'ACTIONABLE',

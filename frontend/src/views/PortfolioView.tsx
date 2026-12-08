@@ -39,7 +39,40 @@ interface PortfolioTemplate {
 
 const PORTFOLIO_TEMPLATES: PortfolioTemplate[] = [
   {
-    name: 'Wave-3 五周期六核精简 (推荐)',
+    name: '实盘 A 组 · 3合1 主力 (推荐)',
+    desc: '首2hIB×CLV + 8H升水Qstick + 1h升水TR · 7/7全正年份 · $10k加压夏普 1.58 / OTC 2.12 (对应锁仓EA Magic 202660)',
+    allocationMode: 'fixed_weights',
+    legs: [
+      { label: 'A1 首2hIB×CLV(1h)', strategy_id: 'builtin_first2h_ib_clv_st', timeframe: '1h', weight: 1, params: {} },
+      { label: 'A2 8H升水Qstick(1h托管)', strategy_id: 'builtin_mtf_8h_contango_qstick_st', timeframe: '1h', weight: 1, params: {} },
+      { label: 'A3 1h升水×TR(1h)', strategy_id: 'builtin_contango_tr_drift_chand', timeframe: '1h', weight: 1, params: {} },
+    ],
+  },
+  {
+    name: '实盘 B 组 S4 · 3合1 互补 (推荐)',
+    desc: 'SMC扫流动性 + 三兵Elder(5L/3S) + 月度首周IB · 7/7全正 · $10k加压+325% / OTC Sh 2.68 (对应锁仓EA Magic 202670)',
+    allocationMode: 'fixed_weights',
+    legs: [
+      { label: 'B1 SMC扫流动性(1h)', strategy_id: 'builtin_smc_sweep', timeframe: '1h', weight: 1, params: { use_fvg: 0, sweep_lb: 15, ema_fast: 30, ema_slow: 100, trail_atr: 5.5 } },
+      { label: 'B2 三兵Elder(1h)', strategy_id: 'builtin_soldiers_elder_power', timeframe: '1h', weight: 1, params: {} },
+      { label: 'B3 月度首周IB(1h)', strategy_id: 'builtin_monthly_open_week_ib', timeframe: '1h', weight: 1, params: {} },
+    ],
+  },
+  {
+    name: '实盘 A+B 双账户 · 6腿正交合体',
+    desc: 'A组主力3腿 + B组S4互补3腿 零重叠合体 · 跨时段/1h/8H/月度全周期覆盖 · 双账户 OTC 样本外夏普 2.67',
+    allocationMode: 'fixed_weights',
+    legs: [
+      { label: 'A1 首2hIB×CLV(1h)', strategy_id: 'builtin_first2h_ib_clv_st', timeframe: '1h', weight: 1, params: {} },
+      { label: 'A2 8H升水Qstick(1h托管)', strategy_id: 'builtin_mtf_8h_contango_qstick_st', timeframe: '1h', weight: 1, params: {} },
+      { label: 'A3 1h升水×TR(1h)', strategy_id: 'builtin_contango_tr_drift_chand', timeframe: '1h', weight: 1, params: {} },
+      { label: 'B1 SMC扫流动性(1h)', strategy_id: 'builtin_smc_sweep', timeframe: '1h', weight: 1, params: { use_fvg: 0, sweep_lb: 15, ema_fast: 30, ema_slow: 100, trail_atr: 5.5 } },
+      { label: 'B2 三兵Elder(1h)', strategy_id: 'builtin_soldiers_elder_power', timeframe: '1h', weight: 1, params: {} },
+      { label: 'B3 月度首周IB(1h)', strategy_id: 'builtin_monthly_open_week_ib', timeframe: '1h', weight: 1, params: {} },
+    ],
+  },
+  {
+    name: 'Wave-3 五周期六核精简',
     desc: '1h首2hIB×CLV + 1h升水吊灯 + 6H冷静Qstick + 8H Ehlers RVI + 12H双CLV抛物线 + 1d双CLV抛物线 (月度WF-ERC+3pp死区)',
     allocationMode: 'wf_erc_deadband',
     legs: [

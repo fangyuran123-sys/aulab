@@ -1970,12 +1970,21 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
     },
     "AuLab_HedgingPro3in1_Dynamic_XAU_1h.mq5": {
         "strategy_id": "builtin_first2h_ib_clv_st",
-        "title": "3合1动态 锁仓主控EA (Hedging原生 · 绝不碰手工单 · 首2hIB + 8H升水 + 1h升水TR)",
+        "title": "实盘 A 组 · 3合1动态锁仓主力EA (Hedging原生 · 绝不碰手工单)",
         "category": "实盘核心组合",
         "timeframe": "1h",
         "hedging_magic": 202660,
         "recommended": True,
-        "summary": "🛡️ 专为锁仓(Hedging)账户打造，可与手工单同账户和平共处：三腿分配独立 Magic (202661/202662/202663) 各自开平与独立灾害硬止损，绝对不触碰手工单(Magic=0)；支持 0.04 步长动态 IAR、离线非农/周一守卫与单腿独立复盘归因。",
+        "summary": "🏆 锁仓账户 #1 主力旗舰（7/7 全正 · $10k 加压 2+3bp：Sh 1.58 / +592% / MDD 19.1%，OTC Sh 2.12）：并行首2hIB×CLV (#202661) + +0h 8H升水Qstick (#202662) + 1h升水TR (#202663)，三腿独立 Magic 绝不碰手工单(Magic=0)，内置 0.04 步长动态 IAR、离线非农守卫与单腿灾害硬止损。",
+    },
+    "AuLab_HedgingBTeamS4_Dynamic_XAU_1h.mq5": {
+        "strategy_id": "builtin_soldiers_elder_power",
+        "title": "实盘 B 组 S4 · 3合1动态锁仓互补EA (SMC扫流动性 + 三兵Elder + 月度IB)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202670,
+        "recommended": True,
+        "summary": "🛡️ 锁仓账户 #2 零重叠互补主力（7/7 全正 · $10k 加压：Sh 1.04 / +325.5% / MDD 17.2%，OTC Sh 2.68 / +33.1%，与 A 组双账户合成 OTC 夏普达 2.67）：并行 SMC 扫流动性 (#202671) + 三兵 Elder 5L/3S (#202672) + 月度首周 IB (#202673)，绝不碰手工单(Magic=0)，内置动态 IAR 与单腿灾害硬止损。",
     },
 }
 
@@ -2118,6 +2127,7 @@ def list_mt5_ea_catalog(request: Request) -> list[dict[str, Any]]:
 
     items.sort(
         key=lambda x: (
+            0 if x["category"] == "实盘核心组合" else 1,
             0 if x["recommended"] else 1,
             x["arena_rank"] if x["arena_rank"] is not None else 999,
             x["title"],

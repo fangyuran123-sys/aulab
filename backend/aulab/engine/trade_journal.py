@@ -134,10 +134,14 @@ def _build_magic_lookup(ea_metadata: dict[str, dict[str, Any]]) -> dict[int, tup
             raw_title = str(meta.get("title") or sid)
             short_title = raw_title.split("(")[0].strip()
             lookup[magic] = (sid, short_title)
-    # Built-in sub-leg Magic numbers for AuLab_HedgingPro3in1_Dynamic_XAU_1h (Base 202660 + 1/2/3)
-    lookup.setdefault(202661, ("builtin_first2h_ib_clv_st", "3合1锁仓·腿1 首2hIB×CLV"))
-    lookup.setdefault(202662, ("builtin_mtf_8h_contango_qstick_st", "3合1锁仓·腿2 8H升水×Qstick"))
-    lookup.setdefault(202663, ("builtin_contango_tr_drift_chand", "3合1锁仓·腿3 1h升水×TR"))
+    # Built-in sub-leg Magic numbers for AuLab_HedgingPro3in1_Dynamic_XAU_1h (A-Team: Base 202660 + 1/2/3)
+    lookup.setdefault(202661, ("builtin_first2h_ib_clv_st", "A组3合1·腿1 首2hIB×CLV"))
+    lookup.setdefault(202662, ("builtin_mtf_8h_contango_qstick_st", "A组3合1·腿2 8H升水×Qstick"))
+    lookup.setdefault(202663, ("builtin_contango_tr_drift_chand", "A组3合1·腿3 1h升水×TR"))
+    # Built-in sub-leg Magic numbers for AuLab_HedgingBTeamS4_Dynamic_XAU_1h (B-Team S4: Base 202670 + 1/2/3)
+    lookup.setdefault(202671, ("builtin_smc_sweep", "B组S4·腿1 SMC扫流动性"))
+    lookup.setdefault(202672, ("builtin_soldiers_elder_power", "B组S4·腿2 三兵Elder"))
+    lookup.setdefault(202673, ("builtin_monthly_open_week_ib", "B组S4·腿3 月度首周IB"))
     return lookup
 
 
