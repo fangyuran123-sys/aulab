@@ -89,11 +89,11 @@ const WORKSPACES: Array<{
   {
     key: 'alpha_hub',
     label: '投研组合',
-    desc: '排行 · 风险平价 · 手册',
+    desc: '排行 · 风险平价 · 图鉴',
     tabs: [
       { id: 'leaderboard', label: '策略排行榜' },
       { id: 'portfolio', label: '组合分析' },
-      { id: 'strategies', label: '策略手册' },
+      { id: 'strategies', label: '策略图鉴' },
     ],
   },
   {
@@ -156,6 +156,7 @@ export function App() {
   });
   const [workbenchPreset, setWorkbenchPreset] = useState<WorkbenchPreset | null>(null);
   const [livePreset, setLivePreset] = useState<LiveChartPreset | null>(null);
+  const [guideStrategyId, setGuideStrategyId] = useState<string | null>(null);
   const [backendState, setBackendState] = useState<string>('connecting...');
   const [tgActive, setTgActive] = useState<boolean>(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemeMode);
@@ -417,6 +418,10 @@ export function App() {
               onApplyToLive={handleApplyToLive}
               onOpenLeaderboard={() => setView('leaderboard')}
               onOpenMacroCalendar={() => setView('macro')}
+              onOpenStrategyGuide={(sid) => {
+                setGuideStrategyId(sid);
+                setView('strategies');
+              }}
             />
           )}
           {view === 'macro' && <MacroCalendarView />}
@@ -440,6 +445,8 @@ export function App() {
               instruments={instruments}
               datasources={datasources}
               strategies={strategies}
+              initialStrategyId={guideStrategyId}
+              onClearInitialStrategy={() => setGuideStrategyId(null)}
               onApplyToWorkbench={handleApplySweepPreset}
               onApplyToLive={handleApplyToLive}
             />

@@ -17,6 +17,7 @@ interface Props {
   onApplyToLive: (preset: LiveChartPreset) => void;
   onOpenLeaderboard?: () => void;
   onOpenMacroCalendar?: () => void;
+  onOpenStrategyGuide?: (strategyId: string) => void;
 }
 
 const STORAGE_PINNED_KEY = 'aulab:monitor_pinned_ids';
@@ -148,6 +149,7 @@ export function MonitorHomeView({
   onApplyToLive,
   onOpenLeaderboard,
   onOpenMacroCalendar,
+  onOpenStrategyGuide,
 }: Props) {
   const xauSources = useMemo(
     () => datasources.filter((d) => d.instrument === 'XAU'),
@@ -911,6 +913,17 @@ export function MonitorHomeView({
                         </span>
                       </footer>
                     </button>
+                    {onOpenStrategyGuide && (
+                      <div className="tile-guide-bar">
+                        <button
+                          type="button"
+                          className="tile-guide-btn"
+                          onClick={() => onOpenStrategyGuide(tile.strategy_id)}
+                        >
+                          查看原理拆解 →
+                        </button>
+                      </div>
+                    )}
                   </article>
                 );
               })}

@@ -1,16 +1,25 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { api } from '../api/client';
 import type {
   DataSourceMapping,
   InstrumentSpec,
+  LeaderboardEntry,
   LiveChartPreset,
   StrategySummary,
 } from '../api/types';
+import {
+  LIVE_TEAM_A_IDS,
+  LIVE_TEAM_B_S4_IDS,
+  resolveStrategyDeepSpec,
+} from '../data/strategyDeepSpecs';
 import type { WorkbenchPreset } from './SweepView';
 
 interface StrategiesGuideViewProps {
   instruments: InstrumentSpec[];
   datasources: DataSourceMapping[];
   strategies: StrategySummary[];
+  initialStrategyId?: string | null;
+  onClearInitialStrategy?: () => void;
   onApplyToWorkbench: (preset: WorkbenchPreset) => void;
   onApplyToLive: (preset: LiveChartPreset) => void;
 }
@@ -23,252 +32,23 @@ interface StrategyGuideMeta {
   benchmark?: string;
 }
 
-interface FeaturedBenchmarkRow {
-  label: string;
-  strategyId: string;
-  timeframe: '15m' | '1h';
-  params: Record<string, number | boolean | string>;
-  ret7y: string;
-  dd7y: string;
-  sharpe7y: string;
-  ret2m: string;
-  multiStart: string;
-  roleTag: string;
-  eaFile?: string;
+interface ArenaStrategyBadge {
+  rank: number;
+  tier: 'S' | 'A' | 'B' | 'C';
+  score: number;
+  sharpe: number;
+  retPct: number;
+  mddPct: number;
+  winRatePct: number;
+  profitFactor: number;
+  payoffRatio: number;
+  totalTrades: number;
+  avgHoldHours: number;
 }
 
-// Verified under 10,000 USD / 0.04 lots / 0 commission + 1.5 bps slippage (XAUUSD 2019-01~2026-06 & 2026-09-22~12-02).
-const FEATURED_BENCHMARKS: FeaturedBenchmarkRow[] = [
-  {
-    label: 'SMC 扫荡 + FVG 融合 (寻优冠军)',
-    strategyId: 'builtin_smc_sweep',
-    timeframe: '1h',
-    params: {
-      sweep_lb: 10,
-      ema_fast: 15,
-      ema_slow: 50,
-      use_fvg: 1,
-      min_gap_atr: 0.25,
-      fvg_max_age: 24,
-      stop_atr: 2.0,
-      be_atr: 0.0,
-      trail_atr: 3.5,
-      atr_period: 14,
-      lots: 1,
-      risk_pct: 0.0,
-    },
-    ret7y: '+129.6%',
-    dd7y: '12.8%',
-    sharpe7y: '0.88',
-    ret2m: '+13.2% (1h)',
-    multiStart: '12/12 (100%)',
-    roleTag: '长短周期全赚 · 实盘主力推荐',
-    eaFile: 'AuLab_SmcSweep_XAU_1h.mq5',
-  },
-  {
-    label: 'SMC 纯流动性扫荡 (低回撤版)',
-    strategyId: 'builtin_smc_sweep',
-    timeframe: '1h',
-    params: {
-      sweep_lb: 15,
-      ema_fast: 30,
-      ema_slow: 100,
-      use_fvg: 0,
-      min_gap_atr: 0.25,
-      fvg_max_age: 24,
-      stop_atr: 2.0,
-      be_atr: 0.0,
-      trail_atr: 5.5,
-      atr_period: 14,
-      lots: 1,
-      risk_pct: 0.0,
-    },
-    ret7y: '+116.0%',
-    dd7y: '12.5%',
-    sharpe7y: '0.83',
-    ret2m: '+20.5% (1h)',
-    multiStart: '12/12 (100%)',
-    roleTag: 'PF 1.96 · 最低回撤稳健型',
-    eaFile: 'AuLab_SmcSweep_XAU_1h.mq5',
-  },
-  {
-    label: 'RSRS + Keltner 双引擎 (0.04+0.04)',
-    strategyId: 'builtin_rsrs_keltner_dual',
-    timeframe: '1h',
-    params: {
-      rsrs_period: 18,
-      rsrs_history: 200,
-      rsrs_threshold: 0.55,
-      rsrs_atr_period: 14,
-      rsrs_atr_stop: 0.0,
-      rsrs_lots: 4,
-      keltner_period: 20,
-      keltner_atr_period: 15,
-      channel_mult: 2.75,
-      stop_mult: 5.5,
-      reentry_bars: 10,
-      keltner_lots: 4,
-    },
-    ret7y: '+206.58%',
-    dd7y: '23.58%',
-    sharpe7y: '1.01',
-    ret2m: '-17.57% (1h)',
-    multiStart: '7.5年总榜 #1',
-    roleTag: '长牛大趋势总收益最高 (需抗阶段回撤)',
-    eaFile: 'AuLab_RSRS_Keltner_Dual_XAU_1h.mq5',
-  },
-  {
-    label: 'Kalman 卡尔曼 + Hurst 状态识别',
-    strategyId: 'builtin_kalman_hurst_regime',
-    timeframe: '1h',
-    params: {
-      hurst_period: 72,
-      process_noise: 0.06,
-      hurst_trend: 0.50,
-      hurst_mr: 0.44,
-      z_trend: 0.6,
-      z_mr: 0.0,
-      atr_period: 14,
-      stop_mult: 4.5,
-      reentry_bars: 10,
-      lots: 1,
-      risk_pct: 0.0,
-    },
-    ret7y: '+119.58%',
-    dd7y: '17.03%',
-    sharpe7y: '0.73',
-    ret2m: '+24.48% (1h)',
-    multiStart: '近2月 1h #1',
-    roleTag: '状态过滤强 · 震荡市少出手',
-    eaFile: 'AuLab_KalmanHurst_XAU_1h.mq5',
-  },
-  {
-    label: 'EMA200 宏观趋势 + 吊灯重入',
-    strategyId: 'builtin_dual_ma_ema200',
-    timeframe: '1h',
-    params: {
-      fast_period: 10,
-      slow_period: 40,
-      ema_filter_period: 200,
-      reentry_lookback: 10,
-      cooldown_bars: 2,
-      atr_period: 14,
-      chandelier_mult: 3.5,
-      breakeven_atr: 1.5,
-      lots: 1,
-    },
-    ret7y: '+91.07%',
-    dd7y: '22.42%',
-    sharpe7y: '0.70',
-    ret2m: '+11.25% (1h)',
-    multiStart: '三榜稳居前6',
-    roleTag: '逻辑简洁 · 近2月 1h 回撤仅 7.07%',
-    eaFile: 'AuLab_DualMa_EMA200_XAU_1h.mq5',
-  },
-  {
-    label: '缠论中枢突破回踩 (三买/三卖)',
-    strategyId: 'builtin_chan_zhongshu',
-    timeframe: '1h',
-    params: {
-      min_bi_bars: 4,
-      break_atr: 0.8,
-      zs_tol_atr: 0.2,
-      stop_atr: 2.0,
-      trail_atr: 5.0,
-      ema_filter: 0,
-      atr_period: 14,
-      lots: 1,
-      risk_pct: 0.0,
-    },
-    ret7y: '+80.42%',
-    dd7y: '19.60%',
-    sharpe7y: '0.53',
-    ret2m: '+17.19% (15m)',
-    multiStart: '三维度全正',
-    roleTag: '无未来函数分型中枢 · 与双引擎互补',
-  },
-  {
-    label: '日内突破 + 宽保本 (BE=2.0/+1.0)',
-    strategyId: 'builtin_intraday_breakout_atr',
-    timeframe: '15m',
-    params: {
-      lookback: 12,
-      max_trades_per_day: 1,
-      close_before_min: 15,
-      atr_period: 14,
-      atr_stop_mult: 2.5,
-      breakeven_atr: 2.0,
-      breakeven_offset: 1.0,
-      trail_atr: 0.0,
-      lots: 1,
-    },
-    ret7y: '+55.71%',
-    dd7y: '24.72%',
-    sharpe7y: '0.44',
-    ret2m: '+28.16% (15m)',
-    multiStart: '近2月 15m #1',
-    roleTag: '高波动日内印钞机 · 隔夜强平不过夜',
-    eaFile: 'AuLab_IntradayBreakout_XAU_15m.mq5',
-  },
-  {
-    label: 'SMC + FVG 五维评分>=55 (15m高夏普)',
-    strategyId: 'builtin_smc_sweep',
-    timeframe: '15m',
-    params: {
-      sweep_lb: 10,
-      ema_fast: 15,
-      ema_slow: 50,
-      use_fvg: 1,
-      min_gap_atr: 0.25,
-      fvg_max_age: 24,
-      min_fvg_score: 55,
-      use_killzone: 0,
-      stop_atr: 2.0,
-      be_atr: 0.0,
-      trail_atr: 3.5,
-      atr_period: 14,
-      lots: 1,
-      risk_pct: 0.0,
-    },
-    ret7y: '+119.5% (1h)',
-    dd7y: '15.1% (1h)',
-    sharpe7y: '0.86 (1h)',
-    ret2m: '+21.67% (15m)',
-    multiStart: '12/12 (100%)',
-    roleTag: '15m 五维评分过滤 · 夏普 2.93',
-    eaFile: 'AuLab_SmcSweep_XAU_1h.mq5',
-  },
-  {
-    label: 'ADX 状态切换 · 纯趋势突破腿 (#9)',
-    strategyId: 'builtin_adx_regime_dual',
-    timeframe: '1h',
-    params: {
-      adx_period: 14,
-      adx_mr_max: 20.0,
-      adx_trend_min: 25.0,
-      di_diff_min: 5.0,
-      ema_period: 50,
-      donchian_period: 30,
-      z_period: 20,
-      z_entry: 2.4,
-      z_exit: 0.3,
-      atr_period: 14,
-      mr_stop_atr: 2.0,
-      mr_trail_atr: 1.5,
-      trend_trail_atr: 5.5,
-      max_hold_bars: 36,
-      mr_lots: 0,
-      trend_lots: 1,
-    },
-    ret7y: '+101.06%',
-    dd7y: '14.85%',
-    sharpe7y: '0.82',
-    ret2m: '-2.30% (1h)',
-    multiStart: '12/12 (100%)',
-    roleTag: '低回撤纯趋势腿 · 12起点全正',
-    eaFile: 'AuLab_AdxRegimeDual_XAU_1h.mq5',
-  },
-];
+const TEAM_A_SET = new Set<string>(LIVE_TEAM_A_IDS);
+const TEAM_B_SET = new Set<string>(LIVE_TEAM_B_S4_IDS);
+const LIVE_6_SET = new Set<string>([...LIVE_TEAM_A_IDS, ...LIVE_TEAM_B_S4_IDS]);
 
 const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
   builtin_coppock_symmetric_trend: {
@@ -836,31 +616,232 @@ const STRATEGY_GUIDES: Record<string, StrategyGuideMeta> = {
   },
 };
 
-const CATEGORIES = ['全部', '趋势跟踪', '日内突破', '均值回归'] as const;
+type GroupFilter =
+  | '全部'
+  | 'A+B 实盘 6 腿'
+  | 'S 级策略'
+  | '趋势跟踪'
+  | '波动率突破'
+  | '时段动量'
+  | '日内突破'
+  | '均值回归';
 
-function eaDownloadUrl(filename: string): string {
-  return `/api/ea/download/${encodeURIComponent(filename)}?mode=netting`;
+type SortKey = 'rank' | 'sharpe' | 'return' | 'mdd';
+
+const GROUP_FILTERS: GroupFilter[] = [
+  '全部',
+  'A+B 实盘 6 腿',
+  'S 级策略',
+  '趋势跟踪',
+  '波动率突破',
+  '时段动量',
+  '日内突破',
+  '均值回归',
+];
+
+function percentileScore(values: number[], target: number): number {
+  if (values.length <= 1) return 100;
+  let less = 0;
+  let equal = 0;
+  for (const v of values) {
+    if (v < target) less += 1;
+    else if (v === target) equal += 1;
+  }
+  return ((less + 0.5 * equal) / values.length) * 100;
+}
+
+function buildArenaBadgeMap(entries: LeaderboardEntry[]): Map<string, ArenaStrategyBadge> {
+  if (!entries.length) return new Map();
+  const sharpes = entries.map((e) => Number(e.metrics.sharpe_ratio ?? 0));
+  const rets = entries.map((e) => Number(e.metrics.total_return_pct ?? 0));
+  const retMdds = entries.map((e) => {
+    const r = Number(e.metrics.total_return_pct ?? 0);
+    const dd = Math.abs(Number(e.metrics.max_drawdown_pct ?? 0));
+    return dd > 0.0001 ? r / dd : r > 0 ? r : 0;
+  });
+  const pfs = entries.map((e) => {
+    const pf = Number(e.metrics.profit_factor ?? 0);
+    return Number.isFinite(pf) ? pf : 0;
+  });
+
+  const bestBySid = new Map<string, { score: number; entry: LeaderboardEntry }>();
+  entries.forEach((entry, idx) => {
+    const comp =
+      0.4 * percentileScore(sharpes, sharpes[idx]) +
+      0.3 * percentileScore(retMdds, retMdds[idx]) +
+      0.2 * percentileScore(rets, rets[idx]) +
+      0.1 * percentileScore(pfs, pfs[idx]);
+    const prev = bestBySid.get(entry.strategy_id);
+    if (!prev || comp > prev.score) {
+      bestBySid.set(entry.strategy_id, { score: comp, entry });
+    }
+  });
+
+  const ordered = Array.from(bestBySid.values()).sort(
+    (a, b) =>
+      b.score - a.score ||
+      Number(b.entry.metrics.sharpe_ratio ?? -99) - Number(a.entry.metrics.sharpe_ratio ?? -99),
+  );
+
+  const map = new Map<string, ArenaStrategyBadge>();
+  ordered.forEach((item, idx) => {
+    const m = item.entry.metrics;
+    const sharpe = Number(m.sharpe_ratio ?? 0);
+    const retPct = Number(m.total_return_pct ?? 0);
+    const mddPct = Math.abs(Number(m.max_drawdown_pct ?? 0));
+    const winRatePct = Number(m.win_rate_pct ?? 0);
+    const pf = Number.isFinite(Number(m.profit_factor)) ? Number(m.profit_factor) : 0;
+    const w = winRatePct / 100;
+    const payoffRatio = w > 0.001 && pf > 0 ? (pf * (1 - w)) / w : 0;
+    const tier: 'S' | 'A' | 'B' | 'C' =
+      retPct <= 0 || sharpe <= 0
+        ? 'C'
+        : item.score >= 78 && sharpe >= 0.6
+          ? 'S'
+          : item.score >= 55 && sharpe >= 0.35
+            ? 'A'
+            : item.score >= 30
+              ? 'B'
+              : 'C';
+
+    map.set(item.entry.strategy_id, {
+      rank: idx + 1,
+      tier,
+      score: Math.round(item.score * 10) / 10,
+      sharpe,
+      retPct,
+      mddPct,
+      winRatePct,
+      profitFactor: pf,
+      payoffRatio,
+      totalTrades: Number(m.total_trades ?? 0),
+      avgHoldHours: Number(m.avg_bars_held ?? 0),
+    });
+  });
+  return map;
+}
+
+function formatHoldDuration(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '--';
+  if (hours < 24) return `${hours.toFixed(1)}h`;
+  return `${(hours / 24).toFixed(1)}天`;
+}
+
+function eaDownloadUrl(filename: string, mode: 'hedging' | 'netting' = 'hedging'): string {
+  return `/api/ea/download/${encodeURIComponent(filename)}?mode=${mode}`;
 }
 
 export function StrategiesGuideView({
   instruments,
   datasources,
   strategies,
+  initialStrategyId,
+  onClearInitialStrategy,
   onApplyToWorkbench,
   onApplyToLive,
 }: StrategiesGuideViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState<(typeof CATEGORIES)[number]>('全部');
+  const [groupFilter, setGroupFilter] = useState<GroupFilter>('全部');
   const [onlyWithEa, setOnlyWithEa] = useState(false);
-  const [allExpanded, setAllExpanded] = useState(false);
-  const listSectionRef = useRef<HTMLElement | null>(null);
-  const captionId = useId();
+  const [sortBy, setSortBy] = useState<SortKey>('rank');
+  const [arenaEntries, setArenaEntries] = useState<LeaderboardEntry[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const modalTitleId = useId();
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getLatestArena()
+      .then((res) => {
+        if (active && res?.entries) setArenaEntries(res.entries);
+      })
+      .catch(() => {
+        // Arena benchmark enrichment is optional; view still renders full specs offline.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const arenaMap = useMemo(() => buildArenaBadgeMap(arenaEntries), [arenaEntries]);
+
+  // Open detail modal when navigated from MonitorHomeView or another page
+  useEffect(() => {
+    if (initialStrategyId && strategies.some((s) => s.id === initialStrategyId)) {
+      setActiveId(initialStrategyId);
+      onClearInitialStrategy?.();
+    }
+  }, [initialStrategyId, strategies, onClearInitialStrategy]);
+
+  // Sync native <dialog> showModal() lifecycle with activeId
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (activeId) {
+      if (!dlg.open) {
+        dlg.showModal();
+      }
+      dlg.scrollTop = 0;
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [activeId]);
+
+  // Safari fallback for declarative closedby="any" (guarded strictly by feature detection)
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const handleClose = () => {
+      dlg.returnValue = '';
+      setActiveId(null);
+    };
+    dlg.addEventListener('close', handleClose);
+
+    if ('closedBy' in HTMLDialogElement.prototype) {
+      return () => {
+        dlg.removeEventListener('close', handleClose);
+      };
+    }
+
+    let pressedOutside = false;
+    const isOutside = (e: PointerEvent) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e)) dlg.close();
+      pressedOutside = false;
+    };
+    dlg.addEventListener('pointerdown', onPointerDown);
+    dlg.addEventListener('pointerup', onPointerUp);
+    return () => {
+      dlg.removeEventListener('close', handleClose);
+      dlg.removeEventListener('pointerdown', onPointerDown);
+      dlg.removeEventListener('pointerup', onPointerUp);
+    };
+  }, []);
 
   const filteredStrategies = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return strategies.filter((s) => {
-      if (categoryFilter !== '全部' && s.category !== categoryFilter) return false;
+    const list = strategies.filter((s) => {
       const guide = STRATEGY_GUIDES[s.id];
+      const badge = arenaMap.get(s.id);
+      const deep = resolveStrategyDeepSpec(s, guide);
+      if (groupFilter === 'A+B 实盘 6 腿' && !LIVE_6_SET.has(s.id)) return false;
+      if (groupFilter === 'S 级策略' && badge?.tier !== 'S') return false;
+      if (
+        groupFilter !== '全部' &&
+        groupFilter !== 'A+B 实盘 6 腿' &&
+        groupFilter !== 'S 级策略' &&
+        s.category !== groupFilter
+      ) {
+        return false;
+      }
       if (onlyWithEa && !guide?.eaFile) return false;
       if (!q) return true;
       const hay = [
@@ -868,6 +849,11 @@ export function StrategiesGuideView({
         s.name,
         s.category,
         s.description,
+        deep.metaphor,
+        deep.family,
+        deep.calc,
+        deep.entry,
+        deep.exit,
         guide?.principle ?? '',
         guide?.bestFor ?? '',
         guide?.eaFile ?? '',
@@ -876,68 +862,103 @@ export function StrategiesGuideView({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [strategies, categoryFilter, onlyWithEa, searchQuery]);
 
-  function buildWorkbenchPreset(
-    strategyId: string,
-    timeframe: WorkbenchPreset['timeframe'],
-    params: Record<string, number | boolean | string>,
-  ): WorkbenchPreset {
-    const xauSpec = instruments.find((i) => i.code === 'XAU');
-    const xauDs =
-      datasources.find((d) => d.instrument === 'XAU' && d.source_timeframe === '1m') ??
-      datasources.find((d) => d.instrument === 'XAU') ??
-      datasources[0];
-    const now = new Date();
-    const end = now.toISOString().slice(0, 10);
-    const start = new Date(now.getTime() - 65 * 86400 * 1000).toISOString().slice(0, 10);
-    return {
-      strategy_id: strategyId,
-      instrument: 'XAU',
-      datasource_id: xauDs?.id ?? 'xau-market-1m',
-      contract_mode: 'single',
-      contract: 'XAUUSD.OTC',
-      roll_adjust: 'backward_additive',
-      timeframe,
-      start_date: start,
-      end_date: end,
-      params,
-      cost: {
-        initial_capital: 10000,
-        margin_mode: 'rate',
-        margin_rate: xauSpec?.default_cost.margin_rate ?? 0.05,
-        fixed_margin: 0,
-        contract_size: strategyId === 'builtin_rsrs_keltner_dual' ? 1 : 4,
-        commission_mode: 'ratio',
-        commission_value: 0,
-        slippage_mode: 'bps',
-        slippage_value: 1.5,
-      },
-    };
+    const liveOrder = new Map<string, number>([
+      ...LIVE_TEAM_A_IDS.map((id, i) => [id, i] as const),
+      ...LIVE_TEAM_B_S4_IDS.map((id, i) => [id, 10 + i] as const),
+    ]);
+
+    return [...list].sort((a, b) => {
+      if (groupFilter === 'A+B 实盘 6 腿') {
+        return (liveOrder.get(a.id) ?? 99) - (liveOrder.get(b.id) ?? 99);
+      }
+      const ba = arenaMap.get(a.id);
+      const bb = arenaMap.get(b.id);
+      if (sortBy === 'sharpe') return (bb?.sharpe ?? -99) - (ba?.sharpe ?? -99);
+      if (sortBy === 'return') return (bb?.retPct ?? -999) - (ba?.retPct ?? -999);
+      if (sortBy === 'mdd') return (ba?.mddPct ?? 999) - (bb?.mddPct ?? 999);
+      return (ba?.rank ?? 999) - (bb?.rank ?? 999);
+    });
+  }, [strategies, arenaMap, groupFilter, onlyWithEa, searchQuery, sortBy]);
+
+  const sTierCount = useMemo(
+    () => strategies.filter((s) => arenaMap.get(s.id)?.tier === 'S').length,
+    [strategies, arenaMap],
+  );
+
+  const buildWorkbenchPreset = useCallback(
+    (
+      strategyId: string,
+      timeframe: WorkbenchPreset['timeframe'],
+      params: Record<string, number | boolean | string>,
+    ): WorkbenchPreset => {
+      const xauSpec = instruments.find((i) => i.code === 'XAU');
+      const xauDs =
+        datasources.find((d) => d.instrument === 'XAU' && d.source_timeframe === '1h') ??
+        datasources.find((d) => d.instrument === 'XAU') ??
+        datasources[0];
+      const now = new Date();
+      const end = now.toISOString().slice(0, 10);
+      const start = new Date(now.getTime() - 365 * 86400 * 1000).toISOString().slice(0, 10);
+      return {
+        strategy_id: strategyId,
+        instrument: 'XAU',
+        datasource_id: xauDs?.id ?? 'xau-dukascopy-bid-1h',
+        contract_mode: 'single',
+        contract: xauDs?.id === 'xau-dukascopy-bid-1h' ? 'XAUUSD' : 'XAUUSD.OTC',
+        roll_adjust: 'backward_additive',
+        timeframe,
+        start_date: start,
+        end_date: end,
+        params,
+        cost: {
+          initial_capital: 10000,
+          margin_mode: 'rate',
+          margin_rate: xauSpec?.default_cost.margin_rate ?? 0.01,
+          fixed_margin: 0,
+          contract_size: 4,
+          commission_mode: 'ratio',
+          commission_value: 0.0002,
+          slippage_mode: 'bps',
+          slippage_value: 3.0,
+        },
+      };
+    },
+    [instruments, datasources],
+  );
+
+  const activeStrategy = useMemo(
+    () => (activeId ? strategies.find((s) => s.id === activeId) ?? null : null),
+    [activeId, strategies],
+  );
+
+  const activeIndex = useMemo(
+    () => (activeId ? filteredStrategies.findIndex((s) => s.id === activeId) : -1),
+    [activeId, filteredStrategies],
+  );
+
+  function stepModal(delta: -1 | 1) {
+    if (filteredStrategies.length === 0) return;
+    const base = activeIndex >= 0 ? activeIndex : 0;
+    const nextIdx = (base + delta + filteredStrategies.length) % filteredStrategies.length;
+    setActiveId(filteredStrategies[nextIdx].id);
   }
 
-  function handleToggleAll() {
-    const next = !allExpanded;
-    setAllExpanded(next);
-    if (listSectionRef.current) {
-      const nodes = listSectionRef.current.querySelectorAll<HTMLDetailsElement>('details.guide-disclosure');
-      nodes.forEach((d) => {
-        d.open = next;
-      });
-    }
+  function makeDefaultParams(s: StrategySummary): Record<string, number | boolean | string> {
+    const out: Record<string, number | boolean | string> = {};
+    s.params.forEach((p) => {
+      out[p.name] = p.default;
+    });
+    return out;
   }
 
-  function syncToggleAllState() {
-    if (!listSectionRef.current) return;
-    const nodes = Array.from(
-      listSectionRef.current.querySelectorAll<HTMLDetailsElement>('details.guide-disclosure'),
-    );
-    if (nodes.length === 0) return;
-    setAllExpanded(nodes.every((d) => d.open));
-  }
+  const activeGuide = activeStrategy ? STRATEGY_GUIDES[activeStrategy.id] : undefined;
+  const activeArena = activeStrategy ? arenaMap.get(activeStrategy.id) : undefined;
+  const activeDeep = activeStrategy ? resolveStrategyDeepSpec(activeStrategy, activeGuide) : null;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Compact Hero & Filter Header */}
       <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div
           style={{
@@ -949,295 +970,184 @@ export function StrategiesGuideView({
           }}
         >
           <div>
-            <h1 style={{ margin: 0, fontSize: 18 }}>策略介绍与实盘选型指南</h1>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <h1 style={{ margin: 0, fontSize: 18 }}>策略图鉴 · 卡片式原理百科</h1>
+              <span className="badge">共 {strategies.length} 套策略</span>
+              {sTierCount > 0 && (
+                <span className="badge" style={{ color: 'var(--gold)', borderColor: 'var(--gold)' }}>
+                  S 级 {sTierCount} 套
+                </span>
+              )}
+              <span className="badge" style={{ color: 'var(--pos)', borderColor: 'var(--pos)' }}>
+                A+B 实盘 6 腿已标注
+              </span>
+            </div>
             <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--muted)' }}>
-              汇集 AuLab 全部 {strategies.length} 个策略的原理拆解、长短周期实测表现与对应 MT5 EA，点击按钮可直接带参数跳转到回测或实时盯盘。
+              点击任意策略卡片即可打开完整拆解弹窗：看清「指标怎么算 → 何时开仓 → 何时平仓（移动止盈/止损）→ 仓位风控 → 赚钱逻辑与全部参数」。
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <span className="badge">统一口径: $10,000 本金 · 0.04 手</span>
-            <span className="badge">0 手续费 + 1.5 bps 滑点</span>
-          </div>
-        </div>
-
-        <div
-          tabIndex={0}
-          role="region"
-          aria-labelledby={captionId}
-          className="table-wrapper guide-table-wrapper"
-        >
-          <table>
-            <caption
-              id={captionId}
-              style={{
-                textAlign: 'left',
-                padding: '8px 10px',
-                fontSize: 12,
-                fontWeight: 600,
-                color: 'var(--muted)',
-                background: 'var(--surface-alt)',
-                borderBottom: '1px solid var(--border)',
-              }}
-            >
-              实盘重点策略 7.5 年长周期（2019–2026 Dukascopy 1h）与近 2 月实盘对照表
-            </caption>
-            <thead>
-              <tr>
-                <th>策略 / 版本</th>
-                <th>周期</th>
-                <th>7.5年收益</th>
-                <th>7.5年回撤</th>
-                <th>7.5年夏普</th>
-                <th>近2月实测</th>
-                <th>多起点 / 排位</th>
-                <th>对应 MT5 EA</th>
-                <th>适用与操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {FEATURED_BENCHMARKS.map((row) => (
-                <tr key={row.label}>
-                  <th>{row.label}</th>
-                  <td>
-                    <span className="badge">{row.timeframe}</span>
-                  </td>
-                  <td className={row.ret7y.startsWith('+') ? 'pos' : 'neg'} style={{ fontWeight: 600 }}>
-                    {row.ret7y}
-                  </td>
-                  <td>{row.dd7y}</td>
-                  <td>{row.sharpe7y}</td>
-                  <td className={row.ret2m.startsWith('+') ? 'pos' : 'neg'}>{row.ret2m}</td>
-                  <td>{row.multiStart}</td>
-                  <td style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
-                    {row.eaFile ? (
-                      <a
-                        href={eaDownloadUrl(row.eaFile)}
-                        download={row.eaFile}
-                        className="btn"
-                        style={{ padding: '3px 8px', fontSize: 12, textDecoration: 'none' }}
-                        title={`下载 ${row.eaFile}`}
-                      >
-                        下载 {row.eaFile}
-                      </a>
-                    ) : (
-                      '仅平台回测'
-                    )}
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 12, color: 'var(--muted)' }}>{row.roleTag}</span>
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{ padding: '3px 8px', fontSize: 12 }}
-                        onClick={() =>
-                          onApplyToWorkbench(
-                            buildWorkbenchPreset(row.strategyId, row.timeframe, row.params),
-                          )
-                        }
-                      >
-                        去回测
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        style={{ padding: '3px 8px', fontSize: 12 }}
-                        onClick={() =>
-                          onApplyToLive({
-                            strategy_id: row.strategyId,
-                            timeframe: row.timeframe,
-                            params: row.params,
-                          })
-                        }
-                      >
-                        看盘
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section
-        className="card"
-        ref={listSectionRef}
-        style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 10,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <h2 style={{ margin: 0, fontSize: 16 }}>全量策略百科 ({filteredStrategies.length})</h2>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} role="group" aria-label="策略分类筛选">
-              {CATEGORIES.map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  className={categoryFilter === cat ? 'btn btn-primary' : 'btn'}
-                  style={{ padding: '4px 10px', fontSize: 12 }}
-                  aria-pressed={categoryFilter === cat}
-                  onClick={() => setCategoryFilter(cat)}
-                >
-                  {cat}
-                </button>
-              ))}
-              <button
-                type="button"
-                className={onlyWithEa ? 'btn btn-primary' : 'btn'}
-                style={{ padding: '4px 10px', fontSize: 12 }}
-                aria-pressed={onlyWithEa}
-                onClick={() => setOnlyWithEa((v) => !v)}
-              >
-                仅看有 MT5 EA
-              </button>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <input
               type="search"
-              placeholder="搜索策略名 / 原理 / EA文件名..."
+              placeholder="搜策略名 / 指标 / 比喻 / EA..."
               aria-label="搜索策略"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              style={{ width: 240 }}
+              style={{ width: 220 }}
             />
-            <button
-              type="button"
-              className="btn"
-              aria-expanded={allExpanded}
-              onClick={handleToggleAll}
+            <select
+              aria-label="排序方式"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortKey)}
+              style={{ width: 'auto', minWidth: 132 }}
             >
-              {allExpanded ? '全部收起' : '展开全部参数与细节'}
-            </button>
+              <option value="rank">按综合评级排序</option>
+              <option value="sharpe">按夏普最高</option>
+              <option value="return">按累计收益</option>
+              <option value="mdd">按回撤最小</option>
+            </select>
           </div>
         </div>
 
-        <div className="guide-cards-grid">
-          {filteredStrategies.map((s) => {
-            const guide = STRATEGY_GUIDES[s.id];
-            const defaultParams: Record<string, number | boolean | string> = {};
-            s.params.forEach((p) => {
-              defaultParams[p.name] = p.default;
-            });
-            const tf = (['1m', '5m', '15m', '1h', '1d'].includes(s.default_timeframe)
-              ? s.default_timeframe
-              : '1h') as WorkbenchPreset['timeframe'];
-            const liveTf = (['1m', '5m', '15m', '30m', '1h'].includes(s.default_timeframe)
-              ? s.default_timeframe
-              : '1h') as LiveChartPreset['timeframe'];
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} role="group" aria-label="策略分组筛选">
+            {GROUP_FILTERS.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                className={groupFilter === cat ? 'btn btn-primary' : 'btn'}
+                style={{ padding: '4px 11px', fontSize: 12 }}
+                aria-pressed={groupFilter === cat}
+                onClick={() => setGroupFilter(cat)}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 12,
+              cursor: 'pointer',
+              flexDirection: 'row',
+              color: 'var(--muted)',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={onlyWithEa}
+              onChange={(e) => setOnlyWithEa(e.target.checked)}
+              style={{ width: 'auto' }}
+            />
+            <span>仅看含 MT5 EA</span>
+          </label>
+        </div>
+      </section>
 
-            return (
-              <article key={s.id} className="guide-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>{s.name}</h3>
-                    <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>{s.id}</div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                    <span className="badge">{s.category}</span>
-                    <span className="badge">{s.default_timeframe}</span>
-                    {guide?.eaFile && (
-                      <span
-                        className="badge"
-                        style={{ color: 'var(--pos)', borderColor: 'var(--pos)' }}
-                        title={guide.eaFile}
-                      >
-                        含 MT5 EA
-                      </span>
-                    )}
-                  </div>
+      {/* Clickable Strategy Atlas Card Grid */}
+      <section className="strategy-atlas-grid" aria-label={`策略卡片列表，共 ${filteredStrategies.length} 套`}>
+        {filteredStrategies.map((s) => {
+          const guide = STRATEGY_GUIDES[s.id];
+          const arena = arenaMap.get(s.id);
+          const deep = resolveStrategyDeepSpec(s, guide);
+          const defaultParams = makeDefaultParams(s);
+          const tf = (['1m', '5m', '15m', '1h', '1d'].includes(s.default_timeframe)
+            ? s.default_timeframe
+            : '1h') as WorkbenchPreset['timeframe'];
+          const liveTf = (['1m', '5m', '15m', '30m', '1h'].includes(s.default_timeframe)
+            ? s.default_timeframe
+            : '1h') as LiveChartPreset['timeframe'];
+          const isTeamA = TEAM_A_SET.has(s.id);
+          const isTeamB = TEAM_B_SET.has(s.id);
+
+          return (
+            <article key={s.id} className="strategy-atlas-card">
+              <header className="strategy-atlas-head">
+                <div className="strategy-atlas-badges">
+                  {arena && (
+                    <span className={`lb-tier lb-tier-${arena.tier}`}>
+                      {arena.tier} 级 #{arena.rank}
+                    </span>
+                  )}
+                  {isTeamA && (
+                    <span className="strategy-live-pill is-team-a">
+                      实盘 A 组 {deep.liveMagic ? `#${deep.liveMagic}` : ''}
+                    </span>
+                  )}
+                  {isTeamB && (
+                    <span className="strategy-live-pill is-team-b">
+                      实盘 B 组 S4 {deep.liveMagic ? `#${deep.liveMagic}` : ''}
+                    </span>
+                  )}
+                  <span className="badge">{deep.family}</span>
+                  <span className="badge">{s.default_timeframe}</span>
+                  {guide?.eaFile && (
+                    <span className="badge" style={{ color: 'var(--pos)', borderColor: 'var(--pos)' }}>
+                      含 EA
+                    </span>
+                  )}
                 </div>
-
-                <p style={{ margin: '8px 0 0', fontSize: 13 }}>{guide?.principle ?? s.description}</p>
-
-                {guide?.benchmark && (
-                  <div
-                    style={{
-                      marginTop: 8,
-                      padding: '6px 8px',
-                      borderRadius: 6,
-                      background: 'var(--surface-alt)',
-                      fontSize: 12,
-                      fontWeight: 600,
-                    }}
+                <h2 className="strategy-atlas-title">
+                  <button
+                    type="button"
+                    className="strategy-card-trigger"
+                    onClick={() => setActiveId(s.id)}
                   >
-                    实测基准：{guide.benchmark}
+                    {s.name}
+                  </button>
+                </h2>
+                <p className="strategy-atlas-metaphor">“{deep.metaphor}”</p>
+              </header>
+
+              <div className="strategy-atlas-body">
+                {arena ? (
+                  <div className="strategy-atlas-metrics">
+                    <div>
+                      <span>夏普</span>
+                      <strong className={arena.sharpe >= 1 ? 'pos' : ''}>{arena.sharpe.toFixed(2)}</strong>
+                    </div>
+                    <div>
+                      <span>6.5年收益</span>
+                      <strong className={arena.retPct >= 0 ? 'pos' : 'neg'}>
+                        {arena.retPct >= 0 ? '+' : ''}
+                        {arena.retPct.toFixed(1)}%
+                      </strong>
+                    </div>
+                    <div>
+                      <span>最大回撤</span>
+                      <strong className="neg">{arena.mddPct.toFixed(1)}%</strong>
+                    </div>
+                    <div>
+                      <span>胜率 / 赔率</span>
+                      <strong>
+                        {arena.winRatePct.toFixed(0)}% · {arena.payoffRatio > 0 ? `${arena.payoffRatio.toFixed(1)}R` : '--'}
+                      </strong>
+                    </div>
                   </div>
+                ) : (
+                  <div className="strategy-atlas-rhythm">{deep.holdRhythm}</div>
                 )}
 
-                <details className="guide-disclosure" onToggle={syncToggleAllState}>
-                  <summary>查看适用行情、注意事项与默认参数 ({s.params.length})</summary>
-                  <div className="guide-disclosure-body">
-                    {guide && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10, fontSize: 12 }}>
-                        <div>
-                          <strong>适用行情：</strong>
-                          {guide.bestFor}
-                        </div>
-                        <div style={{ color: 'var(--muted)' }}>
-                          <strong>风险提示：</strong>
-                          {guide.caution}
-                        </div>
-                        {guide.eaFile && (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                            <span>
-                              <strong>对应 EA 文件：</strong>
-                              <code>ea/mt5/{guide.eaFile}</code>
-                            </span>
-                            <a
-                              href={eaDownloadUrl(guide.eaFile)}
-                              download={guide.eaFile}
-                              className="btn"
-                              style={{ padding: '2px 8px', fontSize: 11, textDecoration: 'none' }}
-                            >
-                              下载 .mq5
-                            </a>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                <p className="strategy-atlas-excerpt">{guide?.principle ?? s.description}</p>
+              </div>
 
-                    {s.params.length > 0 && (
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(175px, 1fr))', gap: 6 }}>
-                        {s.params.map((p) => (
-                          <div key={p.name} className="guide-param-chip">
-                            <span style={{ color: 'var(--muted)', fontSize: 11 }}>{p.label}</span>
-                            <span style={{ fontWeight: 600, fontSize: 12 }}>
-                              {String(p.default)}
-                              <span style={{ color: 'var(--muted)', fontWeight: 400, marginLeft: 4 }}>
-                                ({p.name})
-                              </span>
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </details>
-
-                <div style={{ display: 'flex', gap: 8, marginTop: 'auto', paddingTop: 8, flexWrap: 'wrap' }}>
+              <footer className="strategy-atlas-foot">
+                <span className="strategy-atlas-more">点击卡片查看 4 步运行拆解 →</span>
+                <div className="strategy-atlas-actions">
                   <button
                     type="button"
                     className="btn"
-                    style={{ flex: 1 }}
+                    style={{ padding: '4px 9px', fontSize: 11.5 }}
                     onClick={() => onApplyToWorkbench(buildWorkbenchPreset(s.id, tf, defaultParams))}
                   >
-                    载入工作台回测
+                    回测
                   </button>
                   <button
                     type="button"
                     className="btn btn-primary"
-                    style={{ flex: 1 }}
+                    style={{ padding: '4px 9px', fontSize: 11.5 }}
                     onClick={() =>
                       onApplyToLive({
                         strategy_id: s.id,
@@ -1246,25 +1156,269 @@ export function StrategiesGuideView({
                       })
                     }
                   >
-                    打开实时看盘
+                    看盘
                   </button>
                   {guide?.eaFile && (
                     <a
-                      href={eaDownloadUrl(guide.eaFile)}
+                      href={eaDownloadUrl(guide.eaFile, 'hedging')}
                       download={guide.eaFile}
                       className="btn"
-                      style={{ textDecoration: 'none', color: 'var(--pos)', borderColor: 'var(--pos)' }}
-                      title={`下载 MT5 EA: ${guide.eaFile}`}
+                      style={{ padding: '4px 9px', fontSize: 11.5, textDecoration: 'none' }}
+                      title={`下载锁仓版 ${guide.eaFile}`}
                     >
-                      下载 EA
+                      EA
                     </a>
                   )}
                 </div>
-              </article>
-            );
-          })}
-        </div>
+              </footer>
+            </article>
+          );
+        })}
       </section>
+
+      {filteredStrategies.length === 0 && (
+        <section className="card" style={{ textAlign: 'center', padding: 32, color: 'var(--muted)' }}>
+          当前筛选条件下没有匹配的策略，清空搜索词或切换分组再试试。
+        </section>
+      )}
+
+      {/* Native <dialog> Strategy Deep-Dive Modal */}
+      <dialog
+        ref={dialogRef}
+        className="strategy-detail-dialog"
+        aria-labelledby={modalTitleId}
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        {activeStrategy && activeDeep && (
+          <div className="strategy-modal-shell">
+            <header className="strategy-modal-header">
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                  {activeArena && (
+                    <span className={`lb-tier lb-tier-${activeArena.tier}`}>
+                      {activeArena.tier} 级 · 综合榜 #{activeArena.rank}
+                    </span>
+                  )}
+                  {TEAM_A_SET.has(activeStrategy.id) && (
+                    <span className="strategy-live-pill is-team-a">
+                      实盘 A 组主力 {activeDeep.liveMagic ? `· 锁仓 Magic #${activeDeep.liveMagic}` : ''}
+                    </span>
+                  )}
+                  {TEAM_B_SET.has(activeStrategy.id) && (
+                    <span className="strategy-live-pill is-team-b">
+                      实盘 B 组 S4 互补 {activeDeep.liveMagic ? `· 锁仓 Magic #${activeDeep.liveMagic}` : ''}
+                    </span>
+                  )}
+                  <span className="badge">{activeDeep.family}</span>
+                  <span className="badge">{activeStrategy.category}</span>
+                  <span className="badge">默认周期 {activeStrategy.default_timeframe}</span>
+                </div>
+                <h1 id={modalTitleId} style={{ margin: 0, fontSize: 20, lineHeight: 1.3 }}>
+                  {activeStrategy.name}
+                </h1>
+                <div className="strategy-modal-metaphor">「{activeDeep.metaphor}」</div>
+                <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 4, fontFamily: 'ui-monospace, monospace' }}>
+                  {activeStrategy.id} · {activeDeep.holdRhythm}
+                </div>
+              </div>
+              <form method="dialog">
+                <button
+                  type="submit"
+                  className="btn strategy-modal-close"
+                  aria-label="关闭策略详情"
+                  autoFocus
+                >
+                  ✕ 关闭
+                </button>
+              </form>
+            </header>
+
+            <div className="strategy-modal-body">
+              {/* 6-KPI Arena Strip */}
+              {activeArena && (
+                <div className="strategy-modal-kpis">
+                  <div className="strategy-kpi-box">
+                    <span>夏普比率</span>
+                    <strong className={activeArena.sharpe >= 1 ? 'pos' : ''}>
+                      {activeArena.sharpe.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div className="strategy-kpi-box">
+                    <span>6.5年累计收益</span>
+                    <strong className={activeArena.retPct >= 0 ? 'pos' : 'neg'}>
+                      {activeArena.retPct >= 0 ? '+' : ''}
+                      {activeArena.retPct.toFixed(1)}%
+                    </strong>
+                  </div>
+                  <div className="strategy-kpi-box">
+                    <span>最大回撤</span>
+                    <strong className="neg">{activeArena.mddPct.toFixed(1)}%</strong>
+                  </div>
+                  <div className="strategy-kpi-box">
+                    <span>胜率</span>
+                    <strong>{activeArena.winRatePct.toFixed(1)}%</strong>
+                  </div>
+                  <div className="strategy-kpi-box">
+                    <span>平均盈亏比</span>
+                    <strong>
+                      {activeArena.payoffRatio > 0 ? `${activeArena.payoffRatio.toFixed(2)} : 1` : '--'}
+                    </strong>
+                  </div>
+                  <div className="strategy-kpi-box">
+                    <span>均持仓 / 总笔数</span>
+                    <strong>
+                      {formatHoldDuration(activeArena.avgHoldHours)} · {activeArena.totalTrades} 笔
+                    </strong>
+                  </div>
+                </div>
+              )}
+
+              {/* 4-Step Visual Engine Breakdown */}
+              <section>
+                <h2 className="strategy-modal-sec-title">策略运行 4 步拆解（每根 K 线收盘如何决策）</h2>
+                <div className="strategy-steps-grid">
+                  <div className="strategy-step-card step-calc">
+                    <div className="strategy-step-badge">1 · 行情进来算什么</div>
+                    <p>{activeDeep.calc}</p>
+                  </div>
+                  <div className="strategy-step-card step-entry">
+                    <div className="strategy-step-badge">2 · 什么时候开仓</div>
+                    <p>{activeDeep.entry}</p>
+                  </div>
+                  <div className="strategy-step-card step-exit">
+                    <div className="strategy-step-badge">3 · 什么时候平仓（移动止盈 / 止损）</div>
+                    <p>{activeDeep.exit}</p>
+                  </div>
+                  <div className="strategy-step-card step-sizing">
+                    <div className="strategy-step-badge">4 · 仓位与风控怎么管</div>
+                    <p>{activeDeep.sizing}</p>
+                  </div>
+                </div>
+              </section>
+
+              {/* Why it works + Market fit & Caution */}
+              <section className="strategy-modal-insights">
+                <div className="strategy-insight-box is-edge">
+                  <h3>为什么能赚钱（盈利来源）</h3>
+                  <p>{activeDeep.edge}</p>
+                  {activeGuide?.benchmark && (
+                    <div className="strategy-benchmark-note">实测亮点：{activeGuide.benchmark}</div>
+                  )}
+                </div>
+                <div className="strategy-insight-box is-risk">
+                  <h3>适用行情与实盘注意事项</h3>
+                  <p>
+                    <strong>最适合：</strong>
+                    {activeGuide?.bestFor ?? '顺势波段及规则匹配的市场状态。'}
+                  </p>
+                  <p style={{ marginTop: 8, color: 'var(--muted)' }}>
+                    <strong>风险提示：</strong>
+                    {activeGuide?.caution ?? '遵循收盘确认与风控仓位纪律，避开重大宏观数据前盲目追单。'}
+                  </p>
+                </div>
+              </section>
+
+              {/* Full Parameter Specs */}
+              {activeStrategy.params.length > 0 && (
+                <section>
+                  <h2 className="strategy-modal-sec-title">
+                    默认参数配置（共 {activeStrategy.params.length} 项，可在工作台自由调参）
+                  </h2>
+                  <div className="strategy-modal-params">
+                    {activeStrategy.params.map((p) => (
+                      <div key={p.name} className="guide-param-chip">
+                        <span style={{ color: 'var(--muted)', fontSize: 11 }}>{p.label}</span>
+                        <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                          {String(p.default)}
+                          <span style={{ color: 'var(--muted)', fontWeight: 400, marginLeft: 5, fontSize: 11 }}>
+                            {p.name}
+                            {p.min != null && p.max != null ? ` [${p.min}..${p.max}]` : ''}
+                          </span>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+
+            <footer className="strategy-modal-footer">
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={filteredStrategies.length <= 1}
+                  onClick={() => stepModal(-1)}
+                >
+                  ← 上一个
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={filteredStrategies.length <= 1}
+                  onClick={() => stepModal(1)}
+                >
+                  下一个 →
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    const s = activeStrategy;
+                    const tf = (['1m', '5m', '15m', '1h', '1d'].includes(s.default_timeframe)
+                      ? s.default_timeframe
+                      : '1h') as WorkbenchPreset['timeframe'];
+                    dialogRef.current?.close();
+                    onApplyToWorkbench(buildWorkbenchPreset(s.id, tf, makeDefaultParams(s)));
+                  }}
+                >
+                  载入工作台回测
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    const s = activeStrategy;
+                    const liveTf = (['1m', '5m', '15m', '30m', '1h'].includes(s.default_timeframe)
+                      ? s.default_timeframe
+                      : '1h') as LiveChartPreset['timeframe'];
+                    dialogRef.current?.close();
+                    onApplyToLive({
+                      strategy_id: s.id,
+                      timeframe: liveTf,
+                      params: makeDefaultParams(s),
+                    });
+                  }}
+                >
+                  打开实时看盘
+                </button>
+                {activeGuide?.eaFile && (
+                  <>
+                    <a
+                      href={eaDownloadUrl(activeGuide.eaFile, 'hedging')}
+                      download={activeGuide.eaFile}
+                      className="btn"
+                      style={{ textDecoration: 'none', color: 'var(--pos)', borderColor: 'var(--pos)' }}
+                    >
+                      下载锁仓 EA
+                    </a>
+                    <a
+                      href={eaDownloadUrl(activeGuide.eaFile, 'netting')}
+                      download={activeGuide.eaFile}
+                      className="btn"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      下载净持仓 EA
+                    </a>
+                  </>
+                )}
+              </div>
+            </footer>
+          </div>
+        )}
+      </dialog>
     </div>
   );
 }
