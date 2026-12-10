@@ -119,6 +119,7 @@ const VALID_VIEWS = new Set<ActiveView>(
 const STORAGE_VIEW_KEY = 'aulab:active_view';
 const STORAGE_RUN_KEY = 'aulab:selected_run_id';
 const STORAGE_THEME_KEY = 'aulab:theme_mode';
+const STARTUP_TIMEOUT_MS = 10_000;
 
 function loadThemeMode(): ThemeMode {
   try {
@@ -158,13 +159,15 @@ export function App() {
   const [livePreset, setLivePreset] = useState<LiveChartPreset | null>(null);
   const [guideStrategyId, setGuideStrategyId] = useState<string | null>(null);
   const [backendState, setBackendState] = useState<string>('connecting...');
-  const [tgActive, setTgActive] = useState<boolean>(false);
+  const [tgActive, setTgActive] = useState<boolean | null>(null);
+  const [startupErrors, setStartupErrors] = useState<Record<string, string>>({});
   const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemeMode);
   const [osDark, setOsDark] = useState<boolean>(
     () => window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
   const isDark = themeMode === 'auto' ? osDark : themeMode === 'dark';
 
+  const refreshedResources = useRef(new Set<string>());
   const prevViewRef = useRef<ActiveView>(view);
   const lastViewByWsRef = useRef<Record<WorkspaceKey, ActiveView>>({
     live_ops: 'monitor',
@@ -230,31 +233,51 @@ export function App() {
 
   async function loadStrategies() {
     setStrategies(await api.listStrategies());
+    markResourceRefreshed('策略目录');
   }
 
   async function loadDatasources() {
     setDatasources(await api.listDatasources());
+    markResourceRefreshed('数据源');
+  }
+
+  function markResourceRefreshed(resource: string) {
+    refreshedResources.current.add(resource);
+    setStartupErrors((previous) => {
+      if (!Object.hasOwn(previous, resource)) return previous;
+      const next = { ...previous };
+      delete next[resource];
+      return next;
+    });
   }
 
   useEffect(() => {
-    void (async () => {
-      try {
-        const [h, inst, ds, strats, tg] = await Promise.all([
-          api.health(),
-          api.listInstruments(),
-          api.listDatasources(),
-          api.listStrategies(),
-          api.getTelegramConfig().catch(() => null),
-        ]);
-        setBackendState(h.state_backend);
-        setInstruments(inst);
-        setDatasources(ds);
-        setStrategies(strats);
-        if (tg) setTgActive(tg.enabled);
-      } catch (err) {
-        setBackendState(`error: ${String(err)}`);
-      }
-    })();
+    const controller = new AbortController();
+    const deadline = AbortSignal.timeout(STARTUP_TIMEOUT_MS);
+    const signal = AbortSignal.any([controller.signal, deadline]);
+
+    function load<T>(resource: string, request: Promise<T>, onSuccess: (value: T) => void) {
+      const isStale = () => controller.signal.aborted || refreshedResources.current.has(resource);
+      return request.then(
+        (value) => {
+          if (!isStale()) onSuccess(value);
+        },
+        (error: unknown) => {
+          if (isStale()) return;
+          const message = deadline.aborted ? '请求超时' : '加载失败';
+          setStartupErrors((previous) => ({ ...previous, [resource]: message }));
+          if (resource === '后端状态') setBackendState(`error: ${String(error)}`);
+        },
+      );
+    }
+
+    void load('后端状态', api.health(signal), (health) => setBackendState(health.state_backend));
+    void load('交易标的', api.listInstruments(signal), setInstruments);
+    void load('数据源', api.listDatasources(signal), setDatasources);
+    void load('策略目录', api.listStrategies(signal), setStrategies);
+    void load('Telegram 配置', api.getTelegramConfig(signal), (config) => setTgActive(config.enabled));
+
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -264,7 +287,10 @@ export function App() {
     if (prev === 'telegram' && view !== 'telegram') {
       void api
         .getTelegramConfig()
-        .then((tg) => setTgActive(tg.enabled))
+        .then((tg) => {
+          setTgActive(tg.enabled);
+          markResourceRefreshed('Telegram 配置');
+        })
         .catch(() => null);
     }
   }, [view]);
@@ -361,22 +387,24 @@ export function App() {
               type="button"
               className={`meta-pill ${tgActive ? 'is-live' : ''}`}
               onClick={() => setView('telegram')}
-              title={tgActive ? 'Telegram 后台推送运行中，点击配置' : 'Telegram 推送未开启，点击配置'}
+              title={tgActive === null ? 'Telegram 推送状态未知，点击配置' : tgActive ? 'Telegram 后台推送运行中，点击配置' : 'Telegram 推送未开启，点击配置'}
             >
               <span
                 className="status-dot"
                 style={{ background: tgActive ? 'var(--pos)' : 'var(--muted)' }}
               />
-              TG {tgActive ? '运行中' : '暂停'}
+              TG {tgActive === null ? '未知' : tgActive ? '运行中' : '暂停'}
             </button>
             <span className="meta-pill mono" title={`后端状态：${backendState}`}>
               <span
                 className="status-dot"
                 style={{
-                  background: backendState.startsWith('error') ? 'var(--neg)' : 'var(--pos)',
+                  background: backendState.startsWith('error')
+                    ? 'var(--neg)'
+                    : backendState === 'connecting...' ? 'var(--muted)' : 'var(--pos)',
                 }}
               />
-              {backendState.startsWith('error') ? '离线' : '在线'}
+              {backendState.startsWith('error') ? '离线' : backendState === 'connecting...' ? '连接中' : '在线'}
             </span>
             <button
               type="button"
@@ -410,6 +438,13 @@ export function App() {
       </header>
 
       <main className="main-area">
+        <div role="status">
+          {Object.keys(startupErrors).length > 0 && (
+            <div className="error-banner startup-error-banner">
+              {Object.entries(startupErrors).map(([resource, message]) => `${resource}${message}`).join('、')}。
+            </div>
+          )}
+        </div>
         <Suspense fallback={<div className="card">正在加载视图…</div>}>
           {view === 'monitor' && (
             <MonitorHomeView

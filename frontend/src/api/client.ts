@@ -63,10 +63,13 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => apiFetch<{ status: string; state_backend: string }>('/api/health'),
-  listInstruments: () => apiFetch<InstrumentSpec[]>('/api/instruments'),
+  health: (signal?: AbortSignal) =>
+    apiFetch<{ status: string; state_backend: string }>('/api/health', { signal }),
+  listInstruments: (signal?: AbortSignal) =>
+    apiFetch<InstrumentSpec[]>('/api/instruments', { signal }),
 
-  listDatasources: () => apiFetch<DataSourceMapping[]>('/api/datasources'),
+  listDatasources: (signal?: AbortSignal) =>
+    apiFetch<DataSourceMapping[]>('/api/datasources', { signal }),
   createDatasource: (payload: DataSourceMapping) =>
     apiFetch<DataSourceMapping>('/api/datasources', {
       method: 'POST',
@@ -82,7 +85,8 @@ export const api = {
   previewDatasource: (id: string) =>
     apiFetch<DataSourcePreview>(`/api/datasources/${id}/preview`, { method: 'POST' }),
 
-  listStrategies: () => apiFetch<StrategySummary[]>('/api/strategies'),
+  listStrategies: (signal?: AbortSignal) =>
+    apiFetch<StrategySummary[]>('/api/strategies', { signal }),
   validateStrategy: (code: string) =>
     apiFetch<{ valid: boolean; error?: string }>('/api/strategies/validate', {
       method: 'POST',
@@ -155,7 +159,8 @@ export const api = {
       signal,
     }),
 
-  getTelegramConfig: () => apiFetch<TelegramConfigView>('/api/telegram'),
+  getTelegramConfig: (signal?: AbortSignal) =>
+    apiFetch<TelegramConfigView>('/api/telegram', { signal }),
   updateTelegramConfig: (payload: TelegramConfigUpdatePayload) =>
     apiFetch<TelegramConfigView>('/api/telegram', {
       method: 'PUT',

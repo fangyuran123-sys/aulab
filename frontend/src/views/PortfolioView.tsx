@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as echarts from 'echarts';
+import { echarts, type LineSeriesOption } from '../lib/echarts';
 import { api } from '../api/client';
 import type {
   BacktestRunSummary,
@@ -472,7 +472,7 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
     const gridColor = isDark ? '#2d3643' : '#e5e9f0';
 
     const times = analysis.curve.map((pt) => pt.timestamp.slice(0, 16).replace('T', ' '));
-    const portSeries: echarts.SeriesOption = {
+    const portSeries: LineSeriesOption = {
       name: '组合净值收益率 (%)',
       type: 'line',
       data: analysis.curve.map((pt) => Number(pt.portfolio_return_pct.toFixed(2))),
@@ -483,7 +483,7 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
       z: 10,
     };
 
-    const legSeries: echarts.SeriesOption[] = analysis.legs.map((leg, i) => ({
+    const legSeries: LineSeriesOption[] = analysis.legs.map((leg, i) => ({
       name: leg.label,
       type: 'line',
       data: analysis.curve.map((pt) => Number((pt.leg_returns_pct[leg.label] ?? 0).toFixed(2))),
@@ -493,7 +493,7 @@ export function PortfolioView({ instruments, datasources, strategies, isDark }: 
       itemStyle: { color: LEG_COLORS[i % LEG_COLORS.length] },
     }));
 
-    const ddSeries: echarts.SeriesOption = {
+    const ddSeries: LineSeriesOption = {
       name: '组合回撤 (%)',
       type: 'line',
       xAxisIndex: 1,

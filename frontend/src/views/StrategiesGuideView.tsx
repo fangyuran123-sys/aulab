@@ -11,6 +11,7 @@ import {
   LIVE_TEAM_A_IDS,
   LIVE_TEAM_B_S4_IDS,
   resolveStrategyDeepSpec,
+  STRATEGY_DEEP_SPECS,
 } from '../data/strategyDeepSpecs';
 import type { WorkbenchPreset } from './SweepView';
 
@@ -1082,6 +1083,9 @@ export function StrategiesGuideView({
                     </span>
                   )}
                   <span className="badge">{deep.family}</span>
+                  {!Object.hasOwn(STRATEGY_DEEP_SPECS, s.id) && (
+                    <span className="badge">基础模板说明</span>
+                  )}
                   <span className="badge">{s.default_timeframe}</span>
                   {guide?.eaFile && (
                     <span className="badge" style={{ color: 'var(--pos)', borderColor: 'var(--pos)' }}>
@@ -1210,6 +1214,9 @@ export function StrategiesGuideView({
                     </span>
                   )}
                   <span className="badge">{activeDeep.family}</span>
+                  {!Object.hasOwn(STRATEGY_DEEP_SPECS, activeStrategy.id) && (
+                    <span className="badge">基础模板说明</span>
+                  )}
                   <span className="badge">{activeStrategy.category}</span>
                   <span className="badge">默认周期 {activeStrategy.default_timeframe}</span>
                 </div>
