@@ -3,9 +3,11 @@
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
+from codecs import BOM_UTF8
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -608,6 +610,115 @@ def test_all_shipped_mt5_eas_have_no_undefined_position_helper() -> None:
         src = path.read_text(encoding="utf-8", errors="replace")
         if "IsOwnPosition(" in src:
             assert "bool IsOwnPosition(" in src, f"{path.name} calls undefined IsOwnPosition()"
+
+
+@pytest.mark.parametrize(
+    ("portfolio", "margin_mode"),
+    [
+        ("HedgingPro3in1", "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING"),
+        ("HedgingBTeamS4", "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING"),
+        ("NettingPro3in1", "ACCOUNT_MARGIN_MODE_RETAIL_NETTING"),
+    ],
+)
+def test_production_mt5_ea_execution_and_compile_guards(portfolio: str, margin_mode: str) -> None:
+    ea = Path(__file__).resolve().parents[2] / "ea" / "mt5" / f"AuLab_{portfolio}_Dynamic_XAU_1h.mq5"
+    raw = ea.read_bytes()
+    assert raw.startswith(BOM_UTF8)
+    src = raw.decode("utf-8-sig")
+    code = re.sub(r'''"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/''', "", src, flags=re.S)
+    assert not re.search(r"\b(?:0x[\da-f]+|\d+)(?:u?ll?|ll?u)\b", code, re.I)
+    array_initializers = re.findall(r"^([^;\n]+\[[^\]\n]*\])\s*=\s*\{", code, re.M)
+    assert all(re.match(r"\s*const\b", declaration) for declaration in array_initializers)
+    assert re.search(r'#property\s+version\s+"2\.11"', src)
+
+    def body(name: str) -> str:
+        match = re.search(rf"^\w+\s+{name}\([^{{]*\)\n\{{\n(.*?)^\}}", src, re.M | re.S)
+        assert match, f"{ea.name} is missing {name}()"
+        return match[1]
+
+    init = body("OnInit")
+    assert f"!= {margin_mode}" in init and "AccountInfoInteger(ACCOUNT_MARGIN_MODE)" in init
+    assert re.search(r"Alert\([^;]+;\s*return INIT_FAILED;", init)
+    assert "InpTimeframe != PERIOD_H1" in init and "_Period != PERIOD_H1" in init
+    assert "ProcessClosedBars();" in init and "MaintainProtection(true);" in init
+
+    key = body("GvKey")
+    assert "ACCOUNT_SERVER" in key and "ACCOUNT_LOGIN" in key and "_Symbol" in key
+    assert '"AL%I64d.%016I64X.%016I64X.%s"' in key and "LegMagic(leg)" in key
+    assert 'StringFormat("%d%02d", bank, index % STATE_FIELDS_PER_LEG)' in body("StateCellKey")
+    assert len(f"AL{-2**63}.{2**64 - 1:016X}.{2**64 - 1:016X}.215") <= 63
+    save = body("SaveStateRecord")
+    assert re.search(r"GlobalVariableSet\(StateCellKey.*GlobalVariablesFlush\(\);.*"
+                     r"GlobalVariableSet\(commit.*GlobalVariablesFlush\(\);", save, re.S)
+    state_name = "VirtualState" if portfolio.startswith("Netting") else "AuxState"
+    assert "g_pendingExit[leg]" in body(f"Save{state_name}")
+    assert "g_pendingExit[leg]" in body(f"Load{state_name}")
+    assert "g_lastProcessedBar[leg]" in body(f"Save{state_name}")
+    assert "g_lastProcessedBar[leg]" in body(f"Load{state_name}")
+    replay = body("ProcessClosedBars")
+    assert "iTime(_Symbol, PERIOD_H1, 1)" in replay and "PrepareBarReplay(latest)" in replay
+    assert "iBarShift(_Symbol, PERIOD_H1, g_lastProcessedBar[leg], true)" in replay
+    assert re.search(r"EvaluateExits\(shift, bar\);.*g_lastProcessedBar\[leg\] = bar;", replay, re.S)
+    assert re.search(r"if\(saved && !replay && shift == 1.*EvaluateEntries\(shift, bar\);", replay, re.S)
+    assert "CopyRates(_Symbol, PERIOD_H1, shift, NEED, rates)" in body("ComputeAllIndicatorsAndSignals")
+
+    deal = body("ConfirmedDeal")
+    assert "ResultRetcode()" in deal and "ResultVolume() > 0.0" in deal
+    assert "TRADE_RETCODE_DONE" in deal and "TRADE_RETCODE_DONE_PARTIAL" in deal
+    assert "TRADE_RETCODE_TIMEOUT" in body("UncertainExecution")
+    assert "TRADE_TRANSACTION_DEAL_ADD" in body("OnTradeTransaction")
+    assert "HistoryDealGetDouble" in body("OnTradeTransaction")
+    assert "g_pendingExit[leg] = bar" in body("ArmPendingExit")
+    assert "RetryPendingExits();" in body("OnTick")
+    retry = body("RetryPendingExits")
+    assert "TradeSessionOpen()" in retry and "+ 5000" in retry
+    assert "POSITION_SL" in body("MaintainProtection") and "PositionModify(" in body("MaintainProtection")
+
+    lots = body("QuantizePositiveLots")
+    assert all(f"SYMBOL_VOLUME_{spec}" in lots for spec in ("MIN", "MAX", "STEP"))
+    assert "!InpAllowMinLotUpscale || vmin / rawLots > InpMaxUpscaleRatio" in lots
+    assert "MathFloor((raw - vmin) / vstep" in body("FloorLots")
+    assert "VolumeDigits(vstep)" in body("FloorLots")
+    assert not re.search(r"NormalizeDouble\([^,]+,\s*2\s*\)", code)
+    assert re.search(r"input bool\s+InpAllowMinLotUpscale\s*= true;", src)
+    assert re.search(r"input double\s+InpMaxUpscaleRatio\s*= 2\.0;", src)
+    assert re.search(r"input double\s+InpMinFreeMarginPct\s*= 25\.0;", src)
+    check = body("EntryOrderCheck")
+    assert "OrderCheck(req, check)" in check
+    assert "check.retcode != 0 && check.retcode != TRADE_RETCODE_DONE" in check
+    assert "check.margin_free <= AccountInfoDouble(ACCOUNT_EQUITY) * InpMinFreeMarginPct / 100.0" in check
+    assert "eaGrossAfter > InpMaxTotalLots" in check and "symbolGrossAfter > InpMaxTotalLots" in check
+    assert "SYMBOL_VOLUME_LIMIT" in check and "ORDER_VOLUME_CURRENT" in check
+
+    assert re.search(r"input bool\s+InpAutoBrokerUtcOffset\s*= true;", src)
+    assert re.search(r"input int\s+InpBrokerDstMode\s*= 1;", src)
+    assert re.search(r"input int\s+InpBrokerUtcOffsetHours\s*= 2;", src)
+    offset = body("RefreshLiveBrokerOffset")
+    assert "MathRound((double)(TimeCurrent() - TimeGMT()) / 3600.0)" in offset
+    assert "MathMax(-12, MathMin(14," in offset
+    assert "IsEuDstUtc" in body("ServerToNyTime") and "IsUsDstUtc" in body("ServerToNyTime")
+    clock = body("XauTradingClock")
+    assert "+ 7 * 3600" in clock and "+ 2 * 86400" in clock and "+ 86400" in clock
+
+    if portfolio.startswith("Netting"):
+        assert re.search(r"input bool\s+InpAllowTakeoverManual\s*= false;", src)
+        assert "HistorySelectByPosition(identifier)" in body("ManagedPosition")
+        assert "DEAL_REASON_EXPERT" in body("ManagedPosition")
+        entry = body("SubmitNetEntry")
+        assert entry.index("EntryOrderCheck(req,") < entry.index("OrderSend(req,")
+        assert "ActualNetLots()" in entry and "if(reconciled) CommitNetEntry(nowActual);" in entry
+        assert "TRADE_RETCODE_DONE_PARTIAL" in retry and "result.volume > 0.0" in retry
+        assert "req.position =" in retry and "FinishNetExit(remaining)" in retry
+    else:
+        entry = body("OpenLegPosition")
+        assert entry.index("CheckLegEntry(req)") < entry.index("g_trade.PositionOpen(")
+        assert "filled && GetLegRealPosition" in entry
+        assert "PositionSelectByTicket" in body("SelectOwnedTicket") and "SelectOwnedTicket(current, leg)" in retry
+        assert "PositionsTotal()" in body("TotalEaGrossLots")
+        assert "g_trade.PositionClose(current," in retry and "ConfirmedDeal()" in retry
+        if portfolio == "HedgingPro3in1":
+            assert re.search(r"if\(lots0 > 0.0 && OpenLegPosition\(0,.*?\)\)\s*g_lastEntryDay\[0\] = dayKey;",
+                             body("EvaluateEntries"))
 
 
 def test_promoted_12_mt5_eas_catalog_and_download_variants(tmp_path: Path) -> None:
