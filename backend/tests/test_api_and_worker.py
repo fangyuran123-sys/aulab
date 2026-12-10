@@ -2,19 +2,26 @@
 
 import asyncio
 import json
+import os
 import sqlite3
+import sys
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any
+from uuid import uuid4
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
 from aulab.api.app import create_app
 from aulab.config import Settings
-from aulab.db.state import BacktestRunRow
+from aulab.db.state import BAR_CHUNK_SIZE, BacktestRunRow, init_state_store
+from aulab.engine import worker
 from aulab.engine.worker import execute_worker_job, run_job_in_subprocess
 
 
@@ -112,6 +119,8 @@ class MyWebStrategy(BaseGoldStrategy):
                 "start_time": "2026-09-01T00:00:00Z",
                 "end_time": "2026-09-02T00:00:00Z",
                 "params": {"period": 5},
+                "close_on_end": True,
+                "warmup_bars": 10,
             },
         )
         assert resp.status_code == 200
@@ -120,6 +129,7 @@ class MyWebStrategy(BaseGoldStrategy):
         detail = client.get(f"/api/backtests/{run_id}").json()
         assert detail["status"] == "succeeded"
         assert detail["strategy_code_snapshot"] == custom_code
+        assert client.get("/api/backtests").json()[0]["metrics"] == detail["result"]["metrics"]
 
         bars_page = client.get(f"/api/backtests/{run_id}/bars?offset=0&limit=20").json()
         assert bars_page["total"] == 60
@@ -128,6 +138,12 @@ class MyWebStrategy(BaseGoldStrategy):
         old_cost = {**detail["cost"], "margin_mode": "fixed_per_lot", "fixed_margin": 0}
         with app.state.store.session() as db:
             run = db.get(BacktestRunRow, run_id)
+            snapshot = json.loads(run.snapshot_metadata_json)
+            assert snapshot["warmup_bars"] == 10
+            assert snapshot["close_on_end"] is True
+            assert len(snapshot["datasource_mapping_sha256"]) == 64
+            assert len(snapshot["sdk_sha256"]) == len(snapshot["engine_sha256"]) == 64
+            assert snapshot["python_version"] and snapshot["backtrader_version"]
             run.cost_json = json.dumps(old_cost)
             db.commit()
         leaderboard = client.get("/api/leaderboard")
@@ -246,6 +262,244 @@ def test_subprocess_worker_error_propagation() -> None:
     }
     with pytest.raises(RuntimeError):
         asyncio.run(run_job_in_subprocess("test_fail", bad_job, timeout_sec=10))
+
+
+def _spawn_test_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, parent_exits=False) -> Path:
+    ready = tmp_path / "child.pid"
+    real_spawn = asyncio.create_subprocess_exec
+    code = f"""
+import os
+import signal
+import time
+from pathlib import Path
+
+assert os.getpid() == os.getpgrp()
+ready = Path({str(ready)!r})
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    ready.write_text(str(os.getpid()))
+    while True:
+        time.sleep(1)
+while not ready.exists():
+    time.sleep(.01)
+if {parent_exits!r}:
+    raise SystemExit("worker parent exited")
+while True:
+    time.sleep(1)
+"""
+
+    async def spawn(*args, **kwargs):
+        return await real_spawn(sys.executable, "-c", code, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(worker, "_TERMINATION_GRACE_SEC", 0.15)
+    return ready
+
+
+def _child_exited(ready: Path) -> bool:
+    pid = int(ready.read_text())
+    stat = Path(f"/proc/{pid}/stat")
+    try:
+        return stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except FileNotFoundError:
+        return True
+
+
+@pytest.mark.parametrize("exit_mode", ["cancel", "timeout", "parent_exit"])
+def test_worker_reaps_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_mode: str,
+) -> None:
+    ready = _spawn_test_worker(tmp_path, monkeypatch, parent_exits=exit_mode == "parent_exit")
+
+    async def run() -> None:
+        timeout = 0.8 if exit_mode == "timeout" else 5
+        task = asyncio.create_task(run_job_in_subprocess("cleanup", {}, timeout))
+        async with asyncio.timeout(3):
+            while not ready.exists() or not ready.read_text():
+                await asyncio.sleep(0.01)
+        if exit_mode == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif exit_mode == "timeout":
+            with pytest.raises(TimeoutError, match="timed out"):
+                await task
+        else:
+            with pytest.raises(RuntimeError, match="parent exited"):
+                await asyncio.wait_for(task, 2)
+        async with asyncio.timeout(2):
+            while not _child_exited(ready):
+                await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+
+
+def test_worker_caps_noisy_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def noisy_spawn(*args, **kwargs):
+        code = "import os; os.write(1, b'o' * 2_000_000); os.write(2, b'e' * 2_000_000 + b'tail'); exit(1)"
+        return await real_spawn(sys.executable, "-c", code, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", noisy_spawn)
+    with pytest.raises(RuntimeError) as err:
+        asyncio.run(run_job_in_subprocess("noisy", {}, 5))
+    assert len(str(err.value)) == 64 * 1024
+    assert str(err.value).endswith("tail")
+
+
+def test_worker_cancel_during_spawn_waits_for_process_handle(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def run() -> None:
+        spawned, pass_handle = asyncio.Event(), asyncio.Event()
+        proc: asyncio.subprocess.Process | None = None
+
+        async def delayed_spawn(*args, **kwargs):
+            nonlocal proc
+            proc = await real_spawn(sys.executable, "-c", "import time; time.sleep(10)", **kwargs)
+            spawned.set()
+            await pass_handle.wait()
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
+        task = asyncio.create_task(run_job_in_subprocess("spawn-cancel", {}, 5))
+        await asyncio.wait_for(spawned.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        pass_handle.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert proc is not None and proc.returncode is not None
+
+    asyncio.run(run())
+
+
+_BACKTEST_PAYLOAD = {
+    "strategy_id": "builtin_dual_ma_atr", "instrument": "AU",
+    "datasource_id": "au-market-1m", "contract_mode": "continuous", "timeframe": "15m",
+    "start_time": "2026-09-01T00:00:00Z", "end_time": "2026-09-02T00:00:00Z",
+}
+
+
+def test_lifespan_shutdown_reaps_worker_and_preserves_cancelled_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready = _spawn_test_worker(tmp_path, monkeypatch)
+    app = create_app(Settings(use_sqlite_state=True, sqlite_path=str(tmp_path / "lifecycle.db")))
+    with TestClient(app) as client:
+        run_id = client.post("/api/backtests", json=_BACKTEST_PAYLOAD).json()["run_id"]
+        deadline = time.monotonic() + 5
+        while not ready.exists() or not ready.read_text():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    with app.state.store.session() as db:
+        assert db.get(BacktestRunRow, run_id).status == "cancelled"
+    deadline = time.monotonic() + 2
+    while not _child_exited(ready):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_remote_cancel_wins_over_late_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started, finish = Event(), Event()
+
+    async def failing_worker(*args, **kwargs):
+        started.set()
+        while not finish.is_set():
+            await asyncio.sleep(0.01)
+        raise RuntimeError("late worker error")
+
+    monkeypatch.setattr("aulab.api.routes.run_job_in_subprocess", failing_worker)
+    settings = Settings(use_sqlite_state=True, sqlite_path=str(tmp_path / "shared.db"))
+    owner = create_app(settings)
+    with TestClient(owner) as first:
+        run_id = first.post("/api/backtests", json=_BACKTEST_PAYLOAD).json()["run_id"]
+        assert started.wait(3)
+        with TestClient(create_app(settings)) as second:
+            assert second.get(f"/api/backtests/{run_id}").json()["status"] == "running"
+            cancelled = second.post(f"/api/backtests/{run_id}/cancel").json()
+            assert cancelled == {"id": run_id, "status": "cancelled", "terminated_process": False}
+        finish.set()
+        deadline = time.monotonic() + 3
+        while owner.state.tasks:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        detail = first.get(f"/api/backtests/{run_id}").json()
+        assert detail["status"] == "cancelled"
+        assert detail["error_message"] is None
+
+
+def test_backtest_summary_and_bar_pages_project_only_needed_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pg_dsn = os.getenv("AULAB_TEST_STATE_PG_DSN")
+    settings = Settings(
+        state_db_dsn=pg_dsn, state_schema=f"wave4_test_{uuid4().hex[:8]}",
+        use_sqlite_state=pg_dsn is None, sqlite_path=str(tmp_path / "pages.db"),
+    )
+    store = init_state_store(settings)
+    table = f'"{settings.state_schema}".backtest_runs' if pg_dsn else "backtest_runs"
+    with store.engine.begin() as conn:
+        for column in ("summary_json", "multi_start_json", "snapshot_metadata_json", "bars_count"):
+            conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
+    store.engine.dispose()
+    bars = [
+        {"time": i, "open": 1, "high": 2, "low": 1, "close": 2, "volume": 3}
+        for i in range(100_000)
+    ]
+    monkeypatch.setattr(worker, "load_bars_df", lambda **kwargs: _fake_bars_df())
+
+    async def inline_worker(*args, **kwargs):
+        output = execute_worker_job(args[1])
+        output["bars"] = bars
+        return output
+
+    monkeypatch.setattr("aulab.api.routes.run_job_in_subprocess", inline_worker)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert app.state.store.is_sqlite == (pg_dsn is None)
+        run_id = client.post("/api/backtests", json=_BACKTEST_PAYLOAD).json()["run_id"]
+        report = client.get(f"/api/backtests/{run_id}").json()["result"]
+        legacy_id = client.post("/api/backtests", json=_BACKTEST_PAYLOAD).json()["run_id"]
+        assert client.get(f"/api/backtests/{legacy_id}").json()["status"] == "succeeded"
+        with app.state.store.session() as db:
+            legacy = db.get(BacktestRunRow, legacy_id)
+            legacy.summary_json = None
+            legacy.bars_count = None
+            legacy.bars_json = json.dumps(bars)
+            db.commit()
+        assert client.get("/api/backtests").json()[0]["metrics"] == report["metrics"]
+
+    with TestClient(app) as client:
+        statements: list[str] = []
+
+        @event.listens_for(app.state.store.engine, "before_cursor_execute")
+        def capture(_conn, _cursor, statement, _params, _context, _executemany):
+            statements.append(statement)
+
+        assert {row["id"]: row["metrics"] for row in client.get("/api/backtests").json()} == {
+            run_id: report["metrics"], legacy_id: report["metrics"],
+        }
+        assert {row["run_id"] for row in client.get("/api/leaderboard").json()} == {run_id, legacy_id}
+        sse = client.get(f"/api/backtests/{run_id}/stream")
+        assert sse.status_code == 200 and '"status": "succeeded"' in sse.text
+        projections = [statement.partition("FROM")[0] for statement in statements]
+        assert len(projections) >= 3
+        assert all(".result_json" not in sql and ".bars_json" not in sql for sql in projections)
+
+        offset = BAR_CHUNK_SIZE - 1
+        expected = {"total": len(bars), "offset": offset, "bars": bars[offset : offset + 3]}
+        statements.clear()
+        assert client.get(f"/api/backtests/{run_id}/bars?offset={offset}&limit=3").json() == expected
+        assert len(statements) == 2
+        assert "backtest_bar_chunks" in statements[-1] and "BETWEEN" in statements[-1]
+        assert client.get(f"/api/backtests/{legacy_id}/bars?offset={offset}&limit=3").json() == expected
+        for saved_id in (run_id, legacy_id):
+            url = f"/api/backtests/{saved_id}/bars"
+            assert client.get(f"{url}?offset=99999&limit=3").json()["bars"] == bars[-1:]
+            assert client.get(f"{url}?offset=100001").json()["bars"] == []
+            assert client.get(f"{url}?offset=-1").status_code == 422
 
 
 def test_ea_list_and_download_validation(tmp_path: Path) -> None:
@@ -392,8 +646,6 @@ def test_datasource_dsn_masking_and_startup_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from datetime import UTC, datetime
-
-    from aulab.db.state import init_state_store
 
     db_path = tmp_path / "mask_and_recover.db"
     settings = Settings(use_sqlite_state=True, sqlite_path=str(db_path))

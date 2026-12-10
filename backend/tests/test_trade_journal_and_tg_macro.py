@@ -2,18 +2,118 @@
 
 import base64
 import json
-from datetime import UTC, datetime
+import os
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
+from threading import Event
+from uuid import uuid4
+
+import pytest
 
 from aulab.api.routes import _EA_METADATA
 from aulab.config import Settings
-from aulab.db.state import TelegramAlertConfigRow, init_state_store
+from aulab.db.state import TelegramAlertConfigRow, TelegramDeliveryRow, init_state_store
 from aulab.domain import MonitorMacroEvent
 from aulab.engine.telegram_notifier import (
     check_and_notify_once,
     format_telegram_macro_alert,
 )
 from aulab.engine.trade_journal import analyze_mt5_statement, build_sample_journal_report
+
+
+@pytest.fixture
+def telegram_stores(tmp_path: Path):
+    pg_dsn = os.getenv("AULAB_TEST_STATE_PG_DSN")
+    settings = Settings(
+        state_db_dsn=pg_dsn, state_schema=f"wave4_tg_{uuid4().hex[:8]}",
+        use_sqlite_state=pg_dsn is None, sqlite_path=str(tmp_path / "shared.db"),
+    )
+    store = init_state_store(settings)
+    assert store.is_sqlite == (pg_dsn is None)
+    with store.session() as db:
+        db.add(TelegramAlertConfigRow(enabled=True, bot_token="123456:FAKE_TOKEN", chat_id="111"))
+        db.commit()
+    return settings, store, init_state_store(settings)
+
+
+def test_telegram_reserves_delivery_across_instances(telegram_stores, monkeypatch) -> None:
+    settings, first, second = telegram_stores
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    entered, release = Event(), Event()
+    sent: list[str] = []
+
+    def send(_token, chat, _text):
+        sent.append(chat)
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr("aulab.engine.telegram_notifier.send_telegram_message", send)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(check_and_notify_once, first, settings, now)
+        try:
+            assert entered.wait(5)
+            assert check_and_notify_once(second, settings, now) == 0
+        finally:
+            release.set()
+        assert result.result(timeout=5) == 1
+    assert sent == ["111"]
+
+
+def test_telegram_crash_after_send_and_chat_change(telegram_stores, monkeypatch) -> None:
+    settings, first, _ = telegram_stores
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    sent: list[str] = []
+
+    def send_then_exit(_token, chat, _text):
+        sent.append(chat)
+        raise SystemExit
+
+    monkeypatch.setattr("aulab.engine.telegram_notifier.send_telegram_message", send_then_exit)
+    with pytest.raises(SystemExit):
+        check_and_notify_once(first, settings, now)
+    second = init_state_store(settings)
+    monkeypatch.setattr(
+        "aulab.engine.telegram_notifier.send_telegram_message",
+        lambda _token, chat, _text: sent.append(chat),
+    )
+    assert check_and_notify_once(second, settings, now) == 0
+    with second.session() as db:
+        db.get(TelegramAlertConfigRow, "default").chat_id = "222"
+        db.commit()
+    assert check_and_notify_once(second, settings, now) == 1
+    assert sent == ["111", "222"]
+
+
+def test_telegram_retries_confirmed_429_after_persisted_delay(telegram_stores, monkeypatch) -> None:
+    settings, first, second = telegram_stores
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    headers = Message()
+    headers["Retry-After"] = "60"
+    attempts = 0
+
+    def request(req, *, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            body = BytesIO(b'{"ok": false, "parameters": {"retry_after": 45}}')
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", headers, body)
+        return BytesIO(b'{"ok": true}')
+
+    monkeypatch.setattr("aulab.engine.telegram_notifier.urllib.request.urlopen", request)
+    assert check_and_notify_once(first, settings, now) == 0
+    with second.session() as db:
+        reservation = db.query(TelegramDeliveryRow).one()
+        assert reservation.status == "failed"
+        assert reservation.retry_at.replace(tzinfo=UTC) == now + timedelta(seconds=60)
+    assert check_and_notify_once(second, settings, now + timedelta(seconds=59)) == 0
+    assert attempts == 1
+    assert check_and_notify_once(second, settings, now + timedelta(seconds=60)) == 1
+    assert check_and_notify_once(first, settings, now + timedelta(seconds=61)) == 0
+    assert attempts == 2
 
 
 def test_proactive_macro_group_alert_fires_once_and_dedups(

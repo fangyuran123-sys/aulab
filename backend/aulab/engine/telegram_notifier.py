@@ -6,19 +6,30 @@ import asyncio
 import html
 import json
 import logging
-import threading
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from hashlib import sha256
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from aulab.config import Settings
 from aulab.data.macro_calendar import evaluate_macro_guard
 from aulab.data.session import TIMEFRAME_MINUTES, is_monday_open_blackout
 from aulab.db.market_pg import load_bars_df
-from aulab.db.state import DataSourceConfigRow, StateStore, StrategyDraftRow, TelegramAlertConfigRow
+from aulab.db.state import (
+    DataSourceConfigRow,
+    StateStore,
+    StrategyDraftRow,
+    TelegramAlertConfigRow,
+    TelegramDeliveryRow,
+)
 from aulab.domain import (
     DataSourceMapping,
     LiveChartResponse,
@@ -33,9 +44,33 @@ from aulab.strategies.builtin import BUILTIN_STRATEGIES
 
 logger = logging.getLogger(__name__)
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-_TG_STATE_LOCK = threading.Lock()
 _PENDING_BOOTSTRAP_PREFIX = "__pending_bootstrap__:"
 _TG_AI_MAX_TIMEOUT_SEC = 12.0
+TELEGRAM_DEDUP_RETENTION = 1000
+
+
+class TelegramRateLimitError(RuntimeError):
+    def __init__(self, retry_after: int) -> None:
+        self.retry_after = retry_after
+        super().__init__(f"Telegram HTTP 429: retry after {retry_after}s")
+
+
+def _retry_after(header: str, detail: str) -> int:
+    delays = [0]
+    if header:
+        try:
+            delays.append(int(header))
+        except ValueError:
+            try:
+                date = parsedate_to_datetime(header)
+                delays.append(int((date - datetime.now(UTC)).total_seconds()) + 1)
+            except (ValueError, TypeError, OverflowError):
+                pass
+    try:
+        delays.append(int(json.loads(detail)["parameters"]["retry_after"]))
+    except (ValueError, KeyError, TypeError, OverflowError):
+        pass
+    return max(delays) or 20
 
 
 def mask_bot_token(token: str) -> str:
@@ -79,13 +114,115 @@ def send_telegram_message(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
+        with exc:
+            detail = exc.read(8192).decode("utf-8", errors="replace")
+        if exc.code == 429:
+            header = exc.headers.get("Retry-After", "") if exc.headers else ""
+            raise TelegramRateLimitError(_retry_after(header, detail)) from exc
         raise RuntimeError(f"Telegram HTTP {exc.code}: {detail}") from exc
     except Exception as exc:
         raise RuntimeError(f"Telegram request failed: {exc}") from exc
 
     if not payload.get("ok"):
+        if payload.get("error_code") == 429:
+            raise TelegramRateLimitError(_retry_after("", json.dumps(payload)))
         raise RuntimeError(f"Telegram API rejected message: {payload.get('description', payload)}")
+
+
+def _delivery_key(chat_id: str, *identity: object) -> str:
+    return sha256(json.dumps((chat_id, *identity), sort_keys=True).encode()).hexdigest()
+
+
+def _watch_fingerprint(watch: TelegramWatchTarget, ds_id: str, contract: str) -> dict[str, object]:
+    return {
+        **watch.model_dump(mode="json", exclude={"chat_id", "name", "enabled"}),
+        "datasource_id": ds_id,
+        "contract": contract,
+    }
+
+
+def scoped_telegram_seen_ids(cfg: TelegramAlertConfigRow) -> list[str]:
+    """Bind legacy IDs to the configuration that was in effect before editing destinations."""
+    macro_chat = str(parse_macro_alert_config(cfg.macro_config_json)["macro_chat_id"]) or cfg.chat_id
+    watches = {
+        watch.id: watch
+        for watch in (TelegramWatchTarget(**w) for w in json.loads(cfg.watches_json or "[]"))
+    }
+    result: list[str] = []
+    for key in json.loads(cfg.sent_signal_ids_json or "[]"):
+        if key.startswith("macro:"):
+            result.append(_delivery_key(macro_chat.strip(), key))
+        elif key.startswith(_PENDING_BOOTSTRAP_PREFIX) or ":" not in key:
+            result.append(key)
+        else:
+            watch_id, _, signal_id = key.partition(":")
+            watch = watches.get(watch_id)
+            if watch is not None:
+                result.append(_delivery_key(
+                    watch.chat_id.strip() or cfg.chat_id.strip(),
+                    _watch_fingerprint(watch, watch.datasource_id or cfg.datasource_id,
+                                       (watch.contract or cfg.contract).strip()),
+                    signal_id,
+                ))
+    return result
+
+
+def _send_once(
+    store: StateStore,
+    key: str,
+    bot_token: str,
+    chat_id: str,
+    build_message: Callable[[], str],
+    now_utc: datetime | None,
+) -> bool:
+    row = TelegramDeliveryRow
+    bot_key = sha256(bot_token.encode()).hexdigest()
+    now = now_utc or datetime.now(UTC)
+    insert = sqlite_insert if store.is_sqlite else pg_insert
+    with store.session() as db:
+        if db.scalar(select(row.key).where(row.bot_key == bot_key, row.retry_at > now).limit(1)):
+            return False
+        reserved = db.execute(
+            insert(row).values(key=key, bot_key=bot_key, status="sending", updated_at=now)
+            .on_conflict_do_update(
+                index_elements=[row.key],
+                set_={"bot_key": bot_key, "status": "sending", "updated_at": now, "retry_at": None},
+                where=(row.status == "failed") & (row.retry_at <= now),
+            ).returning(row.key)
+        ).scalar_one_or_none()
+        db.commit()
+    if reserved is None:
+        return False
+
+    status = "sent"
+    retry_at = None
+    error: Exception | None = None
+    try:
+        text = build_message()
+        send_telegram_message(bot_token, chat_id, text)
+    except TelegramRateLimitError as exc:
+        status = "failed"
+        retry_at = (now_utc or datetime.now(UTC)) + timedelta(seconds=exc.retry_after)
+        error = exc
+    except Exception as exc:
+        status = "uncertain"
+        error = exc
+    # An interrupted process leaves 'sending'. Only a confirmed rejection may be retried.
+    finished = now_utc or datetime.now(UTC)
+    with store.session() as db:
+        db.execute(update(row).where(row.key == key).values(
+            status=status, updated_at=finished, retry_at=retry_at,
+        ))
+        if status == "sent":
+            cfg = TelegramAlertConfigRow
+            db.execute(update(cfg).where(
+                cfg.id == "default",
+                cfg.last_sent_at.is_(None) | (cfg.last_sent_at < finished),
+            ).values(last_sent_at=finished))
+        db.commit()
+    if error is not None:
+        raise error
+    return True
 
 
 def parse_macro_alert_config(raw_json: str | None) -> dict[str, object]:
@@ -336,7 +473,7 @@ def check_and_notify_once(
         default_ds_id = cfg.datasource_id
         default_contract = cfg.contract
         is_bootstrap = cfg.last_checked_at is None
-        seen_ids: list[str] = json.loads(cfg.sent_signal_ids_json or "[]")
+        seen_ids = scoped_telegram_seen_ids(cfg)
 
         ds_cache: dict[str, DataSourceMapping] = {}
         for w in active_watches:
@@ -396,18 +533,15 @@ def check_and_notify_once(
                     continue
                 if mev.minutes_until < -10:
                     continue
-                macro_dedup = f"macro:{mev.code}:{int(mev.release_time_utc.timestamp())}:{mev.guard_level}"
+                event_id = f"macro:{mev.code}:{int(mev.release_time_utc.timestamp())}:{mev.guard_level}"
+                macro_dedup = _delivery_key(target_macro_chat, event_id)
                 if macro_dedup in seen_set:
                     continue
                 try:
-                    send_telegram_message(
-                        bot_token,
-                        target_macro_chat,
-                        format_telegram_macro_alert(mev),
+                    sent_count += _send_once(
+                        store, macro_dedup, bot_token, target_macro_chat,
+                        lambda event=mev: format_telegram_macro_alert(event), now_utc,
                     )
-                    seen_set.add(macro_dedup)
-                    newly_seen.append(macro_dedup)
-                    sent_count += 1
                 except Exception as exc:
                     errors.append(f"宏观预警({mev.title}): {exc}")
 
@@ -458,7 +592,7 @@ def check_and_notify_once(
         if sig is None:
             continue
 
-        dedup_key = f"{watch.id}:{sig.id}"
+        dedup_key = _delivery_key(target_chat, _watch_fingerprint(watch, ds_id, contract), sig.id)
         if dedup_key in seen_set:
             continue
 
@@ -474,30 +608,28 @@ def check_and_notify_once(
             newly_seen.append(dedup_key)
             continue
 
-        ai_review: SignalAiReviewResponse | None = None
-        if ai_settings.decision_enabled and sig.action in ("BUY", "SELL"):
-            try:
-                ai_review = review_live_signal(snap, sig, ai_settings)
-            except Exception as exc:
-                logger.warning("StartLux AI review skipped for %s: %s", watch.strategy_id, exc)
+        def build_message(
+            snap: LiveChartResponse = snap,
+            sig: LiveSignalEvent = sig,
+            watch: TelegramWatchTarget = watch,
+        ) -> str:
+            ai_review: SignalAiReviewResponse | None = None
+            if ai_settings.decision_enabled and sig.action in ("BUY", "SELL"):
+                try:
+                    ai_review = review_live_signal(snap, sig, ai_settings)
+                except Exception as exc:
+                    logger.warning("StartLux AI review skipped for %s: %s", watch.strategy_id, exc)
+            return format_telegram_signal(snap, sig, rule_name=watch.name, ai_review=ai_review)
 
         try:
-            send_telegram_message(
-                bot_token,
-                target_chat,
-                format_telegram_signal(snap, sig, rule_name=watch.name, ai_review=ai_review),
-            )
-            seen_set.add(dedup_key)
-            newly_seen.append(dedup_key)
-            sent_count += 1
+            sent_count += _send_once(store, dedup_key, bot_token, target_chat, build_message, now_utc)
         except Exception as exc:
             errors.append(f"{watch.name or watch.strategy_id}: {exc}")
 
-    with _TG_STATE_LOCK, store.session() as db:
-        cfg = db.get(TelegramAlertConfigRow, "default")
+    with store.edit_telegram_config() as (db, cfg):
         if cfg is not None:
             # Merge with latest DB seen_ids so concurrent PUT /api/telegram updates are never lost.
-            latest_seen: list[str] = json.loads(cfg.sent_signal_ids_json or "[]")
+            latest_seen = scoped_telegram_seen_ids(cfg)
             merged: list[str] = [x for x in latest_seen if x not in consumed_bootstraps]
             merged_set = set(merged)
             for item in newly_seen:
@@ -505,11 +637,16 @@ def check_and_notify_once(
                     merged.append(item)
                     merged_set.add(item)
             cfg.last_checked_at = now
-            cfg.sent_signal_ids_json = json.dumps(merged[-300:])
-            if sent_count > 0:
-                cfg.last_sent_at = now
+            cfg.sent_signal_ids_json = json.dumps(merged[-TELEGRAM_DEDUP_RETENTION:])
             cfg.last_error = "; ".join(errors)[:500] if errors else None
-            db.commit()
+        delivery = TelegramDeliveryRow
+        recent = select(delivery.key).order_by(delivery.updated_at.desc()).limit(TELEGRAM_DEDUP_RETENTION)
+        db.execute(delete(delivery).where(
+            delivery.updated_at < now - timedelta(days=7),
+            delivery.retry_at.is_(None) | (delivery.retry_at <= now),
+            delivery.key.not_in(recent),
+        ))
+        db.commit()
     return sent_count
 
 

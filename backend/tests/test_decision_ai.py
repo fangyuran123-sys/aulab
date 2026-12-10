@@ -286,8 +286,9 @@ def test_telegram_copilot_attaches_ai_and_degrades_gracefully(tmp_path: Path, mo
     monkeypatch.setattr("aulab.engine.decision_ai.post_systemone", _broken_ai)
     with store.session() as db:
         cfg = db.get(TelegramAlertConfigRow, "default")
-        assert cfg is not None
-        cfg.sent_signal_ids_json = "[]"
+        watches = json.loads(cfg.watches_json)
+        watches[0]["manual_lots"] = 0.05
+        cfg.watches_json = json.dumps(watches)
         db.commit()
 
     sent_fallback = check_and_notify_once(store, settings, now_utc=now)

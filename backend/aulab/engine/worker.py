@@ -6,11 +6,15 @@ import asyncio
 import contextlib
 import json
 import os
+import platform
 import signal
 import sys
 import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from functools import cache
+from hashlib import sha256
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -31,28 +35,55 @@ from aulab.engine.portfolio import run_portfolio_simulation_job
 from aulab.engine.runner import load_strategy_class, run_backtest_from_df
 from aulab.engine.sweep import run_multi_start_on_df, run_sweep_on_df
 
-# Active subprocess handles and explicit cancel markers keyed by run_id.
-_ACTIVE_PROCS: dict[str, asyncio.subprocess.Process] = {}
-_CANCELLED_RUNS: set[str] = set()
+_ACTIVE_JOBS: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Task[dict[str, Any]]] = {}
+_STDERR_LIMIT = 64 * 1024
+_TERMINATION_GRACE_SEC = 1.0
 
 
-def _signal_process_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
-    """Deliver a signal to the entire worker process group so pool grandchildren never orphan."""
-    if proc.returncode is not None:
-        return
+@cache
+def worker_version_metadata() -> dict[str, str]:
+    root = Path(__file__).resolve().parents[1]
+
+    def digest(*paths: Path) -> str:
+        sources = (source for path in paths for source in (path.rglob("*.py") if path.is_dir() else [path]))
+        manifest = {str(source.relative_to(root)): sha256(source.read_bytes()).hexdigest() for source in sources}
+        return sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+    return {
+        "sdk_sha256": digest(root / "sdk"),
+        "engine_sha256": digest(root / "engine", root / "data", root / "db/market_pg.py", root / "domain.py"),
+        "builtin_strategies_sha256": digest(root / "strategies"),
+        "backtrader_version": version("backtrader"),
+        "pandas_version": pd.__version__,
+        "python_version": platform.python_version(),
+    }
+
+
+def _signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> bool:
     try:
-        if hasattr(os, "killpg") and proc.pid:
-            os.killpg(proc.pid, sig)
-            return
+        os.killpg(proc.pid, sig)
     except ProcessLookupError:
-        return
-    except PermissionError:
-        pass
-    with contextlib.suppress(ProcessLookupError):
-        if sig == signal.SIGKILL:
-            proc.kill()
-        else:
-            proc.terminate()
+        return False
+    return True
+
+
+async def _reap_process_group(proc: asyncio.subprocess.Process) -> None:
+    if _signal_process_group(proc, signal.SIGTERM):
+        deadline = asyncio.get_running_loop().time() + _TERMINATION_GRACE_SEC
+        while _signal_process_group(proc, 0):
+            if asyncio.get_running_loop().time() >= deadline:
+                _signal_process_group(proc, signal.SIGKILL)
+                break
+            await asyncio.sleep(0.05)
+    await proc.wait()
+
+
+async def _stderr_tail(stream: asyncio.StreamReader) -> bytes:
+    tail = bytearray()
+    while chunk := await stream.read(8192):
+        tail.extend(chunk)
+        del tail[:-_STDERR_LIMIT]
+    return bytes(tail)
 
 
 def _load_prepared_bars(job: dict[str, Any]) -> tuple[pd.DataFrame, list[RolloverEvent], datetime]:
@@ -179,34 +210,54 @@ def execute_worker_job(
 async def run_job_in_subprocess(
     run_id: str,
     job_payload: dict[str, Any],
-    timeout_sec: int,
+    timeout_sec: float,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Launch `python -m aulab.engine.worker` in an isolated subprocess with timeout & cancel."""
-    if run_id in _CANCELLED_RUNS:
-        _CANCELLED_RUNS.discard(run_id)
-        raise asyncio.CancelledError("Task cancelled by user")
+    key = (asyncio.get_running_loop(), run_id)
+    if key in _ACTIVE_JOBS:
+        raise RuntimeError(f"Worker already running for {run_id}")
+    task = asyncio.create_task(_run_worker(run_id, job_payload, timeout_sec, on_progress))
+    _ACTIVE_JOBS[key] = task
+    task.add_done_callback(lambda _: _ACTIVE_JOBS.pop(key))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await _cancel_workers([task])
+        raise
 
+
+async def _run_worker(
+    run_id: str,
+    job_payload: dict[str, Any],
+    timeout_sec: float,
+    on_progress: Callable[[int, int], None] | None,
+) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"aulab_run_{run_id}_") as tmp_dir:
         in_path = Path(tmp_dir) / "job.json"
         out_path = Path(tmp_dir) / "output.json"
         prog_path = Path(tmp_dir) / "progress.json"
         in_path.write_text(json.dumps(job_payload), encoding="utf-8")
 
-        proc = await asyncio.create_subprocess_exec(
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "aulab.engine.worker",
             str(in_path),
             str(out_path),
             str(prog_path),
-            stdout=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
-        )
-        _ACTIVE_PROCS[run_id] = proc
-        if run_id in _CANCELLED_RUNS:
-            _signal_process_group(proc, signal.SIGTERM)
+        ))
+        try:
+            proc = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            # Process creation may have reached the OS before asyncio hands back its handle.
+            proc = await spawn
+            assert proc.stderr is not None
+            await asyncio.gather(_reap_process_group(proc), _stderr_tail(proc.stderr))
+            raise
 
         async def _watch_progress() -> None:
             last_done = -1
@@ -223,23 +274,32 @@ async def run_job_in_subprocess(
                 await asyncio.sleep(0.4)
 
         watcher = asyncio.create_task(_watch_progress()) if on_progress else None
-        try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-        except TimeoutError as exc:
-            _signal_process_group(proc, signal.SIGKILL)
-            await proc.wait()
-            raise TimeoutError(f"Task timed out after {timeout_sec}s") from exc
-        finally:
+        assert proc.stderr is not None
+        stderr_reader = asyncio.create_task(_stderr_tail(proc.stderr))
+
+        async def cleanup() -> bytes:
             if watcher is not None:
                 watcher.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await watcher
-            _ACTIVE_PROCS.pop(run_id, None)
-            was_cancelled = run_id in _CANCELLED_RUNS
-            _CANCELLED_RUNS.discard(run_id)
+            await _reap_process_group(proc)
+            return await stderr_reader
 
-        if was_cancelled:
-            raise asyncio.CancelledError("Task cancelled by user")
+        try:
+            async with asyncio.timeout(timeout_sec):
+                # A descendant can retain the pipe after the worker exits.
+                while proc.returncode is None:
+                    await asyncio.sleep(0.05)
+        except TimeoutError as exc:
+            raise TimeoutError(f"Task timed out after {timeout_sec}s") from exc
+        finally:
+            cleanup_task = asyncio.create_task(cleanup())
+            try:
+                stderr = await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                await cleanup_task
+                raise
+
         if proc.returncode != 0:
             err_text = stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode == -9 and not err_text:
@@ -250,18 +310,25 @@ async def run_job_in_subprocess(
 
 
 async def cancel_run_subprocess(run_id: str) -> bool:
-    """Terminate an active worker subprocess group if still running."""
-    _CANCELLED_RUNS.add(run_id)
-    proc = _ACTIVE_PROCS.get(run_id)
-    if proc is None or proc.returncode is not None:
+    """Terminate the worker owned by this event loop and wait for cleanup."""
+    task = _ACTIVE_JOBS.get((asyncio.get_running_loop(), run_id))
+    if task is None or task.done():
         return False
-    _signal_process_group(proc, signal.SIGTERM)
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=3.0)
-    except TimeoutError:
-        _signal_process_group(proc, signal.SIGKILL)
-        await proc.wait()
+    await _cancel_workers([task])
     return True
+
+
+async def shutdown_worker_processes() -> None:
+    loop = asyncio.get_running_loop()
+    jobs = tuple(_ACTIVE_JOBS.items())
+    await _cancel_workers([task for (owner, _), task in jobs if owner is loop])
+
+
+async def _cancel_workers(tasks: list[asyncio.Task[dict[str, Any]]]) -> None:
+    for task in tasks:
+        if not task.cancelling():
+            task.cancel()
+    await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
 
 
 def _main() -> None:

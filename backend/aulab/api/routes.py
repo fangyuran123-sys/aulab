@@ -8,7 +8,9 @@ import inspect
 import json
 import math
 import re
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit, urlunsplit
@@ -17,14 +19,19 @@ from uuid import uuid4
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy.orm import defer
+from sqlalchemy import cast, func, select, true, update
+from sqlalchemy.dialects.postgresql import JSONB, JSONPATH
+from sqlalchemy.orm import Session, defer, load_only
 
 from aulab.config import Settings
 from aulab.data.macro_calendar import build_macro_calendar_timeline, sync_live_macro_calendar
 from aulab.data.session import is_monday_open_blackout, validate_timeframe_order
 from aulab.db.market_pg import inspect_columns, inspect_tables, load_bars_df, preview_datasource
 from aulab.db.state import (
+    BAR_CHUNK_SIZE,
+    RUN_LEASE_DURATION,
     ArenaRunRow,
+    BacktestBarChunkRow,
     BacktestRunRow,
     DataSourceConfigRow,
     StateStore,
@@ -76,17 +83,23 @@ from aulab.engine.runner import StrategyValidationError, extract_strategy_meta
 from aulab.engine.sweep import expand_param_combinations
 from aulab.engine.telegram_notifier import (
     _PENDING_BOOTSTRAP_PREFIX,
-    _TG_STATE_LOCK,
+    TELEGRAM_DEDUP_RETENTION,
     format_telegram_macro_alert,
     mask_bot_token,
     parse_macro_alert_config,
+    scoped_telegram_seen_ids,
     send_telegram_message,
 )
 from aulab.engine.trade_journal import analyze_mt5_statement, build_sample_journal_report
-from aulab.engine.worker import cancel_run_subprocess, run_job_in_subprocess
+from aulab.engine.worker import (
+    cancel_run_subprocess,
+    run_job_in_subprocess,
+    worker_version_metadata,
+)
 from aulab.strategies.builtin import BUILTIN_STRATEGIES
 
 router = APIRouter()
+PersistedRun = BacktestRunRow | SweepRunRow | ArenaRunRow
 
 
 def _store(request: Request) -> StateStore:
@@ -394,6 +407,72 @@ def delete_strategy(strategy_id: str, request: Request) -> dict[str, str]:
 # --- Backtest Runs (Async Subprocess Execution) -----------------------------
 
 
+async def _start_background_run(
+    request: Request,
+    execute: Callable[..., Coroutine[Any, Any, None]],
+    run_id: str,
+    job_payload: dict[str, Any],
+    store: StateStore,
+    timeout_sec: int,
+) -> None:
+    tasks = request.app.state.tasks
+    task = asyncio.create_task(execute(run_id, job_payload, store, timeout_sec))
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+def _update_run(
+    db: Session,
+    model: type[PersistedRun],
+    run_id: str,
+    expected: tuple[str, ...],
+    **values: Any,
+) -> bool:
+    return db.execute(update(model).where(
+        model.id == run_id, model.status.in_(expected),
+    ).values(**values)).rowcount == 1
+
+
+async def _run_with_lease(
+    store: StateStore,
+    model: type[PersistedRun],
+    run_id: str,
+    job: Coroutine[Any, Any, dict[str, Any]],
+) -> dict[str, Any]:
+    worker = asyncio.create_task(job)
+    try:
+        while True:
+            done, _ = await asyncio.wait({worker}, timeout=1)
+            if done:
+                return worker.result()
+            with store.session() as db:
+                running = _update_run(
+                    db, model, run_id, ("running",),
+                    lease_expires_at=datetime.now(UTC) + RUN_LEASE_DURATION,
+                )
+                db.commit()
+            if not running:
+                raise asyncio.CancelledError
+    finally:
+        if not worker.done():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
+def _finish_run(
+    db: Session,
+    model: type[PersistedRun],
+    run_id: str,
+    status: str,
+    expected: tuple[str, ...] = ("running",),
+    **values: Any,
+) -> bool:
+    return _update_run(
+        db, model, run_id, expected, status=status, lease_expires_at=None,
+        finished_at=datetime.now(UTC), **values,
+    )
+
+
 async def _execute_backtest_task(
     run_id: str,
     job_payload: dict[str, Any],
@@ -401,46 +480,46 @@ async def _execute_backtest_task(
     timeout_sec: int,
 ) -> None:
     with store.session() as db:
-        row = db.get(BacktestRunRow, run_id)
-        if not row or row.status == "cancelled":
+        started = datetime.now(UTC)
+        if not _update_run(
+            db, BacktestRunRow, run_id, ("pending",), status="running", started_at=started,
+            lease_expires_at=started + RUN_LEASE_DURATION,
+            logs="[system] Launching isolated Backtrader subprocess...\n",
+        ):
             return
-        row.status = "running"
-        row.started_at = datetime.now(UTC)
-        row.logs = "[system] Launching isolated Backtrader subprocess...\n"
         db.commit()
 
     try:
-        output = await run_job_in_subprocess(run_id, job_payload, timeout_sec)
+        output = await _run_with_lease(
+            store, BacktestRunRow, run_id, run_job_in_subprocess(run_id, job_payload, timeout_sec),
+        )
+        result, bars = output["result"], output["bars"]
         with store.session() as db:
-            row = db.get(BacktestRunRow, run_id)
-            if not row:
-                return
-            if row.status == "cancelled":
-                return
-            row.status = "succeeded"
-            row.result_json = json.dumps(output["result"])
-            row.bars_json = json.dumps(output["bars"])
-            row.logs = (row.logs or "") + "\n".join(output.get("logs", [])) + "\n[system] Backtest completed."
-            row.finished_at = datetime.now(UTC)
-            db.commit()
+            if _finish_run(
+                db, BacktestRunRow, run_id, "succeeded", result_json=json.dumps(result),
+                summary_json=json.dumps(result.get("metrics")), bars_count=len(bars),
+                multi_start_json=json.dumps(result["multi_start"]) if result.get("multi_start") else None,
+                logs=BacktestRunRow.logs + "\n".join(output.get("logs", [])) + "\n[system] Backtest completed.",
+            ):
+                db.add_all([
+                    BacktestBarChunkRow(
+                        run_id=run_id, chunk_index=start // BAR_CHUNK_SIZE,
+                        bars_json=json.dumps(bars[start : start + BAR_CHUNK_SIZE]),
+                    )
+                    for start in range(0, len(bars), BAR_CHUNK_SIZE)
+                ])
+                db.commit()
     except asyncio.CancelledError:
         with store.session() as db:
-            row = db.get(BacktestRunRow, run_id)
-            if row:
-                row.status = "cancelled"
-                row.logs = (row.logs or "") + "[system] Backtest cancelled.\n"
-                row.finished_at = datetime.now(UTC)
-                db.commit()
+            _finish_run(db, BacktestRunRow, run_id, "cancelled",
+                        logs=BacktestRunRow.logs + "[system] Backtest cancelled.\n")
+            db.commit()
     except Exception as exc:
         detail = _mask_worker_error(exc, job_payload)
         with store.session() as db:
-            row = db.get(BacktestRunRow, run_id)
-            if row and row.status != "cancelled":
-                row.status = "failed"
-                row.error_message = detail
-                row.logs = (row.logs or "") + f"[error] {detail}\n"
-                row.finished_at = datetime.now(UTC)
-                db.commit()
+            _finish_run(db, BacktestRunRow, run_id, "failed", error_message=detail,
+                        logs=BacktestRunRow.logs + f"[error] {detail}\n")
+            db.commit()
 
 
 @router.post("/backtests")
@@ -459,7 +538,16 @@ def submit_backtest(
 
     cost = payload.cost_override or INSTRUMENT_PRESETS[payload.instrument].default_cost
     run_id = uuid4().hex
-
+    mapping = ds_mapping.model_dump(mode="json")
+    mapping_digest = sha256(json.dumps(
+        {**mapping, "dsn": _mask_dsn(ds_mapping.dsn or settings.market_pg_dsn)}, sort_keys=True,
+    ).encode()).hexdigest()
+    snapshot_metadata = {
+        "warmup_bars": payload.warmup_bars,
+        "close_on_end": payload.close_on_end,
+        "datasource_mapping_sha256": mapping_digest,
+        **worker_version_metadata(),
+    }
     with store.session() as db:
         run_row = BacktestRunRow(
             id=run_id,
@@ -468,6 +556,8 @@ def submit_backtest(
             strategy_name=summary.name,
             strategy_source=summary.source_type,
             strategy_code_snapshot=summary.code,
+            snapshot_metadata_json=json.dumps(snapshot_metadata),
+            lease_expires_at=datetime.now(UTC) + RUN_LEASE_DURATION,
             params_json=json.dumps(payload.params),
             instrument=payload.instrument,
             datasource_id=payload.datasource_id,
@@ -484,7 +574,7 @@ def submit_backtest(
 
     job_payload = {
         "default_pg_dsn": settings.market_pg_dsn,
-        "datasource": ds_mapping.model_dump(mode="json"),
+        "datasource": mapping,
         "cost": cost.model_dump(mode="json"),
         "instrument": payload.instrument,
         "contract_mode": payload.contract_mode,
@@ -499,7 +589,8 @@ def submit_backtest(
         "warmup_bars": payload.warmup_bars,
     }
     background_tasks.add_task(
-        _execute_backtest_task, run_id, job_payload, store, settings.backtest_timeout_sec
+        _start_background_run, request, _execute_backtest_task,
+        run_id, job_payload, store, settings.backtest_timeout_sec,
     )
     return {"run_id": run_id, "status": "pending"}
 
@@ -511,8 +602,11 @@ def list_backtests(request: Request, limit: int = Query(50, ge=1, le=200)) -> li
             db.query(BacktestRunRow)
             .options(
                 defer(BacktestRunRow.bars_json),
+                defer(BacktestRunRow.result_json),
                 defer(BacktestRunRow.logs),
                 defer(BacktestRunRow.strategy_code_snapshot),
+                defer(BacktestRunRow.snapshot_metadata_json),
+                defer(BacktestRunRow.multi_start_json),
             )
             .order_by(BacktestRunRow.created_at.desc())
             .limit(limit)
@@ -520,7 +614,7 @@ def list_backtests(request: Request, limit: int = Query(50, ge=1, le=200)) -> li
         )
         items: list[dict[str, Any]] = []
         for r in rows:
-            metrics = json.loads(r.result_json)["metrics"] if r.result_json else None
+            metrics = _backtest_summary(r)[0]
             items.append(
                 {
                     "id": r.id,
@@ -543,10 +637,20 @@ def list_backtests(request: Request, limit: int = Query(50, ge=1, le=200)) -> li
         return items
 
 
+def _backtest_summary(row: BacktestRunRow, *, include_multi_start: bool = False) -> tuple[Any, Any]:
+    if row.summary_json is not None:
+        multi_start = json.loads(row.multi_start_json) if include_multi_start and row.multi_start_json else None
+        return json.loads(row.summary_json), multi_start
+    if row.status != "succeeded":
+        return None, None
+    legacy = json.loads(row.result_json) if row.result_json else {}
+    return legacy.get("metrics"), legacy.get("multi_start")
+
+
 @router.get("/backtests/{run_id}")
 def get_backtest_detail(run_id: str, request: Request) -> dict[str, Any]:
     with _store(request).session() as db:
-        r = db.get(BacktestRunRow, run_id)
+        r = db.get(BacktestRunRow, run_id, options=[defer(BacktestRunRow.bars_json)])
         if not r:
             raise HTTPException(status_code=404, detail="Backtest run not found")
         return {
@@ -583,33 +687,64 @@ def get_backtest_bars(
     limit: int = Query(2000, ge=1, le=10000),
 ) -> dict[str, Any]:
     """Paginated OHLCV bar slice so the frontend never renders unbounded datasets at once."""
-    with _store(request).session() as db:
-        r = db.get(BacktestRunRow, run_id)
-        if not r:
+    store = _store(request)
+    with store.session() as db:
+        run = BacktestRunRow
+        count = db.execute(select(run.bars_count).where(run.id == run_id)).one_or_none()
+        if count is None:
             raise HTTPException(status_code=404, detail="Backtest run not found")
-        if not r.bars_json:
-            return {"total": 0, "offset": offset, "bars": []}
-        all_bars = json.loads(r.bars_json)
-        return {
-            "total": len(all_bars),
-            "offset": offset,
-            "bars": all_bars[offset : offset + limit],
-        }
+        total = count.bars_count
+        if total is None:
+            total, bars = _legacy_bar_page(db, store.is_sqlite, run_id, offset, limit)
+        elif offset >= total:
+            bars = []
+        else:
+            first, start = divmod(offset, BAR_CHUNK_SIZE)
+            last = (min(total, offset + limit) - 1) // BAR_CHUNK_SIZE
+            chunk = BacktestBarChunkRow
+            pages = db.scalars(select(chunk.bars_json).where(
+                chunk.run_id == run_id, chunk.chunk_index.between(first, last),
+            ).order_by(chunk.chunk_index))
+            bars = [bar for page in pages for bar in json.loads(page)][start : start + limit]
+        return {"total": total, "offset": offset, "bars": bars}
+
+
+def _legacy_bar_page(
+    db: Session, is_sqlite: bool, run_id: str, offset: int, limit: int,
+) -> tuple[int, list[Any]]:
+    run = BacktestRunRow
+    if is_sqlite:
+        total = db.scalar(select(func.json_array_length(run.bars_json)).where(run.id == run_id)) or 0
+        if offset >= total:
+            return total, []
+        bar = func.json_each(run.bars_json).table_valued("key", "value")
+        values = db.scalars(select(bar.c.value).select_from(run).join(bar, true()).where(
+            run.id == run_id, bar.c.key.between(offset, offset + limit - 1),
+        ).order_by(bar.c.key))
+        return total, [json.loads(value) for value in values]
+
+    payload = cast(run.bars_json, JSONB)
+    total = db.scalar(select(func.jsonb_array_length(payload)).where(run.id == run_id)) or 0
+    if offset >= total:
+        return total, []
+    path = cast(f"$[{offset} to {min(total, offset + limit) - 1}]", JSONPATH)
+    bars = db.scalar(select(func.jsonb_path_query_array(payload, path)).where(run.id == run_id))
+    return total, bars
 
 
 @router.post("/backtests/{run_id}/cancel")
 async def cancel_backtest(run_id: str, request: Request) -> dict[str, Any]:
-    killed = await cancel_run_subprocess(run_id)
     with _store(request).session() as db:
-        r = db.get(BacktestRunRow, run_id)
-        if not r:
+        changed = _finish_run(
+            db, BacktestRunRow, run_id, "cancelled", expected=("pending", "running"),
+            logs=BacktestRunRow.logs + "[system] Cancellation requested.\n",
+        )
+        db.commit()
+        status = db.scalar(select(BacktestRunRow.status).where(BacktestRunRow.id == run_id))
+        if status is None:
             raise HTTPException(status_code=404, detail="Backtest run not found")
-        if r.status in ("pending", "running"):
-            r.status = "cancelled"
-            r.logs = (r.logs or "") + "[system] Cancellation requested.\n"
-            r.finished_at = datetime.now(UTC)
-            db.commit()
-        return {"id": r.id, "status": r.status, "terminated_process": killed}
+    killed = changed and await cancel_run_subprocess(run_id)
+    return {"id": run_id, "status": status, "terminated_process": killed}
 
 
 @router.get("/backtests/{run_id}/stream")
@@ -623,7 +758,9 @@ async def stream_backtest_status(run_id: str, request: Request) -> StreamingResp
             if await request.is_disconnected():
                 break
             with store.session() as db:
-                r = db.get(BacktestRunRow, run_id)
+                r = db.get(BacktestRunRow, run_id, options=[load_only(
+                    BacktestRunRow.status, BacktestRunRow.logs, BacktestRunRow.error_message,
+                )])
                 if not r:
                     yield f"data: {json.dumps({'error': 'Not found'})}\n\n"
                     break
@@ -656,7 +793,7 @@ async def run_backtest_multi_start(
     store = _store(request)
     settings = _settings(request)
     with store.session() as db:
-        r = db.get(BacktestRunRow, run_id)
+        r = db.get(BacktestRunRow, run_id, options=[defer(BacktestRunRow.bars_json)])
         if not r:
             raise HTTPException(status_code=404, detail="Backtest run not found")
         if r.status != "succeeded" or not r.result_json:
@@ -686,7 +823,7 @@ async def run_backtest_multi_start(
 
     try:
         output = await run_job_in_subprocess(
-            f"{run_id}_ms", job_payload, max(settings.backtest_timeout_sec, 180)
+            f"{run_id}_ms_{uuid4().hex[:8]}", job_payload, max(settings.backtest_timeout_sec, 180)
         )
     except Exception as exc:
         detail = _mask_worker_error(exc, job_payload)
@@ -694,11 +831,12 @@ async def run_backtest_multi_start(
 
     multi_start = output["multi_start"]
     with store.session() as db:
-        r = db.get(BacktestRunRow, run_id)
+        r = db.get(BacktestRunRow, run_id, options=[defer(BacktestRunRow.bars_json)])
         if r and r.result_json:
             parsed = json.loads(r.result_json)
             parsed["multi_start"] = multi_start
             r.result_json = json.dumps(parsed)
+            r.multi_start_json = json.dumps(multi_start)
             db.commit()
     return multi_start
 
@@ -778,55 +916,46 @@ def _validate_strategy_params(params: dict[str, Any], specs: list[ParamSpec]) ->
             raise HTTPException(status_code=422, detail=f"Parameter '{name}' must be one of {spec.options}")
 
 
-async def _execute_sweep_task(
-    sweep_id: str,
+async def _execute_ranked_task(
+    run_id: str,
     job_payload: dict[str, Any],
     store: StateStore,
     timeout_sec: int,
 ) -> None:
+    is_arena = job_payload.get("mode") == "arena"
+    model = ArenaRunRow if is_arena else SweepRunRow
     with store.session() as db:
-        row = db.get(SweepRunRow, sweep_id)
-        if not row or row.status == "cancelled":
+        if not _update_run(
+            db, model, run_id, ("pending",), status="running",
+            lease_expires_at=datetime.now(UTC) + RUN_LEASE_DURATION,
+        ):
             return
-        row.status = "running"
         db.commit()
 
-    def _on_progress(done: int, total: int) -> None:
+    def on_progress(done: int, total: int) -> None:
         with store.session() as db:
-            row = db.get(SweepRunRow, sweep_id)
-            if row:
-                row.progress_done = done
-                row.progress_total = total
-                db.commit()
+            _update_run(db, model, run_id, ("running",), progress_done=done, progress_total=total)
+            db.commit()
 
     try:
-        output = await run_job_in_subprocess(
-            sweep_id, job_payload, max(timeout_sec, 300), on_progress=_on_progress
+        output = await _run_with_lease(
+            store, model, run_id,
+            run_job_in_subprocess(run_id, job_payload, max(timeout_sec, 300), on_progress=on_progress),
         )
         with store.session() as db:
-            row = db.get(SweepRunRow, sweep_id)
-            if not row or row.status == "cancelled":
-                return
-            row.status = "succeeded"
-            row.progress_done = row.progress_total
-            row.results_json = json.dumps(output["sweep"])
-            row.finished_at = datetime.now(UTC)
+            _finish_run(
+                db, model, run_id, "succeeded", progress_done=model.progress_total,
+                results_json=json.dumps(output["entries" if is_arena else "sweep"]),
+            )
             db.commit()
     except asyncio.CancelledError:
         with store.session() as db:
-            row = db.get(SweepRunRow, sweep_id)
-            if row:
-                row.status = "cancelled"
-                row.finished_at = datetime.now(UTC)
-                db.commit()
+            _finish_run(db, model, run_id, "cancelled")
+            db.commit()
     except Exception as exc:
         with store.session() as db:
-            row = db.get(SweepRunRow, sweep_id)
-            if row and row.status != "cancelled":
-                row.status = "failed"
-                row.error_message = _mask_worker_error(exc, job_payload)
-                row.finished_at = datetime.now(UTC)
-                db.commit()
+            _finish_run(db, model, run_id, "failed", error_message=_mask_worker_error(exc, job_payload))
+            db.commit()
 
 
 @router.post("/sweeps")
@@ -862,6 +991,7 @@ def submit_sweep(
     with store.session() as db:
         row = SweepRunRow(
             id=sweep_id,
+            lease_expires_at=datetime.now(UTC) + RUN_LEASE_DURATION,
             status="pending",
             strategy_id=summary.id,
             strategy_name=summary.name,
@@ -900,7 +1030,8 @@ def submit_sweep(
         "close_on_end": payload.close_on_end,
     }
     background_tasks.add_task(
-        _execute_sweep_task, sweep_id, job_payload, store, settings.backtest_timeout_sec
+        _start_background_run, request, _execute_ranked_task, sweep_id,
+        job_payload, store, settings.backtest_timeout_sec
     )
     return {"sweep_id": sweep_id, "status": "pending", "total_trials": len(combos)}
 
@@ -953,16 +1084,15 @@ def get_sweep_detail(sweep_id: str, request: Request) -> dict[str, Any]:
 
 @router.post("/sweeps/{sweep_id}/cancel")
 async def cancel_sweep(sweep_id: str, request: Request) -> dict[str, Any]:
-    killed = await cancel_run_subprocess(sweep_id)
     with _store(request).session() as db:
-        r = db.get(SweepRunRow, sweep_id)
-        if not r:
+        changed = _finish_run(db, SweepRunRow, sweep_id, "cancelled", expected=("pending", "running"))
+        db.commit()
+        status = db.scalar(select(SweepRunRow.status).where(SweepRunRow.id == sweep_id))
+        if status is None:
             raise HTTPException(status_code=404, detail="Sweep run not found")
-        if r.status in ("pending", "running"):
-            r.status = "cancelled"
-            r.finished_at = datetime.now(UTC)
-            db.commit()
-        return {"id": r.id, "status": r.status, "terminated_process": killed}
+    killed = changed and await cancel_run_subprocess(sweep_id)
+    return {"id": sweep_id, "status": status, "terminated_process": killed}
+
 
 
 @router.post("/sweeps/{sweep_id}/ai-audit", response_model=SweepAiAuditResponse)
@@ -1164,11 +1294,11 @@ def update_telegram_config(body: TelegramConfigUpdate, request: Request) -> Tele
     store = _store(request)
     for w in body.watches:
         _resolve_strategy_and_ds(w.strategy_id, w.datasource_id, w.timeframe, store, params=w.params)
-    with _TG_STATE_LOCK, store.session() as db:
-        row = db.get(TelegramAlertConfigRow, "default")
+    with store.edit_telegram_config() as (db, row):
         if row is None:
             row = TelegramAlertConfigRow(id="default")
             db.add(row)
+        seen_ids = scoped_telegram_seen_ids(row)
         old_watches = json.loads(row.watches_json or "[]")
         old_watch_ids = {str(w.get("id")) for w in old_watches if isinstance(w, dict) and w.get("id")}
 
@@ -1197,14 +1327,13 @@ def update_telegram_config(body: TelegramConfigUpdate, request: Request) -> Tele
         if row.last_checked_at is not None:
             new_watch_ids = [w.id for w in body.watches if w.id not in old_watch_ids]
             if new_watch_ids:
-                seen_ids: list[str] = json.loads(row.sent_signal_ids_json or "[]")
                 seen_set = set(seen_ids)
                 for wid in new_watch_ids:
                     marker = f"{_PENDING_BOOTSTRAP_PREFIX}{wid}"
                     if marker not in seen_set:
                         seen_ids.append(marker)
                         seen_set.add(marker)
-                row.sent_signal_ids_json = json.dumps(seen_ids[-300:])
+        row.sent_signal_ids_json = json.dumps(seen_ids[-TELEGRAM_DEDUP_RETENTION:])
         row.last_error = None
         db.commit()
         db.refresh(row)
@@ -1285,55 +1414,6 @@ def _arena_row_to_detail(row: ArenaRunRow) -> ArenaRunDetail:
     )
 
 
-async def _execute_arena_task(
-    arena_id: str,
-    job_payload: dict[str, Any],
-    store: StateStore,
-    timeout_sec: int,
-) -> None:
-    with store.session() as db:
-        row = db.get(ArenaRunRow, arena_id)
-        if not row or row.status == "cancelled":
-            return
-        row.status = "running"
-        db.commit()
-
-    def _on_progress(done: int, total: int) -> None:
-        with store.session() as db:
-            row = db.get(ArenaRunRow, arena_id)
-            if row:
-                row.progress_done = done
-                row.progress_total = total
-                db.commit()
-
-    try:
-        output = await run_job_in_subprocess(
-            arena_id, job_payload, max(timeout_sec, 300), on_progress=_on_progress
-        )
-        with store.session() as db:
-            row = db.get(ArenaRunRow, arena_id)
-            if not row or row.status == "cancelled":
-                return
-            row.status = "succeeded"
-            row.progress_done = row.progress_total
-            row.results_json = json.dumps(output["entries"])
-            row.finished_at = datetime.now(UTC)
-            db.commit()
-    except asyncio.CancelledError:
-        with store.session() as db:
-            row = db.get(ArenaRunRow, arena_id)
-            if row:
-                row.status = "cancelled"
-                row.finished_at = datetime.now(UTC)
-                db.commit()
-    except Exception as exc:
-        with store.session() as db:
-            row = db.get(ArenaRunRow, arena_id)
-            if row and row.status != "cancelled":
-                row.status = "failed"
-                row.error_message = _mask_worker_error(exc, job_payload)
-                row.finished_at = datetime.now(UTC)
-                db.commit()
 
 
 @router.get("/leaderboard", response_model=list[LeaderboardEntry])
@@ -1360,14 +1440,19 @@ def get_leaderboard(
 
         bt_rows = (
             db.query(BacktestRunRow)
+            .options(
+                defer(BacktestRunRow.bars_json), defer(BacktestRunRow.result_json),
+                defer(BacktestRunRow.logs), defer(BacktestRunRow.strategy_code_snapshot),
+                defer(BacktestRunRow.snapshot_metadata_json),
+            )
             .filter(BacktestRunRow.status == "succeeded", BacktestRunRow.result_json.is_not(None))
             .order_by(BacktestRunRow.created_at.desc())
             .limit(60)
             .all()
         )
         for r in bt_rows:
-            parsed = json.loads(r.result_json or "{}")
-            if "metrics" not in parsed:
+            metrics, multi_start = _backtest_summary(r, include_multi_start=True)
+            if metrics is None:
                 continue
             entries.append(
                 LeaderboardEntry(
@@ -1387,12 +1472,8 @@ def get_leaderboard(
                     end_time=r.end_time,
                     params=json.loads(r.params_json or "{}"),
                     cost=TradingCostModel.model_validate_json(r.cost_json, context=_STORED_COST_CONTEXT),
-                    metrics=PerformanceMetrics(**parsed["metrics"]),
-                    multi_start=(
-                        MultiStartReport(**parsed["multi_start"])
-                        if parsed.get("multi_start")
-                        else None
-                    ),
+                    metrics=PerformanceMetrics(**metrics),
+                    multi_start=MultiStartReport(**multi_start) if multi_start else None,
                     created_at=r.finished_at or r.created_at,
                 )
             )
@@ -1495,6 +1576,7 @@ def submit_arena(
     with store.session() as db:
         row = ArenaRunRow(
             id=arena_id,
+            lease_expires_at=datetime.now(UTC) + RUN_LEASE_DURATION,
             status="pending",
             instrument=payload.instrument,
             datasource_id=payload.datasource_id,
@@ -1523,7 +1605,8 @@ def submit_arena(
         "candidates": candidates,
     }
     background_tasks.add_task(
-        _execute_arena_task, arena_id, job_payload, store, settings.backtest_timeout_sec
+        _start_background_run, request, _execute_ranked_task, arena_id,
+        job_payload, store, settings.backtest_timeout_sec
     )
     return {"arena_id": arena_id, "status": "pending", "total_candidates": len(candidates)}
 
@@ -2251,7 +2334,10 @@ def analyze_saved_portfolio(
     legs: list[PortfolioLegInput] = []
     with store.session() as db:
         for idx, item in enumerate(payload.items):
-            row = db.get(BacktestRunRow, item.run_id)
+            row = db.get(BacktestRunRow, item.run_id, options=[load_only(
+                BacktestRunRow.status, BacktestRunRow.strategy_id, BacktestRunRow.strategy_name,
+                BacktestRunRow.timeframe, BacktestRunRow.instrument, BacktestRunRow.result_json,
+            )])
             if not row:
                 raise HTTPException(status_code=404, detail=f"Backtest run not found: {item.run_id}")
             if row.status != "succeeded" or not row.result_json:

@@ -3,28 +3,41 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     Float,
+    ForeignKey,
     Integer,
     MetaData,
     String,
     Text,
+    cast,
     create_engine,
     event,
+    func,
+    inspect,
+    select,
     text,
+    update,
 )
-from sqlalchemy.engine import Engine
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from aulab.config import Settings
 from aulab.db.market_pg import _quote_ident
 
 logger = logging.getLogger(__name__)
+BAR_CHUNK_SIZE = 1000
+RUN_LEASE_DURATION = timedelta(seconds=30)
 
 
 class Base(DeclarativeBase):
@@ -81,6 +94,7 @@ class BacktestRunRow(Base):
     strategy_name: Mapped[str] = mapped_column(String(128), nullable=False)
     strategy_source: Mapped[str] = mapped_column(String(16), nullable=False)
     strategy_code_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    snapshot_metadata_json: Mapped[str | None] = mapped_column(Text)
     params_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     instrument: Mapped[str] = mapped_column(String(16), nullable=False)
     datasource_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -94,10 +108,22 @@ class BacktestRunRow(Base):
     logs: Mapped[str] = mapped_column(Text, nullable=False, default="")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_json: Mapped[str | None] = mapped_column(Text)
+    multi_start_json: Mapped[str | None] = mapped_column(Text)
     bars_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    bars_count: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BacktestBarChunkRow(Base):
+    __tablename__ = "backtest_bar_chunks"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("aulab.backtest_runs.id", ondelete="CASCADE"), primary_key=True)
+    chunk_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    bars_json: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class SweepRunRow(Base):
@@ -118,6 +144,7 @@ class SweepRunRow(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class TelegramAlertConfigRow(Base):
@@ -143,6 +170,16 @@ class TelegramAlertConfigRow(Base):
     )
 
 
+class TelegramDeliveryRow(Base):
+    __tablename__ = "telegram_deliveries"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    bot_key: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class ArenaRunRow(Base):
     __tablename__ = "arena_runs"
 
@@ -157,6 +194,7 @@ class ArenaRunRow(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class StateStore:
@@ -170,45 +208,73 @@ class StateStore:
     def session(self) -> Session:
         return self._session_factory()
 
+    @contextmanager
+    def edit_telegram_config(self) -> Iterator[tuple[Session, TelegramAlertConfigRow | None]]:
+        with self.session() as db:
+            if self.is_sqlite:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            row = db.get(TelegramAlertConfigRow, "default", with_for_update=True)
+            yield db, row
 
-def _recover_interrupted_runs(store: StateStore) -> None:
-    """Mark stale pending/running jobs from a previous server crash as failed on startup."""
+
+def recover_interrupted_runs(store: StateStore) -> None:
+    """Fail interrupted jobs whose owner no longer renews their lease."""
     now = datetime.now(UTC)
     with store.session() as db:
-        changed = False
         for model in (BacktestRunRow, SweepRunRow, ArenaRunRow):
-            stale = db.query(model).filter(model.status.in_(("pending", "running"))).all()
-            for row in stale:
-                row.status = "failed"
-                row.error_message = row.error_message or "Interrupted by server restart"
-                row.finished_at = now
-                changed = True
-        if changed:
-            db.commit()
+            db.execute(update(model).where(
+                model.status.in_(("pending", "running")),
+                model.lease_expires_at.is_(None) | (model.lease_expires_at <= now),
+            ).values(
+                status="failed",
+                error_message=func.coalesce(model.error_message, "Interrupted by server restart"),
+                finished_at=now,
+                lease_expires_at=None,
+            ))
+        db.commit()
 
 
-def _ensure_additive_columns(engine: Engine, is_sqlite: bool, schema: str | None) -> None:
+def _ensure_additive_columns(conn: Connection, schema: str | None) -> None:
     """Idempotently add newly introduced nullable/defaulted columns on existing DB tables."""
-    from sqlalchemy import inspect as sa_inspect
+    timestamp_type = "TIMESTAMP WITH TIME ZONE" if schema else "DATETIME"
+    columns = {
+        "telegram_alert_config": {"macro_config_json": "TEXT NOT NULL DEFAULT '{}'"},
+        "backtest_runs": {
+            "snapshot_metadata_json": "TEXT",
+            "summary_json": "TEXT",
+            "multi_start_json": "TEXT",
+            "bars_count": "INTEGER",
+            "lease_expires_at": timestamp_type,
+        },
+        "sweep_runs": {"lease_expires_at": timestamp_type},
+        "arena_runs": {"lease_expires_at": timestamp_type},
+    }
+    inspector = inspect(conn)
+    for table, additions in columns.items():
+        existing = {c["name"] for c in inspector.get_columns(table, schema=schema)}
+        qualified = f"{_quote_ident(schema)}.{table}" if schema else table
+        clause = "IF NOT EXISTS " if schema else ""
+        for name, sql_type in additions.items():
+            if name not in existing:
+                conn.exec_driver_sql(f"ALTER TABLE {qualified} ADD COLUMN {clause}{name} {sql_type}")
 
+
+def _backfill_backtest_summaries(store: StateStore) -> None:
+    row = BacktestRunRow
+    if store.is_sqlite:
+        metrics = func.json_extract(row.result_json, "$.metrics")
+        multi_start = func.json_extract(row.result_json, "$.multi_start")
+    else:
+        metrics = cast(func.json_extract_path(cast(row.result_json, JSON), "metrics"), Text)
+        multi_start = cast(func.json_extract_path(cast(row.result_json, JSON), "multi_start"), Text)
     try:
-        insp = sa_inspect(engine)
-        tbl_schema = None if is_sqlite else schema
-        cols = {c["name"] for c in insp.get_columns("telegram_alert_config", schema=tbl_schema)}
-        if "macro_config_json" not in cols:
-            tbl = (
-                "telegram_alert_config"
-                if is_sqlite or not schema
-                else f"{_quote_ident(schema)}.telegram_alert_config"
-            )
-            with engine.begin() as conn:
-                conn.execute(
-                    text(
-                        f"ALTER TABLE {tbl} ADD COLUMN macro_config_json TEXT NOT NULL DEFAULT '{{}}'"
-                    )
-                )
+        with store.engine.begin() as conn:
+            conn.execute(update(row).where(
+                row.summary_json.is_(None), row.result_json.is_not(None),
+            ).values(summary_json=func.coalesce(metrics, "null"), multi_start_json=multi_start))
     except Exception as exc:
-        logger.warning("Additive schema check skipped: %s", exc)
+        # Legacy nonstandard JSON remains readable through the compatibility path.
+        logger.warning("Backtest summary backfill skipped: %s", type(exc).__name__)
 
 
 def init_state_store(settings: Settings) -> StateStore:
@@ -226,12 +292,16 @@ def init_state_store(settings: Settings) -> StateStore:
                 )
             schema_q = _quote_ident(settings.state_schema)
             with pg_engine.begin() as conn:
+                conn.execute(
+                    select(func.pg_advisory_xact_lock(func.hashtext(f"aulab-state:{settings.state_schema}")))
+                )
                 conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema_q}"))
-            Base.metadata.create_all(pg_engine)
-            _ensure_additive_columns(pg_engine, is_sqlite=False, schema=settings.state_schema)
+                Base.metadata.create_all(conn)
+                _ensure_additive_columns(conn, settings.state_schema)
             store = StateStore(pg_engine, is_sqlite=False)
             _seed_default_datasources(store)
-            _recover_interrupted_runs(store)
+            recover_interrupted_runs(store)
+            _backfill_backtest_summaries(store)
             return store
         except Exception as exc:  # pragma: no cover - fallback path exercised when PG unavailable
             if pg_engine is not None:
@@ -258,17 +328,21 @@ def init_state_store(settings: Settings) -> StateStore:
         cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
 
-    Base.metadata.create_all(sqlite_engine)
-    _ensure_additive_columns(sqlite_engine, is_sqlite=True, schema=None)
+    with sqlite_engine.begin() as conn:
+        # SQLite has no ADD COLUMN IF NOT EXISTS. Lock before inspecting the schema.
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        Base.metadata.create_all(conn)
+        _ensure_additive_columns(conn, None)
     store = StateStore(sqlite_engine, is_sqlite=True)
     _seed_default_datasources(store)
-    _recover_interrupted_runs(store)
+    recover_interrupted_runs(store)
+    _backfill_backtest_summaries(store)
     return store
 
 
 def _seed_default_datasources(store: StateStore) -> None:
     defaults = [
-        DataSourceConfigRow(
+        dict(
             id="au-market-1m",
             name="沪金 AU 1m (market_bars_1m)",
             instrument="AU",
@@ -278,7 +352,7 @@ def _seed_default_datasources(store: StateStore) -> None:
             source_timeframe="1m",
             source_timezone="Asia/Shanghai",
         ),
-        DataSourceConfigRow(
+        dict(
             id="au-market-1h",
             name="沪金 AU 1h (market_bars_1h)",
             instrument="AU",
@@ -288,7 +362,7 @@ def _seed_default_datasources(store: StateStore) -> None:
             source_timeframe="1h",
             source_timezone="Asia/Shanghai",
         ),
-        DataSourceConfigRow(
+        dict(
             id="au-market-1d",
             name="沪金 AU 日线 (market_bars_1d)",
             instrument="AU",
@@ -298,7 +372,7 @@ def _seed_default_datasources(store: StateStore) -> None:
             source_timeframe="1d",
             source_timezone="Asia/Shanghai",
         ),
-        DataSourceConfigRow(
+        dict(
             id="gc-market-1h",
             name="COMEX GC 1h (market_bars_1h)",
             instrument="GC",
@@ -308,7 +382,7 @@ def _seed_default_datasources(store: StateStore) -> None:
             source_timeframe="1h",
             source_timezone="Asia/Shanghai",
         ),
-        DataSourceConfigRow(
+        dict(
             id="gc-market-1d",
             name="COMEX GC 日线 (market_bars_1d)",
             instrument="GC",
@@ -318,7 +392,7 @@ def _seed_default_datasources(store: StateStore) -> None:
             source_timeframe="1d",
             source_timezone="Asia/Shanghai",
         ),
-        DataSourceConfigRow(
+        dict(
             id="gc-market-1m",
             name="COMEX GC 1m (market_bars_1m)",
             instrument="GC",
@@ -328,7 +402,7 @@ def _seed_default_datasources(store: StateStore) -> None:
             source_timeframe="1m",
             source_timezone="Asia/Shanghai",
         ),
-        DataSourceConfigRow(
+        dict(
             id="xau-market-1h",
             name="现货 XAUUSD 1h (market_bars_1h)",
             instrument="XAU",
@@ -338,7 +412,7 @@ def _seed_default_datasources(store: StateStore) -> None:
             source_timeframe="1h",
             source_timezone="Asia/Shanghai",
         ),
-        DataSourceConfigRow(
+        dict(
             id="xau-market-1d",
             name="现货 XAUUSD 日线 (market_bars_1d)",
             instrument="XAU",
@@ -348,7 +422,7 @@ def _seed_default_datasources(store: StateStore) -> None:
             source_timeframe="1d",
             source_timezone="Asia/Shanghai",
         ),
-        DataSourceConfigRow(
+        dict(
             id="xau-market-1m",
             name="现货 XAUUSD 1m (market_bars_1m)",
             instrument="XAU",
@@ -360,8 +434,6 @@ def _seed_default_datasources(store: StateStore) -> None:
         ),
     ]
     with store.session() as db:
-        existing_ids = {row.id for row in db.query(DataSourceConfigRow.id).all()}
-        missing = [item for item in defaults if item.id not in existing_ids]
-        if missing:
-            db.add_all(missing)
-            db.commit()
+        insert = sqlite_insert if store.is_sqlite else pg_insert
+        db.execute(insert(DataSourceConfigRow).values(defaults).on_conflict_do_nothing())
+        db.commit()
