@@ -6,9 +6,9 @@
 //|  Leg 3 (Base+3): 月度首周初始平衡突破 IB (5.0 ATR 对称收盘吊灯)   |
 //|  7/7全正 · 动态IAR 0.04步长 · 单腿灾备硬损 · 离线非农防线         |
 //+------------------------------------------------------------------+
-// v2.11: verified fills, durable exit replay, broker risk and clock guards.
+// v2.12: preserve SMC structure SL across delayed fills, parity L3 peak seed, single-instance lock, Magic upper guard.
 #property copyright "AuLab Quantitative Platform"
-#property version   "2.11"
+#property version   "2.12"
 #property description "AuLab 3合1动态锁仓 B组S4 (Hedging原生 · 绝不碰手工单 · SMC扫流动性 + 三兵Elder + 月度首周IB · 7/7全正)"
 
 #include <Trade/Trade.mqh>
@@ -156,6 +156,68 @@ bool SaveStateRecord(double &values[])
    }
    GlobalVariablesFlush();
    return true;
+}
+
+bool     g_ownsInstanceLock = false;
+double   g_instanceLockTag  = 0.0;
+
+double ChartLockTag(const long chartId)
+{
+   return (double)((StateHash(StringFormat("%I64d", chartId)) % 1000000000) + 1);
+}
+
+bool IsActiveChartTag(const double tag)
+{
+   long cid = ChartFirst();
+   while(cid >= 0)
+   {
+      if(MathAbs(ChartLockTag(cid) - tag) < 0.5) return true;
+      cid = ChartNext(cid);
+   }
+   return false;
+}
+
+bool AcquireInstanceLock()
+{
+   if(MQLInfoInteger(MQL_TESTER)) return true;
+   string key = GvKey(0, "LK");
+   double myTag = ChartLockTag(ChartID());
+   if(GlobalVariableCheck(key))
+   {
+      double holder = GlobalVariableGet(key);
+      if(MathAbs(holder - myTag) < 0.5)
+      {
+         g_ownsInstanceLock = true;
+         g_instanceLockTag = myTag;
+         return true;
+      }
+      if(IsActiveChartTag(holder))
+      {
+         Alert("[AuLab HedgeS4] 检测到同终端已有相同 Magic 的实例在运行，拒绝重复挂载以防状态互相覆盖！");
+         return false;
+      }
+      if(!GlobalVariableSetOnCondition(key, myTag, holder)) return false;
+   }
+   else
+   {
+      if(GlobalVariableSet(key, myTag) == 0) return false;
+   }
+   GlobalVariablesFlush();
+   g_ownsInstanceLock = true;
+   g_instanceLockTag = myTag;
+   return true;
+}
+
+void ReleaseInstanceLock()
+{
+   if(!g_ownsInstanceLock || MQLInfoInteger(MQL_TESTER)) return;
+   string key = GvKey(0, "LK");
+   if(GlobalVariableCheck(key) && MathAbs(GlobalVariableGet(key) - g_instanceLockTag) < 0.5)
+   {
+      GlobalVariableDel(key);
+      GlobalVariablesFlush();
+   }
+   g_ownsInstanceLock = false;
 }
 
 bool LoadStateRecord(double &values[])
@@ -1212,9 +1274,20 @@ void EvaluateExits(const int shift, const datetime bar)
          {
             if((ulong)PositionGetInteger(POSITION_IDENTIFIER) != g_l1Ticket)
             {
-               g_l1Ticket  = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
-               g_l1Extreme = (side > 0) ? MathMax(entry, highPx) : MathMin(entry, lowPx);
-               g_l1InitSl = (side > 0) ? (entry - 2.0 * g_atr14) : (entry + 2.0 * g_atr14);
+               g_l1Ticket = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+               bool hasPendingSl = (g_l1InitSl > 0.0) &&
+                                   ((side > 0 && g_l1InitSl < entry) || (side < 0 && g_l1InitSl > entry));
+               if(hasPendingSl)
+               {
+                  double baseExt = (g_l1Extreme > 0.0) ? g_l1Extreme : entry;
+                  g_l1Extreme = (side > 0) ? MathMax(MathMax(baseExt, entry), highPx)
+                                           : MathMin(MathMin(baseExt, entry), lowPx);
+               }
+               else
+               {
+                  g_l1Extreme = (side > 0) ? MathMax(entry, highPx) : MathMin(entry, lowPx);
+                  g_l1InitSl = (side > 0) ? (entry - 2.0 * g_atr14) : (entry + 2.0 * g_atr14);
+               }
             }
             else
             {
@@ -1276,8 +1349,8 @@ void EvaluateExits(const int shift, const datetime bar)
          datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
          if(opened < bar + 3600)
          {
-            if((ulong)PositionGetInteger(POSITION_IDENTIFIER) != g_l3Ticket) { g_l3Ticket = (ulong)PositionGetInteger(POSITION_IDENTIFIER); g_l3PeakClose = closePx; g_l3PeakReady = true; }
-            else if(!g_l3PeakReady) { g_l3PeakClose = closePx; g_l3PeakReady = true; }
+            if((ulong)PositionGetInteger(POSITION_IDENTIFIER) != g_l3Ticket) { g_l3Ticket = (ulong)PositionGetInteger(POSITION_IDENTIFIER); g_l3PeakClose = side > 0 ? MathMax(entry, closePx) : MathMin(entry, closePx); g_l3PeakReady = true; }
+            else if(!g_l3PeakReady) { g_l3PeakClose = side > 0 ? MathMax(entry, closePx) : MathMin(entry, closePx); g_l3PeakReady = true; }
             else g_l3PeakClose = (side > 0) ? MathMax(g_l3PeakClose, closePx) : MathMin(g_l3PeakClose, closePx);
 
             double w = 5.0 * g_atr14;
@@ -1312,13 +1385,24 @@ void EvaluateEntries(const int shift, const datetime bar)
       {
          double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
          double lots0 = CalcDynamicLegLots(g_atr14, 0.25, g_iarRank1h, rem);
-         if(lots0 > 0.0 && OpenLegPosition(0, g_legSignal[0], lots0))
+         if(lots0 > 0.0)
          {
-            if(GetLegRealPosition(0, tk, side, vol, entry, sl, pnl))
-               g_l1Ticket = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+            // Persist original SMC structure SL & signal extreme BEFORE order send so delayed fills keep exact SL.
+            g_l1Ticket   = 0;
             g_l1InitSl   = g_smcInitSlHint;
             g_l1Extreme  = (g_legSignal[0] > 0) ? highPx : lowPx;
             g_l1StopLine = g_smcInitSlHint;
+            if(OpenLegPosition(0, g_legSignal[0], lots0))
+            {
+               if(GetLegRealPosition(0, tk, side, vol, entry, sl, pnl))
+                  g_l1Ticket = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+            }
+            else if(g_entryIntent[0] == 0)
+            {
+               g_l1InitSl   = 0.0;
+               g_l1Extreme  = 0.0;
+               g_l1StopLine = 0.0;
+            }
          }
       }
    }
@@ -1524,7 +1608,7 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
    }
 
-   if(InpMagicNumber == 0)
+   if(InpMagicNumber == 0 || InpMagicNumber > ULONG_MAX - 3)
    {
       Alert("[AuLab HedgeS4] 锁仓版 EA 禁止设 InpMagicNumber=0！请设为非零基数(如 202670)以隔离手工单。");
       return INIT_PARAMETERS_INCORRECT;
@@ -1545,6 +1629,9 @@ int OnInit()
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
       return INIT_FAILED;
 
+   if(!AcquireInstanceLock())
+      return INIT_FAILED;
+
    g_trade.SetAsyncMode(false);
    g_trade.SetDeviationInPoints(InpSlippagePoints);
    g_trade.SetTypeFilling(g_fillingMode);
@@ -1556,7 +1643,7 @@ int OnInit()
    ProcessClosedBars();
    MaintainProtection(true);
    RenderDashboard();
-   PrintFormat("[AuLab HedgeS4 v2.11] Ready %s %s | Magics=%I64u/%I64u/%I64u | Dyn=%s Scale=%.2f MaxLeg=%.2f MaxTot=%.2f",
+   PrintFormat("[AuLab HedgeS4 v2.12] Ready %s %s | Magics=%I64u/%I64u/%I64u | Dyn=%s Scale=%.2f MaxLeg=%.2f MaxTot=%.2f",
                _Symbol, EnumToString(InpTimeframe), LegMagic(0), LegMagic(1), LegMagic(2),
                InpUseDynamicSizing ? "ON" : "OFF", InpRiskScale, InpMaxLotsPerLeg, InpMaxTotalLots);
    return INIT_SUCCEEDED;
@@ -1565,6 +1652,7 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    if(g_initialized && g_stateDirty && reason != REASON_INITFAILED) SaveAuxState();
+   ReleaseInstanceLock();
    ObjectsDeleteAll(0, HudPrefix());
    Comment("");
 }

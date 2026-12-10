@@ -6,9 +6,9 @@
 //|  Leg 3 (Base+3): 1h ATR 升水 × TR 漂移 + 5.0 ATR 收盘吊灯        |
 //|  三腿独立Magic持仓 · 动态IAR 0.04步长 · 单腿灾备硬损 · 离线非农防线|
 //+------------------------------------------------------------------+
-// v2.11: verified fills, durable exit replay, broker risk and clock guards.
+// v2.12: parity 8H sealing, same-bar exit lock, single-instance lock, Magic upper guard.
 #property copyright "AuLab Quantitative Platform"
-#property version   "2.11"
+#property version   "2.12"
 #property description "AuLab 3合1动态锁仓EA (Hedging原生版 · 三腿独立Magic绝不碰手工单 · 首2hIB + 8H升水Qstick + 1h升水TR · 0.04步长动态IAR)"
 
 #include <Trade/Trade.mqh>
@@ -160,6 +160,68 @@ bool SaveStateRecord(double &values[])
    return true;
 }
 
+bool     g_ownsInstanceLock = false;
+double   g_instanceLockTag  = 0.0;
+
+double ChartLockTag(const long chartId)
+{
+   return (double)((StateHash(StringFormat("%I64d", chartId)) % 1000000000) + 1);
+}
+
+bool IsActiveChartTag(const double tag)
+{
+   long cid = ChartFirst();
+   while(cid >= 0)
+   {
+      if(MathAbs(ChartLockTag(cid) - tag) < 0.5) return true;
+      cid = ChartNext(cid);
+   }
+   return false;
+}
+
+bool AcquireInstanceLock()
+{
+   if(MQLInfoInteger(MQL_TESTER)) return true;
+   string key = GvKey(0, "LK");
+   double myTag = ChartLockTag(ChartID());
+   if(GlobalVariableCheck(key))
+   {
+      double holder = GlobalVariableGet(key);
+      if(MathAbs(holder - myTag) < 0.5)
+      {
+         g_ownsInstanceLock = true;
+         g_instanceLockTag = myTag;
+         return true;
+      }
+      if(IsActiveChartTag(holder))
+      {
+         Alert("[AuLab HedgePro3] 检测到同终端已有相同 Magic 的实例在运行，拒绝重复挂载以防状态互相覆盖！");
+         return false;
+      }
+      if(!GlobalVariableSetOnCondition(key, myTag, holder)) return false;
+   }
+   else
+   {
+      if(GlobalVariableSet(key, myTag) == 0) return false;
+   }
+   GlobalVariablesFlush();
+   g_ownsInstanceLock = true;
+   g_instanceLockTag = myTag;
+   return true;
+}
+
+void ReleaseInstanceLock()
+{
+   if(!g_ownsInstanceLock || MQLInfoInteger(MQL_TESTER)) return;
+   string key = GvKey(0, "LK");
+   if(GlobalVariableCheck(key) && MathAbs(GlobalVariableGet(key) - g_instanceLockTag) < 0.5)
+   {
+      GlobalVariableDel(key);
+      GlobalVariablesFlush();
+   }
+   g_ownsInstanceLock = false;
+}
+
 bool LoadStateRecord(double &values[])
 {
    if(MQLInfoInteger(MQL_TESTER)) return false;
@@ -307,6 +369,14 @@ long Xau8hBucketId(const datetime serverBarTime)
    XauTradingClock(serverBarTime, dt);
    long dayKey = (long)dt.year * 10000 + dt.mon * 100 + dt.day;
    return dayKey * 10 + dt.hour / 8;
+}
+
+bool XauScheduled8hTerminal(const datetime time)
+{
+   MqlDateTime ny;
+   TimeToStruct(ServerToNyTime(time), ny);
+   return ny.day_of_week >= 1 && ny.day_of_week <= 5 &&
+          ny.min == 0 && (ny.hour + 7) % 8 == 7;
 }
 
 bool IsMacroEntryBlocked(const datetime serverBarTime, string &reasonOut)
@@ -640,7 +710,7 @@ bool ComputeAllIndicatorsAndSignals(const int shift)
    g_iarRank1h = ComputeMidrank(atr14, last - 1, 100, g_atr14);
 
    // --- LEG 1: First-2h IB x CLV(6) + Wide SuperTrend(14, 4.5) ---
-   RunSuperTrendSeries(h, l, c, atr14, copied, 15, 4.5, g_st1hDir, g_st1hFlip, g_st1hLine);
+   RunSuperTrendSeries(h, l, c, atr14, copied, 14, 4.5, g_st1hDir, g_st1hFlip, g_st1hLine);
 
    int curDay = XauTradingDayKey(rates[last].time);
    bool sawPriorDay = false;
@@ -688,6 +758,7 @@ bool ComputeAllIndicatorsAndSignals(const int shift)
    long curB = -1;
    double bo = 0, bh = 0, bl = 0, bc = 0;
    bool firstPartialSkipped = false;
+   bool fallbackNow = false;
    for(int i = 0; i < copied; i++)
    {
       long bid = Xau8hBucketId(rates[i].time);
@@ -699,8 +770,15 @@ bool ComputeAllIndicatorsAndSignals(const int shift)
             {
                mo[mCount] = bo; mh[mCount] = bh; ml[mCount] = bl; mc[mCount] = bc; mbId[mCount] = curB;
                mCount++;
+               fallbackNow = i == last && !XauScheduled8hTerminal(rates[i - 1].time);
             }
             firstPartialSkipped = true;
+         }
+         else
+         {
+            MqlDateTime clock;
+            XauTradingClock(rates[i].time, clock);
+            firstPartialSkipped = clock.min == 0 && clock.hour % 8 == 0;
          }
          curB = bid;
          bo = o[i]; bh = h[i]; bl = l[i]; bc = c[i];
@@ -712,9 +790,7 @@ bool ComputeAllIndicatorsAndSignals(const int shift)
          bc = c[i];
       }
    }
-   datetime liveBarTime = iTime(_Symbol, PERIOD_H1, shift - 1);
-   long liveBucket = (liveBarTime > 0) ? Xau8hBucketId(liveBarTime) : Xau8hBucketId((datetime)((long)rates[last].time + 3600));
-   bool sealedNow = (curB >= 0 && firstPartialSkipped && liveBucket != curB);
+   bool sealedNow = (curB >= 0 && firstPartialSkipped && XauScheduled8hTerminal(rates[last].time));
    if(sealedNow && mCount < 150)
    {
       mo[mCount] = bo; mh[mCount] = bh; ml[mCount] = bl; mc[mCount] = bc; mbId[mCount] = curB;
@@ -724,7 +800,7 @@ bool ComputeAllIndicatorsAndSignals(const int shift)
    g_sealed8hNow = false;
    g_legSignal[1] = 0;
    g_st8hFlip = 0;
-   if(mCount >= 55)
+   if(mCount >= 45)
    {
       double matr14[], matr5[], matr20[], matr10[];
       if(BuildWilderAtr(mh, ml, mc, mCount, 14, matr14) &&
@@ -738,12 +814,11 @@ bool ComputeAllIndicatorsAndSignals(const int shift)
          g_contango8h = (matr20[mlst] > 1e-12) ? (matr5[mlst] / matr20[mlst]) : 1.0;
 
          int stDir8 = 0, stFlip8 = 0; double stLine8 = 0.0;
-         RunSuperTrendSeries(mh, ml, mc, matr10, mCount, 11, 2.5, stDir8, stFlip8, stLine8);
+         RunSuperTrendSeries(mh, ml, mc, matr10, mCount, 10, 2.5, stDir8, stFlip8, stLine8);
          g_st8hDir  = stDir8;
          g_st8hLine = stLine8;
 
-         long latestSealedId = mbId[mlst];
-         if(sealedNow && latestSealedId == curB)
+         if(sealedNow || fallbackNow)
          {
             g_sealed8hNow = true;
             g_st8hFlip = stFlip8;
@@ -1295,7 +1370,7 @@ void EvaluateExits(const int shift, const datetime bar)
 
 }
 
-void EvaluateEntries(const int shift, const datetime bar)
+void EvaluateEntries(const int shift, const datetime bar, const bool &closedThisBar[])
 {
    double closePx = iClose(_Symbol, PERIOD_H1, shift);
    int dayKey = XauTradingDayKey(bar);
@@ -1303,7 +1378,7 @@ void EvaluateEntries(const int shift, const datetime bar)
    {
       ulong tk; int side; double vol, entry, sl, pnl;
       bool hasPos = GetLegRealPosition(0, tk, side, vol, entry, sl, pnl);
-      if(InpEnableLeg1_First2hIb && !hasPos && g_legSignal[0] != 0 && g_lastEntryDay[0] != dayKey)
+      if(!closedThisBar[0] && InpEnableLeg1_First2hIb && !hasPos && g_legSignal[0] != 0 && g_lastEntryDay[0] != dayKey)
       {
          double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
          double lots0 = CalcDynamicLegLots(g_atr14, 0.25, g_iarRank1h, g_convScale, rem);
@@ -1316,7 +1391,7 @@ void EvaluateEntries(const int shift, const datetime bar)
    {
       ulong tk; int side; double vol, entry, sl, pnl;
       bool hasPos = GetLegRealPosition(1, tk, side, vol, entry, sl, pnl);
-      if(InpEnableLeg2_Mtf8hCont && g_sealed8hNow && !hasPos && g_legSignal[1] != 0 && g_lastEntryDay[1] != dayKey)
+      if(!closedThisBar[1] && InpEnableLeg2_Mtf8hCont && g_sealed8hNow && !hasPos && g_legSignal[1] != 0 && g_lastEntryDay[1] != dayKey)
       {
          double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
          double lots1 = CalcDynamicLegLots(g_atr14_8h, 0.50, g_iarRank8h, 1.0, rem);
@@ -1329,7 +1404,7 @@ void EvaluateEntries(const int shift, const datetime bar)
    {
       ulong tk; int side; double vol, entry, sl, pnl;
       bool hasPos = GetLegRealPosition(2, tk, side, vol, entry, sl, pnl);
-      if(InpEnableLeg3_ContangoTr && !hasPos && g_legSignal[2] != 0 && g_lastEntryDay[2] != dayKey)
+      if(!closedThisBar[2] && InpEnableLeg3_ContangoTr && !hasPos && g_legSignal[2] != 0 && g_lastEntryDay[2] != dayKey)
       {
          double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
          double lots2 = CalcDynamicLegLots(g_atr14, 0.25, g_iarRank1h, 1.0, rem);
@@ -1490,13 +1565,16 @@ void ProcessClosedBars()
       if(!unprocessed) continue;
 
       EvaluateExits(shift, bar);
+      bool closedThisBar[3];
+      for(int leg = 0; leg < 3; leg++)
+         closedThisBar[leg] = g_pendingExit[leg] == bar;
       for(int leg = 0; leg < 3; leg++)
          if(bar > g_lastProcessedBar[leg]) g_lastProcessedBar[leg] = bar;
       bool saved = SaveAuxState();
       if(!replay) RetryPendingExits();
       if(saved && !replay && shift == 1 && !g_stateDirty && MaintainProtection(false) &&
          !IsMacroEntryBlocked(TimeCurrent(), g_macroStatusTxt))
-         EvaluateEntries(shift, bar);
+         EvaluateEntries(shift, bar, closedThisBar);
    }
    if(lastShift == 1)
    {
@@ -1521,7 +1599,7 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
    }
 
-   if(InpMagicNumber == 0)
+   if(InpMagicNumber == 0 || InpMagicNumber > ULONG_MAX - 3)
    {
       Alert("[AuLab HedgePro3] 锁仓版 EA 禁止设 InpMagicNumber=0！请设为非零基数(如 202660)以隔离手工单。");
       return INIT_PARAMETERS_INCORRECT;
@@ -1542,6 +1620,9 @@ int OnInit()
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
       return INIT_FAILED;
 
+   if(!AcquireInstanceLock())
+      return INIT_FAILED;
+
    g_trade.SetAsyncMode(false);
    g_trade.SetDeviationInPoints(InpSlippagePoints);
    g_trade.SetTypeFilling(g_fillingMode);
@@ -1553,7 +1634,7 @@ int OnInit()
    ProcessClosedBars();
    MaintainProtection(true);
    RenderDashboard();
-   PrintFormat("[AuLab HedgePro3 v2.11] Ready %s %s | Magics=%I64u/%I64u/%I64u | Dyn=%s Scale=%.2f MaxLeg=%.2f MaxTot=%.2f",
+   PrintFormat("[AuLab HedgePro3 v2.12] Ready %s %s | Magics=%I64u/%I64u/%I64u | Dyn=%s Scale=%.2f MaxLeg=%.2f MaxTot=%.2f",
                _Symbol, EnumToString(InpTimeframe), LegMagic(0), LegMagic(1), LegMagic(2),
                InpUseDynamicSizing ? "ON" : "OFF", InpRiskScale, InpMaxLotsPerLeg, InpMaxTotalLots);
    return INIT_SUCCEEDED;
@@ -1562,6 +1643,7 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    if(g_initialized && g_stateDirty && reason != REASON_INITFAILED) SaveAuxState();
+   ReleaseInstanceLock();
    ObjectsDeleteAll(0, HudPrefix());
    Comment("");
 }

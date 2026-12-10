@@ -629,7 +629,7 @@ def test_production_mt5_ea_execution_and_compile_guards(portfolio: str, margin_m
     assert not re.search(r"\b(?:0x[\da-f]+|\d+)(?:u?ll?|ll?u)\b", code, re.I)
     array_initializers = re.findall(r"^([^;\n]+\[[^\]\n]*\])\s*=\s*\{", code, re.M)
     assert all(re.match(r"\s*const\b", declaration) for declaration in array_initializers)
-    assert re.search(r'#property\s+version\s+"2\.11"', src)
+    assert re.search(r'#property\s+version\s+"2\.12"', src)
 
     def body(name: str) -> str:
         match = re.search(rf"^\w+\s+{name}\([^{{]*\)\n\{{\n(.*?)^\}}", src, re.M | re.S)
@@ -659,7 +659,11 @@ def test_production_mt5_ea_execution_and_compile_guards(portfolio: str, margin_m
     assert "iTime(_Symbol, PERIOD_H1, 1)" in replay and "PrepareBarReplay(latest)" in replay
     assert "iBarShift(_Symbol, PERIOD_H1, g_lastProcessedBar[leg], true)" in replay
     assert re.search(r"EvaluateExits\(shift, bar\);.*g_lastProcessedBar\[leg\] = bar;", replay, re.S)
-    assert re.search(r"if\(saved && !replay && shift == 1.*EvaluateEntries\(shift, bar\);", replay, re.S)
+    assert re.search(
+        r"if\(saved && !replay && shift == 1.*EvaluateEntries\(shift, bar(?:, closedThisBar)?\);",
+        replay,
+        re.S,
+    )
     assert "CopyRates(_Symbol, PERIOD_H1, shift, NEED, rates)" in body("ComputeAllIndicatorsAndSignals")
 
     deal = body("ConfirmedDeal")

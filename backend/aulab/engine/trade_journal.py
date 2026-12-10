@@ -151,19 +151,29 @@ def _build_magic_lookup(ea_metadata: dict[str, dict[str, Any]]) -> dict[int, tup
     lookup.setdefault(202671, ("builtin_smc_sweep", "B组S4·腿1 SMC扫流动性"))
     lookup.setdefault(202672, ("builtin_soldiers_elder_power", "B组S4·腿2 三兵Elder"))
     lookup.setdefault(202673, ("builtin_monthly_open_week_ib", "B组S4·腿3 月度首周IB"))
+    # Built-in sub-leg Magic numbers for AuLab_HedgingCTeam_Dynamic_XAU_1h (C-Team: Base 202680 + 1/2/3)
+    lookup.setdefault(202681, ("builtin_contango_tr_drift_st", "C组跨周期·腿1 1h升水×TR(ST)"))
+    lookup.setdefault(202682, ("builtin_mtf_1d_wick_sar", "C组跨周期·腿2 日线Wick-SAR"))
+    lookup.setdefault(202683, ("builtin_mtf_6h_calm_qstick_st", "C组跨周期·腿3 6H冷静Qstick"))
     return lookup
 
 
 def _infer_magic(magic_raw: str, comment: str) -> int:
     explicit = magic_raw.strip()
     if explicit:
-        try:
-            magic = int(explicit)
-        except ValueError:
+        raw_match = re.fullmatch(r"([0-9]+)(?:\.0+)?", explicit)
+        if not raw_match:
             return 0
+        magic = int(raw_match.group(1))
         if magic:
             return magic
-    m_digits = re.search(r"\b(2026\d{2})\b", comment)
+    tagged = re.search(
+        r"AuLab_(?:Hedge_L[123]_(?:IB|8H|TR)|BTeamS4_L[123]_(?:SMC|SLD|MIB)|C)_([0-9]+)",
+        comment.strip(),
+    )
+    if tagged:
+        return int(tagged.group(1))
+    m_digits = re.search(r"(?<![0-9])(2026\d{2})(?![0-9])", comment)
     if m_digits:
         return int(m_digits.group(1))
     low = comment.lower()

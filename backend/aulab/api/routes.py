@@ -2128,6 +2128,15 @@ _EA_METADATA: dict[str, dict[str, Any]] = {
         "recommended": True,
         "summary": "🛡️ 锁仓账户 #2 零重叠互补主力（7/7 全正 · $10k 加压：Sh 1.04 / +325.5% / MDD 17.2%，OTC Sh 2.68 / +33.1%，与 A 组双账户合成 OTC 夏普达 2.67）：并行 SMC 扫流动性 (#202671) + 三兵 Elder 5L/3S (#202672) + 月度首周 IB (#202673)，绝不碰手工单(Magic=0)，内置动态 IAR 与单腿灾害硬止损。",
     },
+    "AuLab_HedgingCTeam_Dynamic_XAU_1h.mq5": {
+        "strategy_id": "builtin_contango_tr_drift_st",
+        "title": "实盘 C 组 · 跨周期 3合1动态锁仓EA (1h升水ST + 1d Wick-SAR + 6H冷静Qstick)",
+        "category": "实盘核心组合",
+        "timeframe": "1h",
+        "hedging_magic": 202680,
+        "recommended": True,
+        "summary": "🧭 锁仓账户 #3 跨周期零吊灯主力（54,740 组合锦标赛冠军 · $10k 0.04步长 10bp 加压：+265.6% / Sh 1.24 / MDD 18.4%，加入 A+B 后三账户合成夏普 1.392→1.434、MDD 16.37%→14.94%）：并行 1h升水TR(ST) (#202681) + 日线Wick-SAR (#202682) + 6H冷静Qstick (#202683)，内置 v2.11 成交核验、重启退出重放与保证金闸门。",
+    },
 }
 
 _MAGIC_INPUT_RE = re.compile(

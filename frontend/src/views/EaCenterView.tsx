@@ -102,8 +102,9 @@ export function EaCenterView() {
               🛡️ 锁仓模式账号（Hedging 实盘推荐 · 绝不碰手工单）
             </div>
             <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.6 }}>
-              推荐直接挂 <strong>实盘核心组合</strong> 中的 <strong>A 组主力 (Magic 202660 → 61/62/63)</strong> 与{' '}
-              <strong>B 组 S4 互补 (Magic 202670 → 71/72/73)</strong>：单图三腿独立 Magic 持仓、完全不碰手工单 (Magic=0)，导出账单自动按腿拆账复盘。
+              推荐直接挂 <strong>实盘核心组合</strong> 中的 <strong>A 组主力 (Magic 202660 → 61/62/63)</strong>、{' '}
+              <strong>B 组 S4 互补 (Magic 202670 → 71/72/73)</strong> 与{' '}
+              <strong>C 组跨周期 (Magic 202680 → 81/82/83)</strong>：单图三腿独立 Magic 持仓、完全不碰手工单 (Magic=0)，导出账单自动按腿拆账复盘。
             </div>
           </div>
           <div

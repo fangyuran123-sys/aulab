@@ -59,6 +59,16 @@ const PORTFOLIO_TEMPLATES: PortfolioTemplate[] = [
     ],
   },
   {
+    name: '实盘 C 组 · 跨周期 3合1 (54,740 组锦标赛冠军)',
+    desc: '1h升水ST + 日线Wick-SAR + 6H冷静Qstick · 零吊灯跨周期 · $10k加压+265.6% / A+B+C合成MDD降至14.9% (对应锁仓EA Magic 202680)',
+    allocationMode: 'fixed_weights',
+    legs: [
+      { label: 'C1 1h升水×TR(ST)', strategy_id: 'builtin_contango_tr_drift_st', timeframe: '1h', weight: 1, params: {} },
+      { label: 'C2 日线Wick-SAR(1h托管)', strategy_id: 'builtin_mtf_1d_wick_sar', timeframe: '1h', weight: 1, params: {} },
+      { label: 'C3 6H冷静Qstick(1h托管)', strategy_id: 'builtin_mtf_6h_calm_qstick_st', timeframe: '1h', weight: 1, params: {} },
+    ],
+  },
+  {
     name: '实盘 A+B 双账户 · 6腿正交合体',
     desc: 'A组主力3腿 + B组S4互补3腿 零重叠合体 · 跨时段/1h/8H/月度全周期覆盖 · 双账户 OTC 样本外夏普 2.67',
     allocationMode: 'fixed_weights',

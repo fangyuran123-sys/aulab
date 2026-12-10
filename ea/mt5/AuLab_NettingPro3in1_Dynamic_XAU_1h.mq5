@@ -6,9 +6,9 @@
 //|  Leg 3: 1h ATR 升水 × TR 漂移 + 5.0 ATR 收盘吊灯                 |
 //|  动态 IAR 0.04步长 + 净额抵消 + 离线非农/周一守卫 + 服务端灾害硬止损 |
 //+------------------------------------------------------------------+
-// v2.11: verified fills, durable exit replay, broker risk and clock guards.
+// v2.12: virtual-book conservation on reduce-only exits, MaintainProtection retcode check, single-instance lock.
 #property copyright "AuLab Quantitative Platform"
-#property version   "2.11"
+#property version   "2.12"
 #property description "AuLab 3合1动态Netting EA (独立版 · 首2hIB + 8H升水Qstick + 1h升水TR · 0.04步长动态IAR · 灾害硬止损)"
 
 #include <Trade/Trade.mqh>
@@ -159,6 +159,68 @@ bool SaveStateRecord(double &values[])
    }
    GlobalVariablesFlush();
    return true;
+}
+
+bool     g_ownsInstanceLock = false;
+double   g_instanceLockTag  = 0.0;
+
+double ChartLockTag(const long chartId)
+{
+   return (double)((StateHash(StringFormat("%I64d", chartId)) % 1000000000) + 1);
+}
+
+bool IsActiveChartTag(const double tag)
+{
+   long cid = ChartFirst();
+   while(cid >= 0)
+   {
+      if(MathAbs(ChartLockTag(cid) - tag) < 0.5) return true;
+      cid = ChartNext(cid);
+   }
+   return false;
+}
+
+bool AcquireInstanceLock()
+{
+   if(MQLInfoInteger(MQL_TESTER)) return true;
+   string key = GvKey(0, "LK");
+   double myTag = ChartLockTag(ChartID());
+   if(GlobalVariableCheck(key))
+   {
+      double holder = GlobalVariableGet(key);
+      if(MathAbs(holder - myTag) < 0.5)
+      {
+         g_ownsInstanceLock = true;
+         g_instanceLockTag = myTag;
+         return true;
+      }
+      if(IsActiveChartTag(holder))
+      {
+         Alert("[AuLab NetPro3] 检测到同终端已有相同 Magic 的实例在运行，拒绝重复挂载以防虚拟账本互相覆盖！");
+         return false;
+      }
+      if(!GlobalVariableSetOnCondition(key, myTag, holder)) return false;
+   }
+   else
+   {
+      if(GlobalVariableSet(key, myTag) == 0) return false;
+   }
+   GlobalVariablesFlush();
+   g_ownsInstanceLock = true;
+   g_instanceLockTag = myTag;
+   return true;
+}
+
+void ReleaseInstanceLock()
+{
+   if(!g_ownsInstanceLock || MQLInfoInteger(MQL_TESTER)) return;
+   string key = GvKey(0, "LK");
+   if(GlobalVariableCheck(key) && MathAbs(GlobalVariableGet(key) - g_instanceLockTag) < 0.5)
+   {
+      GlobalVariableDel(key);
+      GlobalVariablesFlush();
+   }
+   g_ownsInstanceLock = false;
 }
 
 bool LoadStateRecord(double &values[])
@@ -992,7 +1054,14 @@ bool MaintainProtection(const bool repair, const bool tighten = false)
    uint retcode = g_trade.ResultRetcode();
    if(!PositionSelectByTicket(ticket)) return !PositionSelect(_Symbol);
    g_lastServerSl = PositionGetDouble(POSITION_SL);
-   if(g_lastServerSl > 0.0) return true;
+   bool modOk = (retcode == TRADE_RETCODE_DONE || retcode == TRADE_RETCODE_NO_CHANGES);
+   if(tighten && (!modOk || (actual > 0.0 ? g_lastServerSl + 10.0 * _Point < sl : g_lastServerSl - 10.0 * _Point > sl)))
+   {
+      PrintFormat("AuLab: disaster SL tighten failed ticket=%I64u old=%.5f target=%.5f live=%.5f ret=%u",
+                  ticket, currentSl, sl, g_lastServerSl, retcode);
+      return false;
+   }
+   if(g_lastServerSl > 0.0 && (modOk || currentSl > 0.0)) return true;
    PrintFormat("AuLab: disaster SL repair unconfirmed ticket=%I64u ret=%u", ticket, retcode);
    return false;
 }
@@ -1125,6 +1194,53 @@ void ReconcileNettingBook()
       g_unmappedPosition = true;
       SaveVirtualState();
    }
+   else if(managed && !g_exitTargetReady && !g_unmappedPosition && g_realIdentifier != 0)
+   {
+      double vsum = g_vLots[0] + g_vLots[1] + g_vLots[2];
+      if(MathAbs(vsum - actual) > 1e-6)
+      {
+         PrintFormat("AuLab: virtual book drift detected vsum=%.6f actual=%.6f; freezing entries and keeping SL",
+                     vsum, actual);
+         g_unmappedPosition = true;
+         SaveVirtualState();
+      }
+   }
+}
+
+void ConserveVirtualBook(const double actual)
+{
+   double vsum = g_vLots[0] + g_vLots[1] + g_vLots[2];
+   if(MathAbs(vsum - actual) <= 1e-6) return;
+   if(MathAbs(actual) <= 1e-9)
+   {
+      ClearVirtualExposure();
+      return;
+   }
+   // When a reduce-only cap leaves surviving virtual lots larger than actual net exposure,
+   // deterministically trim surviving same-side legs so sum(g_vLots) == actual.
+   if(vsum * actual > 0.0 && MathAbs(vsum) > MathAbs(actual))
+   {
+      double excess = MathAbs(vsum) - MathAbs(actual);
+      int actualSign = (actual > 0.0) ? 1 : -1;
+      for(int leg = 2; leg >= 0 && excess > 1e-9; leg--)
+      {
+         if(g_vPos[leg] != actualSign || MathAbs(g_vLots[leg]) <= 1e-9) continue;
+         double legAbs = MathAbs(g_vLots[leg]);
+         double trim = MathMin(legAbs, excess);
+         double rem = legAbs - trim;
+         excess -= trim;
+         if(rem <= 1e-9) ClearLeg(leg);
+         else g_vLots[leg] = actualSign * rem;
+      }
+      double postSum = g_vLots[0] + g_vLots[1] + g_vLots[2];
+      if(MathAbs(postSum - actual) <= 1e-6)
+      {
+         PrintFormat("AuLab: virtual book conserved to actual=%.6f after reduce-only exit", actual);
+         return;
+      }
+   }
+   PrintFormat("AuLab: virtual book conservation fallback vsum=%.6f actual=%.6f; freezing entries", vsum, actual);
+   g_unmappedPosition = true;
 }
 
 double ExitTarget(const double actual, const double desired)
@@ -1156,6 +1272,7 @@ bool FinishNetExit(const double actual)
       }
       g_exitTargetReady = false;
       g_exitSentAt = 0;
+      ConserveVirtualBook(actual);
    }
    RememberActual();
    SaveVirtualState();
@@ -1623,6 +1740,9 @@ int OnInit()
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
       return INIT_FAILED;
 
+   if(!AcquireInstanceLock())
+      return INIT_FAILED;
+
    g_trade.SetExpertMagicNumber(InpMagicNumber);
    g_trade.SetAsyncMode(false);
    g_trade.SetDeviationInPoints(InpSlippagePoints);
@@ -1635,7 +1755,7 @@ int OnInit()
    ProcessClosedBars();
    MaintainProtection(true);
    RenderDashboard();
-   PrintFormat("[AuLab NetPro3 v2.11] Ready %s %s | Dyn=%s Scale=%.2f MaxLeg=%.2f MaxNet=%.2f CatSL=%.1fATR/$%.0f Magic=%I64u",
+   PrintFormat("[AuLab NetPro3 v2.12] Ready %s %s | Dyn=%s Scale=%.2f MaxLeg=%.2f MaxNet=%.2f CatSL=%.1fATR/$%.0f Magic=%I64u",
                _Symbol, EnumToString(InpTimeframe), InpUseDynamicSizing ? "ON" : "OFF",
                InpRiskScale, InpMaxLotsPerLeg, InpMaxNetLots, InpCatastropheSlAtr, InpMaxLossUsd, InpMagicNumber);
    return INIT_SUCCEEDED;
@@ -1644,6 +1764,7 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    if(g_initialized && g_stateDirty && reason != REASON_INITFAILED) SaveVirtualState();
+   ReleaseInstanceLock();
    ObjectsDeleteAll(0, HudPrefix());
    Comment("");
 }
