@@ -3366,6 +3366,10 @@ button.secondary:hover:not(:disabled) {
   font-size: 13px;
 }
 
+.startup-error-banner {
+  margin-bottom: 12px;
+}
+
 .kpi-sub {
   font-size: 11px;
   color: var(--muted);

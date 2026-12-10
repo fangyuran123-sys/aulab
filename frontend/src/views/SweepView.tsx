@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as echarts from 'echarts';
+import { echarts } from '../lib/echarts';
 import { api } from '../api/client';
 import type {
   DataSourceMapping,

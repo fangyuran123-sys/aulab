@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createChart, type IChartApi, type SeriesMarker, type Time } from 'lightweight-charts';
-import * as echarts from 'echarts';
+import { echarts } from '../lib/echarts';
 import { api } from '../api/client';
 import type { BacktestRunDetail, MultiStartReport, OhlcvBar } from '../api/types';
 
