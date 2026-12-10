@@ -444,6 +444,7 @@ class BaseGoldStrategy(bt.Strategy):
                     size=abs(float(order.executed.size)),
                     commission=float(order.executed.comm),
                     value=abs(float(order.executed.value)),
+                    slippage_cost=float(order.info.get("slippage_cost", 0.0)),
                 )
             )
             if self.position.size == 0:

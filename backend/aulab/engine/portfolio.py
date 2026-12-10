@@ -209,7 +209,9 @@ def _simulate_wf_erc_curve(
 ) -> tuple[pd.Series, list[float], float, int, float]:
     """Strictly causal monthly Walk-Forward ERC (+ optional deadband) aligned onto bar timestamps."""
     daily_norm = _daily_frame_by_session(norm_df, session_inst)
+    first_leg_vals = norm_df.iloc[0].to_numpy(dtype=float)
     daily_rets = daily_norm.pct_change().fillna(0.0)
+    daily_rets.iloc[0] = daily_norm.iloc[0].to_numpy(dtype=float) / first_leg_vals - 1.0
     n_days, n_legs = daily_rets.shape
 
     w_curr = np.array(initial_weights, dtype=float)
@@ -227,7 +229,7 @@ def _simulate_wf_erc_curve(
     day_start_nav: dict[Any, float] = {}
     day_start_weights: dict[Any, np.ndarray] = {}
     day_prev_leg_nav: dict[Any, np.ndarray] = {}
-    prev_leg_vals = daily_norm.iloc[0].to_numpy(dtype=float)
+    prev_leg_vals = first_leg_vals
 
     for i, td in enumerate(daily_rets.index):
         ym = (td.year, td.month)

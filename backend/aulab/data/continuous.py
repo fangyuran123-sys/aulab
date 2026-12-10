@@ -28,22 +28,29 @@ _FUTURES_MONTH_MAP: dict[str, int] = {
 }
 
 
-def _contract_sort_key(contract: str) -> tuple[int, str]:
+def _delivery_month(contract: str, bar_year: int) -> int:
     """Extract YYYYMM delivery ordering for both SHFE (au2506) and COMEX (GCZ25/GCG26/GCZ5)."""
     upper = contract.upper()
     m6 = _DELIVERY_YYYYMM_RE.search(upper)
     if m6:
-        return (int(m6.group(1)) * 100 + int(m6.group(2)), contract)
+        return int(m6.group(1)) * 100 + int(m6.group(2))
     m4 = _DELIVERY_YYMM_RE.search(upper)
     if m4:
-        return ((2000 + int(m4.group(1))) * 100 + int(m4.group(2)), contract)
+        return (2000 + int(m4.group(1))) * 100 + int(m4.group(2))
     mc = _CME_MONTH_CODE_RE.search(upper)
     if mc:
         month = _FUTURES_MONTH_MAP[mc.group(1)]
         yr_raw = mc.group(2)
-        year = (2000 + int(yr_raw)) if len(yr_raw) == 2 else (2020 + int(yr_raw))
-        return (year * 100 + month, contract)
-    return (0, contract)
+        if len(yr_raw) == 2:
+            year = 2000 + int(yr_raw)
+        else:
+            decade = bar_year - bar_year % 10
+            year = min(
+                (decade + int(yr_raw) + shift for shift in (0, -10, 10)),
+                key=lambda candidate: abs(candidate - bar_year),
+            )
+        return year * 100 + month
+    return 0
 
 
 def build_continuous_series(
@@ -65,12 +72,12 @@ def build_continuous_series(
         single = raw_df.sort_values("timestamp").reset_index(drop=True)
         return single, []
 
-    df = add_trading_day_column(raw_df, instrument)
+    df = add_trading_day_column(raw_df, instrument).sort_values("timestamp")
 
     daily = (
-        df.sort_values("timestamp")
-        .groupby(["trading_day", "contract"], as_index=False)
+        df.groupby(["trading_day", "contract"], as_index=False)
         .agg(
+            first_bar=("timestamp", "first"),
             daily_volume=("volume", "sum"),
             daily_oi=("open_interest", "last"),
             day_close=("close", "last"),
@@ -79,64 +86,60 @@ def build_continuous_series(
     trading_days = sorted(daily["trading_day"].unique())
     day_groups = {d: grp for d, grp in daily.groupby("trading_day")}
 
-    selected_by_day: dict[object, str] = {}
+    selected_by_day: dict[object, str | None] = {}
     rollovers: list[RolloverEvent] = []
     current_contract: str | None = None
+    current_month = 0
 
     for idx, day in enumerate(trading_days):
-        today_contracts = set(day_groups[day]["contract"].tolist())
-        # Rank using previous trading day to prevent look-ahead bias; day 0 uses day 0 bootstrap.
-        ref_day = trading_days[idx - 1] if idx > 0 else day
-        ref_grp = day_groups[ref_day]
-        candidates = ref_grp[ref_grp["contract"].isin(today_contracts)].copy()
-        if candidates.empty:
-            candidates = day_groups[day].copy()
+        today = day_groups[day]
+        opening = today["first_bar"].min()
+        opening_months = {
+            contract: _delivery_month(contract, opening.year)
+            for contract in today.loc[today["first_bar"] == opening, "contract"]
+        }
+        eligible = {
+            contract for contract, month in opening_months.items()
+            if current_contract is None or contract == current_contract or month > current_month
+        }
+        if not eligible:
+            # Preserve the current delivery month across gaps so later days cannot roll backwards.
+            selected_by_day[day] = current_contract
+            continue
 
-        # Decide OI vs Volume per reference day so sparse historical OI never poisons later volume fallback.
-        use_oi_today = candidates["daily_oi"].notna().any()
-        candidates["rank_metric"] = (
-            candidates["daily_oi"].fillna(0.0)
-            if use_oi_today
-            else candidates["daily_volume"].fillna(0.0)
-        )
-        candidates = candidates.sort_values(
-            by=["rank_metric", "contract"], ascending=[False, True]
-        )
-        best_contract = str(candidates.iloc[0]["contract"])
+        target_contract = current_contract if current_contract in eligible else None
+        prior = day_groups[trading_days[idx - 1]].set_index("contract") if idx else None
+        if prior is not None:
+            ranked = prior.loc[prior.index.isin(opening_months)]
+            metric = "daily_oi" if ranked["daily_oi"].notna().any() else "daily_volume"
+            order = ranked[metric].fillna(0.0).sort_values(ascending=False, kind="stable").index
+            if target_contract is None:
+                target_contract = next((contract for contract in order if contract in eligible), None)
+            elif len(order) and order[0] in eligible:
+                target_contract = order[0]
 
-        if current_contract is None:
-            current_contract = best_contract
-        elif best_contract != current_contract:
-            # Enforce forward-only monotonic progression; also roll if current_contract expired (absent today).
-            cur_key = _contract_sort_key(current_contract)
-            target_contract: str | None = None
-            if _contract_sort_key(best_contract) > cur_key:
-                target_contract = best_contract
-            elif current_contract not in today_contracts:
-                forward = [
-                    str(c) for c in candidates["contract"].tolist() if _contract_sort_key(str(c)) >= cur_key
-                ]
-                target_contract = forward[0] if forward else best_contract
+        if target_contract is None:
+            target_contract = min(
+                eligible, key=lambda contract: (opening_months[contract] == 0, opening_months[contract], contract)
+            )
 
-            if target_contract is not None and target_contract != current_contract:
-                prev_day_grp = day_groups[ref_day]
-                old_row = prev_day_grp[prev_day_grp["contract"] == current_contract]
-                new_row = prev_day_grp[prev_day_grp["contract"] == target_contract]
-                old_px = float(old_row.iloc[0]["day_close"]) if not old_row.empty else None
-                new_px = float(new_row.iloc[0]["day_close"]) if not new_row.empty else None
-                offset = (new_px - old_px) if (old_px is not None and new_px is not None) else 0.0
-                ratio = (new_px / old_px) if (old_px and new_px) else 1.0
-                rollovers.append(
-                    RolloverEvent(
-                        trading_day=day.isoformat(),
-                        from_contract=current_contract,
-                        to_contract=target_contract,
-                        price_offset=round(offset, 6),
-                        ratio_factor=round(ratio, 8),
-                    )
+        if current_contract is not None and target_contract != current_contract:
+            assert prior is not None
+            old_px = prior["day_close"].get(current_contract)
+            new_px = prior["day_close"].get(target_contract)
+            offset = new_px - old_px if old_px is not None and new_px is not None else 0.0
+            ratio = new_px / old_px if old_px and new_px else 1.0
+            rollovers.append(
+                RolloverEvent(
+                    trading_day=day.isoformat(),
+                    from_contract=current_contract,
+                    to_contract=target_contract,
+                    price_offset=round(offset, 6),
+                    ratio_factor=round(ratio, 8),
                 )
-                current_contract = target_contract
-
+            )
+        current_contract = target_contract
+        current_month = max(current_month, opening_months[current_contract])
         selected_by_day[day] = current_contract
 
     df["selected_contract"] = df["trading_day"].map(selected_by_day)

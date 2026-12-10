@@ -86,8 +86,69 @@ def test_continuous_series_falls_back_to_volume_when_oi_missing() -> None:
         {"timestamp": d2, "contract": "GC2702.COMEX", "open": 2625.0, "high": 2630.0, "low": 2620.0, "close": 2625.0, "volume": 9000.0, "open_interest": float("nan")},
     ]
     stitched, rollovers = build_continuous_series(pd.DataFrame(rows), "GC", adjust_method="raw")
-    assert list(stitched["contract"]) == ["GC2702.COMEX", "GC2702.COMEX"]
-    assert rollovers == []
+    assert list(stitched["contract"]) == ["GC2612.COMEX", "GC2702.COMEX"]
+    assert len(rollovers) == 1
+
+
+def _contract_bar(ts: datetime, contract: str, oi: float) -> dict:
+    return {
+        "timestamp": ts, "contract": contract, "open": 600.0, "high": 601.0,
+        "low": 599.0, "close": 600.0, "volume": 100.0, "open_interest": oi,
+    }
+
+
+def test_continuous_bootstrap_ignores_same_day_oi_and_skips_backward_roll() -> None:
+    d1 = datetime(2026, 5, 11, 2, tzinfo=UTC)
+    d2, d3, d4 = (d1 + timedelta(days=i) for i in (1, 2, 3))
+    front, next_month = "AU2606", "AU2612"
+    close1 = d1 + timedelta(hours=3)
+    df = pd.DataFrame([
+        _contract_bar(d1, front, 100),
+        _contract_bar(d1, next_month, 20),
+        _contract_bar(close1, front, 100),
+        _contract_bar(close1, next_month, 150),
+        _contract_bar(d2, front, 100),
+        _contract_bar(d2, next_month, 150),
+        _contract_bar(d3, front, 1000),
+        _contract_bar(d4, "AU2702", 10),
+    ])
+    before, rolls = build_continuous_series(df, "AU", adjust_method="raw")
+    assert before["timestamp"].tolist() == [d1, close1, d2, d4]
+    assert before["contract"].tolist() == [front, front, next_month, "AU2702"]
+    assert [roll.to_contract for roll in rolls] == [next_month, "AU2702"]
+
+    df.loc[(df["timestamp"] == close1) & (df["contract"] == front), "open_interest"] = 500
+    after, _ = build_continuous_series(df, "AU", adjust_method="raw")
+    assert after["timestamp"].iloc[:2].tolist() == [d1, close1]
+    assert after["contract"].iloc[:2].tolist() == [front, front]
+    assert after.iloc[2]["contract"] == front
+
+
+def test_continuous_ignores_contract_first_seen_after_open() -> None:
+    d1 = datetime(2026, 5, 11, 2, tzinfo=UTC)
+    later = d1 + timedelta(hours=3)
+    df = pd.DataFrame([
+        _contract_bar(d1, "AU2612", 10),
+        _contract_bar(later, "AU2606", 1000),
+        _contract_bar(later, "AU2612", 10),
+    ])
+    stitched, _ = build_continuous_series(df, "AU", adjust_method="raw")
+    assert stitched["contract"].tolist() == ["AU2612", "AU2612"]
+
+
+@pytest.mark.parametrize("year", [2019, 2029])
+def test_continuous_resolves_single_digit_year_across_decades(year: int) -> None:
+    d1 = datetime(year, 11, 20, 15, tzinfo=UTC)
+    d2 = d1 + timedelta(days=1)
+    df = pd.DataFrame([
+        _contract_bar(d1, "GCZ9", 10),
+        _contract_bar(d1, "GCG0", 100),
+        _contract_bar(d2, "GCZ9", 10),
+        _contract_bar(d2, "GCG0", 100),
+    ])
+    stitched, rollovers = build_continuous_series(df, "GC", adjust_method="raw")
+    assert stitched["contract"].tolist() == ["GCZ9", "GCG0"]
+    assert len(rollovers) == 1
 
 
 def test_gold_unit_conversion_roundtrip() -> None:

@@ -6,11 +6,12 @@ import asyncio
 import html
 import inspect
 import json
+import math
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
@@ -96,21 +97,52 @@ def _settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
+_PUBLIC_DSN_OPTIONS = {"application_name", "connect_timeout", "sslmode", "target_session_attrs"}
+
+
 def _mask_dsn(dsn: str | None) -> str | None:
-    """Mask embedded password in PostgreSQL DSN before returning in API responses."""
+    """Expose connection location and non-secret options only."""
     if not dsn:
         return dsn
     try:
         parts = urlsplit(dsn)
-        if parts.password is None:
-            return dsn
-        user = parts.username or ""
-        host = parts.hostname or ""
-        port = f":{parts.port}" if parts.port else ""
-        netloc = f"{user}:***@{host}{port}"
-        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-    except Exception:
+        if not parts.scheme.startswith("postgres"):
+            return "***"
+        netloc = parts.netloc
+        if parts.password is not None:
+            userinfo, _, host = netloc.rpartition("@")
+            netloc = f"{userinfo.split(':', 1)[0]}:***@{host}"
+        query = urlencode([
+            (key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            if key.lower() in _PUBLIC_DSN_OPTIONS
+        ])
+        return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    except ValueError:
         return "***"
+
+
+def _mask_dsn_error(message: str, *dsns: str | None) -> str:
+    secrets: set[str] = set()
+    for dsn in filter(None, dsns):
+        message = message.replace(dsn, _mask_dsn(dsn) or "***")
+        try:
+            parts = urlsplit(dsn)
+        except ValueError:
+            continue
+        if parts.password:
+            secrets.update((parts.password, unquote(parts.password)))
+        for key, value in parse_qsl(parts.query):
+            if key.lower() not in _PUBLIC_DSN_OPTIONS:
+                secrets.update((value, quote(value, safe=""), quote_plus(value)))
+    for secret in sorted(secrets, key=len, reverse=True):
+        message = message.replace(secret, "***")
+    return message
+
+
+def _mask_worker_error(exc: Exception, job_payload: dict[str, Any]) -> str:
+    return _mask_dsn_error(
+        str(exc), job_payload["datasource"]["dsn"], job_payload["default_pg_dsn"]
+    )
 
 
 def _row_to_mapping(row: DataSourceConfigRow, *, mask_secret: bool = False) -> DataSourceMapping:
@@ -153,25 +185,22 @@ def _builtin_to_summary(strategy_id: str) -> StrategySummary:
     )
 
 
-def _draft_to_summary(row: StrategyDraftRow) -> StrategySummary:
-    params: list[ParamSpec] = []
-    category = "自定义"
-    try:
-        meta = extract_strategy_meta(row.code)
-        params = [ParamSpec(**p) for p in meta["params"]]
-        category = str(meta.get("category", "自定义"))
-    except Exception:
-        pass
+def _draft_to_summary(row: StrategyDraftRow, meta: dict[str, Any] | None = None) -> StrategySummary:
+    if meta is None:
+        try:
+            meta = extract_strategy_meta(row.code)
+        except StrategyValidationError:
+            meta = {}
     return StrategySummary(
         id=row.id,
         name=row.name,
-        category=category,
+        category=meta.get("category", "自定义"),
         description=row.description,
         source_type="web",
         readonly=False,
         supported_instruments=json.loads(row.supported_instruments_json),
         default_timeframe=row.default_timeframe,
-        params=params,
+        params=meta.get("params", []),
         code=row.code,
         updated_at=row.updated_at,
     )
@@ -251,7 +280,7 @@ def inspect_pg_schema(body: InspectTablesBody, request: Request) -> dict[str, An
         columns = inspect_columns(dsn, body.schema_name, body.table_name) if body.table_name else []
         return {"tables": tables, "columns": columns}
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"PG inspection failed: {exc}") from exc
+        raise HTTPException(status_code=400, detail=f"PG inspection failed: {_mask_dsn_error(str(exc), dsn)}") from exc
 
 
 @router.post("/datasources/{datasource_id}/preview")
@@ -264,7 +293,8 @@ def preview_saved_datasource(datasource_id: str, request: Request) -> dict[str, 
     try:
         return preview_datasource(mapping, _settings(request).market_pg_dsn)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Datasource preview failed: {exc}") from exc
+        detail = _mask_dsn_error(str(exc), mapping.dsn or _settings(request).market_pg_dsn)
+        raise HTTPException(status_code=400, detail=f"Datasource preview failed: {detail}") from exc
 
 
 # --- Strategies (Built-in + Web-Edited) -------------------------------------
@@ -273,7 +303,7 @@ def preview_saved_datasource(datasource_id: str, request: Request) -> dict[str, 
 class StrategyUpsertBody(BaseModel):
     name: str
     description: str = ""
-    supported_instruments: list[str] = ["AU", "GC", "XAU"]
+    supported_instruments: list[InstrumentCode] = ["AU", "GC", "XAU"]
     default_timeframe: str = "15m"
     code: str
 
@@ -305,7 +335,7 @@ def validate_strategy(body: ValidateStrategyBody) -> dict[str, Any]:
 @router.post("/strategies")
 def create_strategy(body: StrategyUpsertBody, request: Request) -> StrategySummary:
     try:
-        extract_strategy_meta(body.code)
+        meta = extract_strategy_meta(body.code)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -321,7 +351,7 @@ def create_strategy(body: StrategyUpsertBody, request: Request) -> StrategySumma
         db.add(row)
         db.commit()
         db.refresh(row)
-        return _draft_to_summary(row)
+        return _draft_to_summary(row, meta)
 
 
 @router.put("/strategies/{strategy_id}")
@@ -329,7 +359,7 @@ def update_strategy(strategy_id: str, body: StrategyUpsertBody, request: Request
     if strategy_id in BUILTIN_STRATEGIES:
         raise HTTPException(status_code=403, detail="Built-in strategies are read-only")
     try:
-        extract_strategy_meta(body.code)
+        meta = extract_strategy_meta(body.code)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -345,7 +375,7 @@ def update_strategy(strategy_id: str, body: StrategyUpsertBody, request: Request
         row.updated_at = datetime.now(UTC)
         db.commit()
         db.refresh(row)
-        return _draft_to_summary(row)
+        return _draft_to_summary(row, meta)
 
 
 @router.delete("/strategies/{strategy_id}")
@@ -402,12 +432,13 @@ async def _execute_backtest_task(
                 row.finished_at = datetime.now(UTC)
                 db.commit()
     except Exception as exc:
+        detail = _mask_worker_error(exc, job_payload)
         with store.session() as db:
             row = db.get(BacktestRunRow, run_id)
             if row and row.status != "cancelled":
                 row.status = "failed"
-                row.error_message = str(exc)
-                row.logs = (row.logs or "") + f"[error] {exc}\n"
+                row.error_message = detail
+                row.logs = (row.logs or "") + f"[error] {detail}\n"
                 row.finished_at = datetime.now(UTC)
                 db.commit()
 
@@ -421,30 +452,10 @@ def submit_backtest(
     store = _store(request)
     settings = _settings(request)
 
-    if payload.strategy_id in BUILTIN_STRATEGIES:
-        summary = _builtin_to_summary(payload.strategy_id)
-    else:
-        with store.session() as db:
-            draft = db.get(StrategyDraftRow, payload.strategy_id)
-            if not draft:
-                raise HTTPException(status_code=404, detail="Strategy not found")
-            summary = _draft_to_summary(draft)
-
-    try:
-        extract_strategy_meta(summary.code)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Strategy validation failed: {exc}") from exc
-
-    with store.session() as db:
-        ds_row = db.get(DataSourceConfigRow, payload.datasource_id)
-        if not ds_row:
-            raise HTTPException(status_code=404, detail="Datasource not found")
-        ds_mapping = _row_to_mapping(ds_row)
-
-    try:
-        validate_timeframe_order(ds_mapping.source_timeframe, payload.timeframe)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    summary, ds_mapping = _resolve_strategy_and_ds(
+        payload.strategy_id, payload.datasource_id, payload.timeframe, store,
+        instrument=payload.instrument, params=payload.params,
+    )
 
     cost = payload.cost_override or INSTRUMENT_PRESETS[payload.instrument].default_cost
     run_id = uuid4().hex
@@ -678,7 +689,8 @@ async def run_backtest_multi_start(
             f"{run_id}_ms", job_payload, max(settings.backtest_timeout_sec, 180)
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Multi-Start failed: {exc}") from exc
+        detail = _mask_worker_error(exc, job_payload)
+        raise HTTPException(status_code=400, detail=f"Multi-Start failed: {detail}") from exc
 
     multi_start = output["multi_start"]
     with store.session() as db:
@@ -699,7 +711,11 @@ def _resolve_strategy_and_ds(
     datasource_id: str,
     timeframe: str,
     store: StateStore,
+    *,
+    instrument: InstrumentCode | None = None,
+    params: dict[str, Any] | None = None,
 ) -> tuple[StrategySummary, DataSourceMapping]:
+    declared_instruments: list[InstrumentCode] = []
     if strategy_id in BUILTIN_STRATEGIES:
         summary = _builtin_to_summary(strategy_id)
     else:
@@ -707,12 +723,12 @@ def _resolve_strategy_and_ds(
             draft = db.get(StrategyDraftRow, strategy_id)
             if not draft:
                 raise HTTPException(status_code=404, detail="Strategy not found")
-            summary = _draft_to_summary(draft)
-
-    try:
-        extract_strategy_meta(summary.code)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Strategy validation failed: {exc}") from exc
+            try:
+                meta = extract_strategy_meta(draft.code)
+            except StrategyValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"Strategy validation failed: {exc}") from exc
+            summary = _draft_to_summary(draft, meta)
+            declared_instruments = meta["supported_instruments"]
 
     with store.session() as db:
         ds_row = db.get(DataSourceConfigRow, datasource_id)
@@ -720,12 +736,46 @@ def _resolve_strategy_and_ds(
             raise HTTPException(status_code=404, detail="Datasource not found")
         ds_mapping = _row_to_mapping(ds_row)
 
+    if instrument is not None and ds_mapping.instrument != instrument:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Datasource instrument {ds_mapping.instrument} does not match requested instrument {instrument}",
+        )
+    instrument = instrument or ds_mapping.instrument
+    for supported in (summary.supported_instruments, declared_instruments):
+        if supported and instrument not in supported:
+            raise HTTPException(status_code=422, detail=f"Strategy does not support {instrument}")
+
     try:
         validate_timeframe_order(ds_mapping.source_timeframe, timeframe)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    if params:
+        _validate_strategy_params(params, summary.params)
     return summary, ds_mapping
+
+
+def _validate_strategy_params(params: dict[str, Any], specs: list[ParamSpec]) -> None:
+    by_name = {spec.name: spec for spec in specs}
+    allowed_types = {
+        "int": (int,), "float": (int, float), "bool": (bool,), "str": (str,), "enum": (str,),
+    }
+    for name, value in params.items():
+        spec = by_name.get(name)
+        if spec is None:
+            raise HTTPException(status_code=422, detail=f"Unknown strategy parameter '{name}'")
+        if type(value) not in allowed_types[spec.type]:
+            raise HTTPException(status_code=422, detail=f"Parameter '{name}' must be of type {spec.type}")
+        if spec.type in ("int", "float"):
+            if type(value) is float and not math.isfinite(value):
+                raise HTTPException(status_code=422, detail=f"Parameter '{name}' must be finite")
+            if spec.min is not None and value < spec.min:
+                raise HTTPException(status_code=422, detail=f"Parameter '{name}' must be at least {spec.min}")
+            if spec.max is not None and value > spec.max:
+                raise HTTPException(status_code=422, detail=f"Parameter '{name}' must be at most {spec.max}")
+        if spec.options is not None and value not in spec.options:
+            raise HTTPException(status_code=422, detail=f"Parameter '{name}' must be one of {spec.options}")
 
 
 async def _execute_sweep_task(
@@ -774,7 +824,7 @@ async def _execute_sweep_task(
             row = db.get(SweepRunRow, sweep_id)
             if row and row.status != "cancelled":
                 row.status = "failed"
-                row.error_message = str(exc)
+                row.error_message = _mask_worker_error(exc, job_payload)
                 row.finished_at = datetime.now(UTC)
                 db.commit()
 
@@ -788,7 +838,7 @@ def submit_sweep(
     store = _store(request)
     settings = _settings(request)
     summary, ds_mapping = _resolve_strategy_and_ds(
-        payload.strategy_id, payload.datasource_id, payload.timeframe, store
+        payload.strategy_id, payload.datasource_id, payload.timeframe, store, instrument=payload.instrument
     )
 
     try:
@@ -1000,14 +1050,17 @@ async def get_live_chart(payload: LiveChartRequest, request: Request) -> LiveCha
     store = _store(request)
     settings = _settings(request)
     summary, ds_mapping = _resolve_strategy_and_ds(
-        payload.strategy_id, payload.datasource_id, payload.timeframe, store
+        payload.strategy_id, payload.datasource_id, payload.timeframe, store,
+        instrument=payload.instrument, params=payload.params,
     )
     try:
         return await asyncio.to_thread(_build_live_snapshot_sync, payload, summary, ds_mapping, settings)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        detail = _mask_dsn_error(str(exc), ds_mapping.dsn, settings.market_pg_dsn)
+        raise HTTPException(status_code=400, detail=detail) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Live chart computation failed: {exc}") from exc
+        detail = _mask_dsn_error(str(exc), ds_mapping.dsn, settings.market_pg_dsn)
+        raise HTTPException(status_code=500, detail=f"Live chart computation failed: {detail}") from exc
 
 
 @router.post("/live-chart/ai-review", response_model=SignalAiReviewResponse)
@@ -1018,7 +1071,8 @@ async def ai_review_live_chart(payload: LiveChartRequest, request: Request) -> S
     if not settings.decision_enabled:
         raise HTTPException(status_code=503, detail="StartLux Decision integration is disabled")
     summary, ds_mapping = _resolve_strategy_and_ds(
-        payload.strategy_id, payload.datasource_id, payload.timeframe, store
+        payload.strategy_id, payload.datasource_id, payload.timeframe, store,
+        instrument=payload.instrument, params=payload.params,
     )
     try:
         snapshot = await asyncio.to_thread(
@@ -1026,9 +1080,11 @@ async def ai_review_live_chart(payload: LiveChartRequest, request: Request) -> S
         )
         return await asyncio.to_thread(review_live_signal, snapshot, snapshot.latest_signal, settings)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        detail = _mask_dsn_error(str(exc), ds_mapping.dsn, settings.market_pg_dsn)
+        raise HTTPException(status_code=400, detail=detail) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"StartLux AI review failed: {exc}") from exc
+        detail = _mask_dsn_error(str(exc), ds_mapping.dsn, settings.market_pg_dsn)
+        raise HTTPException(status_code=502, detail=f"StartLux AI review failed: {detail}") from exc
 
 
 # --- Telegram Signal Push Configuration -------------------------------------
@@ -1107,7 +1163,7 @@ def update_telegram_config(body: TelegramConfigUpdate, request: Request) -> Tele
     """Save Telegram credentials and watched strategy list in the state database."""
     store = _store(request)
     for w in body.watches:
-        _resolve_strategy_and_ds(w.strategy_id, w.datasource_id, w.timeframe, store)
+        _resolve_strategy_and_ds(w.strategy_id, w.datasource_id, w.timeframe, store, params=w.params)
     with _TG_STATE_LOCK, store.session() as db:
         row = db.get(TelegramAlertConfigRow, "default")
         if row is None:
@@ -1207,10 +1263,13 @@ async def test_telegram_push(body: TelegramTestRequest, request: Request) -> dic
 # --- Strategy + Parameter Leaderboard & Arena -------------------------------
 
 
+_STORED_COST_CONTEXT = {"stored_cost": True}
+
+
 def _arena_row_to_detail(row: ArenaRunRow) -> ArenaRunDetail:
-    cfg = ArenaRequest(**json.loads(row.config_json))
+    cfg = ArenaRequest.model_validate_json(row.config_json, context=_STORED_COST_CONTEXT)
     raw_entries = json.loads(row.results_json) if row.results_json else []
-    entries = [LeaderboardEntry(**item) for item in raw_entries]
+    entries = [LeaderboardEntry.model_validate(item, context=_STORED_COST_CONTEXT) for item in raw_entries]
     return ArenaRunDetail(
         id=row.id,
         status=row.status,  # type: ignore[arg-type]
@@ -1272,7 +1331,7 @@ async def _execute_arena_task(
             row = db.get(ArenaRunRow, arena_id)
             if row and row.status != "cancelled":
                 row.status = "failed"
-                row.error_message = str(exc)
+                row.error_message = _mask_worker_error(exc, job_payload)
                 row.finished_at = datetime.now(UTC)
                 db.commit()
 
@@ -1295,7 +1354,7 @@ def get_leaderboard(
         )
         if latest_arena and latest_arena.results_json:
             for item in json.loads(latest_arena.results_json):
-                entry = LeaderboardEntry(**item)
+                entry = LeaderboardEntry.model_validate(item, context=_STORED_COST_CONTEXT)
                 entry.created_at = latest_arena.finished_at or latest_arena.created_at
                 entries.append(entry)
 
@@ -1327,7 +1386,7 @@ def get_leaderboard(
                     start_time=r.start_time,
                     end_time=r.end_time,
                     params=json.loads(r.params_json or "{}"),
-                    cost=TradingCostModel(**json.loads(r.cost_json)),
+                    cost=TradingCostModel.model_validate_json(r.cost_json, context=_STORED_COST_CONTEXT),
                     metrics=PerformanceMetrics(**parsed["metrics"]),
                     multi_start=(
                         MultiStartReport(**parsed["multi_start"])
@@ -1353,7 +1412,7 @@ def get_leaderboard(
                 trials = res.get("trials", [])
             preset_cost = INSTRUMENT_PRESETS[sr.instrument].default_cost  # type: ignore[index]
             cost = (
-                TradingCostModel(**cfg["cost_override"])
+                TradingCostModel.model_validate(cfg["cost_override"], context=_STORED_COST_CONTEXT)
                 if cfg.get("cost_override")
                 else preset_cost
             )
@@ -2249,12 +2308,10 @@ async def simulate_portfolio(
 
     legs_payload: list[dict[str, Any]] = []
     for idx, leg in enumerate(payload.legs):
-        try:
-            summary, _ = _resolve_strategy_and_ds(
-                leg.strategy_id, payload.datasource_id, leg.timeframe, store
-            )
-        except HTTPException:
-            raise
+        summary, _ = _resolve_strategy_and_ds(
+            leg.strategy_id, payload.datasource_id, leg.timeframe, store,
+            instrument=payload.instrument, params=leg.params,
+        )
         defaults = {spec.name: spec.default for spec in summary.params}
         eff_params = {**defaults, **leg.params}
         label = (leg.label or "").strip() or f"{summary.name} ({leg.timeframe}) #{idx + 1}"
@@ -2297,7 +2354,8 @@ async def simulate_portfolio(
             f"pf_{uuid4().hex[:10]}", job_payload, max(settings.backtest_timeout_sec, 240)
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Portfolio simulation failed: {exc}") from exc
+        detail = _mask_worker_error(exc, job_payload)
+        raise HTTPException(status_code=400, detail=f"Portfolio simulation failed: {detail}") from exc
 
     return output["portfolio"]
 
@@ -2347,7 +2405,7 @@ def _collect_monitor_board(
             raw_list = raw_arena.get("entries", raw_arena) if isinstance(raw_arena, dict) else raw_arena
             for item in raw_list:
                 try:
-                    entries.append(LeaderboardEntry(**item))
+                    entries.append(LeaderboardEntry.model_validate(item, context=_STORED_COST_CONTEXT))
                 except Exception:
                     continue
 
@@ -2373,7 +2431,8 @@ def _collect_monitor_board(
             contract=eff_contract or None,
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to load live bars: {exc}") from exc
+        detail = _mask_dsn_error(str(exc), ds_mapping.dsn, settings.market_pg_dsn)
+        raise HTTPException(status_code=400, detail=f"Failed to load live bars: {detail}") from exc
 
     if raw_df.empty:
         raise HTTPException(

@@ -14,8 +14,10 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,13 +25,14 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import make_url
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from aulab.config import get_settings  # noqa: E402
+from aulab.config import Settings, get_settings  # noqa: E402
 from aulab.data.session import add_trading_day_column  # noqa: E402
 from aulab.db import state as st  # noqa: E402
 from aulab.domain import DataSourceMapping, TradingCostModel  # noqa: E402
@@ -146,15 +149,35 @@ def _load_candidate(target: str) -> tuple[type[BaseGoldStrategy], str]:
     raise ValueError(f"Unknown strategy id or file path: {target}")
 
 
+def _read_duka_dsn(settings: Settings) -> str:
+    state_url = make_url(settings.effective_state_dsn)
+    source_id = "xau-dukascopy-bid-1h"
+    if state_url.get_backend_name() == "sqlite":
+        database = Path(state_url.database or "").resolve().as_uri()
+        with closing(sqlite3.connect(f"{database}?mode=ro", uri=True)) as conn:
+            row = conn.execute("SELECT dsn FROM datasources WHERE id = ?", (source_id,)).fetchone()
+            dsn = row[0] if row else None
+    else:
+        engine = create_engine(
+            state_url, execution_options={"schema_translate_map": {"aulab": settings.state_schema}}
+        )
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SET TRANSACTION READ ONLY"))
+                dsn = conn.scalar(
+                    select(st.DataSourceConfigRow.dsn).where(st.DataSourceConfigRow.id == source_id)
+                )
+        finally:
+            engine.dispose()
+    if not dsn:
+        raise ValueError(f"Datasource {source_id} has no configured DSN")
+    return dsn
+
+
 def _load_market_frames() -> tuple[pd.DataFrame, pd.DataFrame, datetime]:
     """Read-only load of 6.5y Dukascopy 1h bars and recent OTC XAUUSD 1h OOS bars."""
     settings = get_settings()
-    store = st.init_state_store(settings)
-    with store.session() as db:
-        ds = db.execute(
-            text("SELECT dsn FROM aulab.datasources WHERE id = 'xau-dukascopy-bid-1h'")
-        ).mappings().one()
-        duka_dsn = ds["dsn"]
+    duka_dsn = _read_duka_dsn(settings)
 
     eng_d = create_engine(duka_dsn, future=True)
     try:

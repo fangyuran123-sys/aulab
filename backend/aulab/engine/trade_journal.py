@@ -83,9 +83,18 @@ def _decode_bytes(raw: bytes) -> str:
 
 
 def _parse_float(val: str) -> float:
-    cleaned = re.sub(r"[\s,$¥€£]", "", val.strip())
-    if not cleaned or cleaned in ("-", "--"):
-        return 0.0
+    cleaned = re.sub(r"[\s$¥€£]", "", val)
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        cleaned = "-" + cleaned[1:-1]
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+", cleaned):
+        cleaned = cleaned.replace(",", "")
+    else:
+        cleaned = cleaned.replace(",", ".")
     try:
         return float(cleaned)
     except ValueError:
@@ -146,14 +155,17 @@ def _build_magic_lookup(ea_metadata: dict[str, dict[str, Any]]) -> dict[int, tup
 
 
 def _infer_magic(magic_raw: str, comment: str) -> int:
-    m_digits = re.search(r"\b(2026\d{2})\b", f"{magic_raw} {comment}")
+    explicit = magic_raw.strip()
+    if explicit:
+        try:
+            magic = int(explicit)
+        except ValueError:
+            return 0
+        if magic:
+            return magic
+    m_digits = re.search(r"\b(2026\d{2})\b", comment)
     if m_digits:
         return int(m_digits.group(1))
-    try:
-        v = int(float(magic_raw.strip()))
-        return v if v > 0 else 0
-    except Exception:
-        pass
     low = comment.lower()
     comment_hints = (
         ("first2h", 202641),
@@ -297,8 +309,11 @@ def _parse_csv_positions(
     text: str,
     broker_utc_offset_hours: int,
 ) -> list[dict[str, Any]]:
-    sample = "\n".join(text.splitlines()[:10])
-    delimiter = "\t" if sample.count("\t") > sample.count(",") else (";" if sample.count(";") > sample.count(",") else ",")
+    header = next((line for line in text.splitlines() if line.strip()), "")
+    try:
+        delimiter = csv.Sniffer().sniff(header, delimiters=",;\t").delimiter
+    except csv.Error:
+        return []
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
     rows = [r for r in reader if any(c.strip() for c in r)]
     if len(rows) < 2:

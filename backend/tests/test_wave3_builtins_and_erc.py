@@ -145,6 +145,30 @@ def test_mtf_bucket_sealer_seals_causally_on_terminals() -> None:
     assert sealed_bars[0].close == 2608.0
 
 
+@pytest.mark.parametrize("allocation_mode", ["wf_erc", "wf_erc_deadband"])
+def test_wf_erc_starts_at_the_first_common_bar(allocation_mode: str) -> None:
+    start = datetime(2025, 1, 2, 12, tzinfo=UTC)
+    timestamps = [start, start + timedelta(hours=1), start + timedelta(days=1)]
+
+    def nav(day_one_close: float) -> list[float]:
+        points = [
+            EquityPoint(timestamp=ts, equity=equity, cash=equity, drawdown_pct=0.0)
+            for ts, equity in zip(timestamps, [1.0, day_one_close, 1.2], strict=True)
+        ]
+        legs = [
+            PortfolioLegInput(
+                label=label, strategy_id=label, strategy_name=label, timeframe="1h",
+                currency="USD", weight=1.0, equity_curve=points, total_trades=0,
+            )
+            for label in ("A", "B")
+        ]
+        result = analyze_portfolio_legs(legs, base_capital=1.0, allocation_mode=allocation_mode)
+        return [point.portfolio_equity for point in result.curve]
+
+    assert nav(1.1) == pytest.approx([1.0, 1.1, 1.2])
+    assert nav(0.9)[0] == pytest.approx(1.0)
+
+
 def test_wf_erc_solver_and_deadband_causality() -> None:
     rng = np.random.default_rng(42)
     n_days = 340

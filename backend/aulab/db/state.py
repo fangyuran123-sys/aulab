@@ -215,9 +215,11 @@ def init_state_store(settings: Settings) -> StateStore:
     """Initialize state tables in PG `aulab` schema, falling back to SQLite if PG write is unavailable."""
     dsn = settings.effective_state_dsn
     if not dsn.startswith("sqlite"):
+        if settings.state_schema.lower() == "public":
+            raise ValueError("PostgreSQL state_schema cannot be public")
         pg_engine: Engine | None = None
         try:
-            pg_engine = create_engine(dsn, pool_pre_ping=True, future=True)
+            pg_engine = create_engine(dsn, pool_pre_ping=True, hide_parameters=True, future=True)
             if settings.state_schema != "aulab":
                 pg_engine = pg_engine.execution_options(
                     schema_translate_map={"aulab": settings.state_schema}
@@ -234,13 +236,17 @@ def init_state_store(settings: Settings) -> StateStore:
         except Exception as exc:  # pragma: no cover - fallback path exercised when PG unavailable
             if pg_engine is not None:
                 pg_engine.dispose()
-            logger.warning("PG state init failed (%s), falling back to SQLite %s", exc, settings.sqlite_path)
+            logger.warning(
+                "PG state init failed (%s), falling back to SQLite %s",
+                type(exc).__name__, settings.sqlite_path,
+            )
 
     sqlite_dsn = dsn if dsn.startswith("sqlite") else f"sqlite:///{settings.sqlite_path}"
     sqlite_engine = create_engine(
         sqlite_dsn,
         connect_args={"check_same_thread": False, "timeout": 15.0},
         execution_options={"schema_translate_map": {"aulab": None}},
+        hide_parameters=True,
         future=True,
     )
 

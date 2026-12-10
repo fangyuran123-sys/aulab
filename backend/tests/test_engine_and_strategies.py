@@ -2,15 +2,18 @@
 
 import inspect
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from aulab.api.routes import _builtin_to_summary
 from aulab.domain import INSTRUMENT_PRESETS, InstrumentCode, TradingCostModel
 from aulab.engine.runner import (
     StrategyValidationError,
+    _compute_metrics,
     load_strategy_class,
     run_backtest_from_df,
     validate_strategy_source,
@@ -49,13 +52,16 @@ class SignalOnBarZeroStrategy(BaseGoldStrategy):
             self.close_position("exit")
 
 
-def test_next_bar_open_execution_and_slippage() -> None:
+@pytest.mark.parametrize("slippage,expected_buy,expected_sell", [(0.04, 0.04, 0.04), (4.0, 2.0, 0.0)])
+def test_next_bar_open_execution_and_slippage(
+    slippage: float, expected_buy: float, expected_sell: float,
+) -> None:
     bars = pd.DataFrame(
         [
             {"timestamp": datetime(2026, 9, 1, 1, 0, tzinfo=UTC), "open": 600.0, "high": 602.0, "low": 599.0, "close": 601.0, "volume": 100.0},
             {"timestamp": datetime(2026, 9, 1, 1, 15, tzinfo=UTC), "open": 610.0, "high": 612.0, "low": 609.0, "close": 611.0, "volume": 100.0},
             {"timestamp": datetime(2026, 9, 1, 1, 30, tzinfo=UTC), "open": 612.0, "high": 615.0, "low": 611.0, "close": 614.0, "volume": 100.0},
-            {"timestamp": datetime(2026, 9, 1, 1, 45, tzinfo=UTC), "open": 620.0, "high": 621.0, "low": 618.0, "close": 619.0, "volume": 100.0},
+            {"timestamp": datetime(2026, 9, 1, 1, 45, tzinfo=UTC), "open": 620.0, "high": 621.0, "low": 620.0 - expected_sell, "close": 620.0, "volume": 100.0},
         ]
     )
     cost = TradingCostModel(
@@ -65,19 +71,57 @@ def test_next_bar_open_execution_and_slippage() -> None:
         commission_mode="per_lot",
         commission_value=10.0,
         slippage_mode="price_tick",
-        slippage_value=2.0,  # 2 * 0.02 = 0.04 CNY/g
+        slippage_value=slippage / 0.02,  # AU tick size is 0.02 CNY/g.
     )
     result, _, _ = run_backtest_from_df(bars, SignalOnBarZeroStrategy, "AU", "15m", cost)
     assert len(result.executions) == 2
     buy_exec, sell_exec = result.executions
     assert buy_exec.side == "BUY"
     assert buy_exec.timestamp == datetime(2026, 9, 1, 1, 15, tzinfo=UTC)
-    assert abs(buy_exec.price - 610.04) < 1e-4
+    assert buy_exec.price == pytest.approx(610.0 + expected_buy)
+    assert buy_exec.slippage_cost == pytest.approx(expected_buy * 1000.0)
     assert sell_exec.side == "SELL"
     assert sell_exec.timestamp == datetime(2026, 9, 1, 1, 45, tzinfo=UTC)
-    assert abs(sell_exec.price - 619.96) < 1e-4
+    assert sell_exec.price == pytest.approx(620.0 - expected_sell)
+    assert sell_exec.slippage_cost == pytest.approx(expected_sell * 1000.0)
     assert len(result.trades) == 1
     assert abs(result.trades[0].commission - 20.0) < 1e-4
+
+
+@pytest.mark.parametrize("equities,max_duration", [([100, 100, 100], 0), ([100, 90, 95, 100, 90], 2)])
+def test_drawdown_duration_resets_at_running_peak(equities: list[int], max_duration: int) -> None:
+    start = datetime(2026, 9, 1, 1, tzinfo=UTC)
+    points = [(start + timedelta(minutes=i), eq, eq) for i, eq in enumerate(equities)]
+    cost = INSTRUMENT_PRESETS["AU"].default_cost.model_copy(update={"initial_capital": 100.0})
+    metrics, _ = _compute_metrics(points, [], [], cost, "AU", "1m")
+    assert metrics.max_drawdown_duration_bars == max_duration
+
+
+def test_fixed_margin_must_be_positive() -> None:
+    cost = INSTRUMENT_PRESETS["AU"].default_cost
+    with pytest.raises(ValidationError, match="fixed_margin must be greater than zero"):
+        TradingCostModel.model_validate({**cost.model_dump(), "margin_mode": "fixed_per_lot"})
+
+
+@pytest.mark.parametrize("instrument,hour,minute,day", [("AU", 13, 0, 2), ("GC", 21, 30, 1)])
+def test_monthly_open_week_uses_instrument_trading_day(
+    instrument: InstrumentCode, hour: int, minute: int, day: int,
+) -> None:
+    from aulab.strategies.builtin.monthly_open_week_ib import (
+        MonthlyOpenWeekIbStrategy,
+        _CompletedPeriods,
+    )
+
+    strategy = SimpleNamespace(
+        p=SimpleNamespace(instrument=instrument),
+        bar_datetime=lambda: datetime(2026, 9, 1, hour, minute, tzinfo=UTC),
+        data=SimpleNamespace(open=[100], high=[101], low=[99], close=[100]),
+        days=_CompletedPeriods(1),
+        month=None,
+        opening_week=[],
+    )
+    MonthlyOpenWeekIbStrategy.update_structure(strategy)
+    assert strategy.days.key.day == day
 
 
 def test_margin_rejection_when_capital_insufficient() -> None:

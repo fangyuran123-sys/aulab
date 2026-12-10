@@ -45,8 +45,8 @@ class StrategyValidationError(ValueError):
     """Raised when user-authored strategy code fails AST or contract checks."""
 
 
-def validate_strategy_source(code: str) -> None:
-    """Validate syntax, import whitelist, and presence of a BaseGoldStrategy subclass."""
+def validate_strategy_source(code: str) -> ast.Module:
+    """Parse source and validate the import and call restrictions."""
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
@@ -71,6 +71,7 @@ def validate_strategy_source(code: str) -> None:
                 raise StrategyValidationError(
                     f"Line {node.lineno}: call to '{node.func.id}()' is not permitted"
                 )
+    return tree
 
 
 def load_strategy_class(code: str) -> type[BaseGoldStrategy]:
@@ -85,18 +86,88 @@ def load_strategy_class(code: str) -> type[BaseGoldStrategy]:
 
 
 def extract_strategy_meta(code: str) -> dict[str, Any]:
-    """Extract declared metadata and ParamSpecs from a strategy class without running it."""
-    cls = load_strategy_class(code)
-    specs = [s.model_dump() if isinstance(s, ParamSpec) else s for s in getattr(cls, "param_specs", ())]
-    return {
-        "strategy_id": getattr(cls, "strategy_id", "custom_strategy"),
-        "name": getattr(cls, "strategy_name", cls.__name__),
-        "category": getattr(cls, "category", "自定义"),
-        "description": getattr(cls, "description", ""),
-        "supported_instruments": list(getattr(cls, "supported_instruments", ("AU", "GC", "XAU"))),
-        "default_timeframe": getattr(cls, "default_timeframe", "15m"),
-        "params": specs,
+    """Read literal metadata and ParamSpec declarations without evaluating strategy code."""
+    tree = validate_strategy_source(code)
+    sdk_modules = {"aulab.sdk", "aulab.sdk.strategy"}
+    sdk_names = {"BaseGoldStrategy": set(), "ParamSpec": set()}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module in sdk_modules:
+            for alias in node.names:
+                if alias.name in sdk_names:
+                    sdk_names[alias.name].add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in sdk_modules:
+                    for name, references in sdk_names.items():
+                        references.add(f"{alias.asname or alias.name}.{name}")
+
+    cls = next(
+        (node for node in tree.body if isinstance(node, ast.ClassDef)
+         and any(ast.unparse(base) in sdk_names["BaseGoldStrategy"] for base in node.bases)),
+        None,
+    )
+    if cls is None:
+        raise StrategyValidationError("No subclass of BaseGoldStrategy found in source code")
+
+    fields = {
+        "strategy_id": "strategy_id",
+        "strategy_name": "name",
+        "category": "category",
+        "description": "description",
+        "supported_instruments": "supported_instruments",
+        "default_timeframe": "default_timeframe",
+        "param_specs": "params",
     }
+    meta: dict[str, Any] = {
+        key: getattr(BaseGoldStrategy, attr) for attr, key in fields.items()
+    }
+    meta["supported_instruments"] = list(meta["supported_instruments"])
+    meta["params"] = []
+    for stmt in cls.body:
+        if isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            targets, value = [stmt.target], stmt.value
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Pass)) or (
+            isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        else:
+            raise StrategyValidationError(f"Line {stmt.lineno}: strategy class body must use declarations")
+
+        for target in targets:
+            if not isinstance(target, ast.Name) or target.id not in fields or value is None:
+                continue
+            try:
+                if target.id == "param_specs":
+                    if not isinstance(value, (ast.List, ast.Tuple)):
+                        raise ValueError
+                    specs = []
+                    for item in value.elts:
+                        if (isinstance(item, ast.Call) and ast.unparse(item.func) in sdk_names["ParamSpec"]
+                            and not item.args and all(kw.arg is not None for kw in item.keywords)):
+                            spec = {kw.arg: ast.literal_eval(kw.value) for kw in item.keywords}
+                        else:
+                            spec = ast.literal_eval(item)
+                        specs.append(ParamSpec.model_validate(spec).model_dump())
+                    meta["params"] = specs
+                else:
+                    literal = ast.literal_eval(value)
+                    if target.id == "supported_instruments":
+                        if not isinstance(literal, (list, tuple)) or any(
+                            item not in INSTRUMENT_PRESETS for item in literal
+                        ):
+                            raise ValueError
+                        literal = list(literal)
+                    elif not isinstance(literal, str):
+                        raise ValueError
+                    meta[fields[target.id]] = literal
+            except (TypeError, ValueError) as exc:
+                raise StrategyValidationError(
+                    f"Line {stmt.lineno}: invalid static declaration for {target.id}"
+                ) from exc
+    return meta
 
 
 class GoldCommInfo(bt.CommInfoBase):
@@ -137,6 +208,34 @@ class GoldCommInfo(bt.CommInfoBase):
         return abs(float(size)) * float(price) * float(self.p.mult) * float(self.p.commission_value)
 
 
+class GoldBroker(bt.brokers.BackBroker):
+    """Record the slippage Backtrader actually applied to each execution."""
+
+    def _try_exec(self, order: bt.Order) -> None:
+        self._slippage_per_unit = 0.0
+        size_before = order.executed.size
+        super()._try_exec(order)
+        filled = abs(order.executed.size - size_before)
+        if filled:
+            # Backtrader's notification clones share order.info with the original order.
+            multiplier = self.getcommissioninfo(order.data).p.mult
+            order.info["slippage_cost"] = order.info.get("slippage_cost", 0.0) + (
+                self._slippage_per_unit * filled * multiplier
+            )
+
+    def _slip_up(self, pmax: float, price: float, doslip: bool = True, lim: bool = False) -> float | None:
+        matched = super()._slip_up(pmax, price, doslip, lim)
+        if matched is not None:
+            self._slippage_per_unit = max(0.0, matched - price)
+        return matched
+
+    def _slip_down(self, pmin: float, price: float, doslip: bool = True, lim: bool = False) -> float | None:
+        matched = super()._slip_down(pmin, price, doslip, lim)
+        if matched is not None:
+            self._slippage_per_unit = max(0.0, price - matched)
+        return matched
+
+
 def _compute_metrics(
     equity_points: list[tuple[Any, float, float]],
     trades: list[Any],
@@ -173,7 +272,7 @@ def _compute_metrics(
     curve: list[EquityPoint] = []
 
     for ts, eq, cash in equity_points:
-        if eq > peak:
+        if eq >= peak:
             peak = eq
             cur_dd_dur = 0
         else:
@@ -296,6 +395,7 @@ def run_backtest_from_df(
     bt_df = bt_df.set_index("datetime")[["open", "high", "low", "close", "volume"]]
 
     cerebro = bt.Cerebro(stdstats=False)
+    cerebro.setbroker(GoldBroker())
     cerebro.broker.setcash(cost.initial_capital)
     # Use `GoldCommInfo.getvalue(position, price)` so dynamic margin never distorts open-bar equity.
     cerebro.broker.set_shortcash(False)

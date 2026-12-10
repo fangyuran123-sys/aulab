@@ -1,6 +1,9 @@
 """API integration and subprocess worker tests using SQLite state and synthetic PG bars."""
 
 import asyncio
+import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from aulab.api.app import create_app
 from aulab.config import Settings
+from aulab.db.state import BacktestRunRow
 from aulab.engine.worker import execute_worker_job, run_job_in_subprocess
 
 
@@ -120,6 +124,100 @@ class MyWebStrategy(BaseGoldStrategy):
         bars_page = client.get(f"/api/backtests/{run_id}/bars?offset=0&limit=20").json()
         assert bars_page["total"] == 60
         assert len(bars_page["bars"]) == 20
+
+        old_cost = {**detail["cost"], "margin_mode": "fixed_per_lot", "fixed_margin": 0}
+        with app.state.store.session() as db:
+            run = db.get(BacktestRunRow, run_id)
+            run.cost_json = json.dumps(old_cost)
+            db.commit()
+        leaderboard = client.get("/api/leaderboard")
+        assert leaderboard.status_code == 200
+        assert leaderboard.json()[0]["cost"] == old_cost
+
+
+def test_web_strategy_metadata_is_static(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_if_loaded(code: str) -> None:
+        pytest.fail("The API executed strategy source to read metadata")
+
+    monkeypatch.setattr("aulab.engine.runner.load_strategy_class", fail_if_loaded)
+    settings = Settings(use_sqlite_state=True, sqlite_path=str(tmp_path / "state.db"))
+    code = '''
+from aulab.sdk import BaseGoldStrategy as Strategy, ParamSpec
+
+class WebStrategy(Strategy):
+    strategy_id: str = "web_test"
+    strategy_name = "Static Web Strategy"
+    description = "Metadata only"
+    supported_instruments = ("AU",)
+    default_timeframe = "1h"
+    param_specs = (ParamSpec(name="enabled", label="Enabled", type="bool", default=True),)
+'''
+    with TestClient(create_app(settings)) as client:
+        body = client.post("/api/strategies/validate", json={"code": code}).json()
+        assert body["valid"] is True
+        meta = body["meta"]
+        assert meta["strategy_id"] == "web_test"
+        assert meta["name"] == "Static Web Strategy"
+        assert meta["description"] == "Metadata only"
+        assert meta["supported_instruments"] == ["AU"]
+        assert meta["default_timeframe"] == "1h"
+        assert meta["params"][0]["default"] is True
+
+        unsafe_code = f'{code}    raise RuntimeError("class executed")\n'
+        result = client.post("/api/strategies/validate", json={"code": unsafe_code}).json()
+        assert result["valid"] is False
+        assert "class body must use declarations" in result["error"]
+        created = client.post("/api/strategies", json={"name": "Invalid", "code": unsafe_code})
+        assert created.status_code == 422
+        assert client.get("/api/health").status_code == 200
+
+
+def test_backtest_rejects_incompatible_instruments_and_parameters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def unexpected_worker(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Invalid input reached the backtest worker")
+
+    monkeypatch.setattr("aulab.api.routes.run_job_in_subprocess", unexpected_worker)
+    settings = Settings(use_sqlite_state=True, sqlite_path=str(tmp_path / "state.db"))
+    code = '''
+from aulab.sdk import BaseGoldStrategy, ParamSpec
+
+class WebStrategy(BaseGoldStrategy):
+    supported_instruments = ("AU",)
+    param_specs = (
+        ParamSpec(name="period", label="Period", type="int", default=5, min=2, max=10),
+        ParamSpec(name="threshold", label="Threshold", type="float", default=1.0, min=0.5),
+        ParamSpec(name="enabled", label="Enabled", type="bool", default=True),
+        ParamSpec(name="mode", label="Mode", type="enum", default="slow", options=["slow", "fast"]),
+    )
+'''
+    with TestClient(create_app(settings)) as client:
+        created = client.post("/api/strategies", json={"name": "Boundary Test", "code": code})
+        assert created.status_code == 200
+        request = {
+            "strategy_id": created.json()["id"],
+            "datasource_id": "au-market-1m",
+            "instrument": "AU",
+            "start_time": "2026-09-01T00:00:00Z",
+            "end_time": "2026-09-02T00:00:00Z",
+        }
+        for overrides, detail in [
+            ({"instrument": "XAU"}, "Datasource instrument AU"),
+            ({"instrument": "XAU", "datasource_id": "xau-market-1m"}, "Strategy does not support XAU"),
+            ({"params": {"period": "5"}}, "must be of type int"),
+            ({"params": {"period": 5.0}}, "must be of type int"),
+            ({"params": {"period": True}}, "must be of type int"),
+            ({"params": {"period": 1}}, "must be at least 2"),
+            ({"params": {"period": 11}}, "must be at most 10"),
+            ({"params": {"threshold": 0.1}}, "must be at least 0.5"),
+            ({"params": {"enabled": 1}}, "must be of type bool"),
+            ({"params": {"mode": "medium"}}, "must be one of"),
+            ({"params": {"missing": 1}}, "Unknown strategy parameter"),
+        ]:
+            response = client.post("/api/backtests", json={**request, **overrides})
+            assert response.status_code == 422, response.text
+            assert detail in response.json()["detail"]
 
 
 def test_subprocess_worker_error_propagation() -> None:
@@ -290,10 +388,12 @@ def test_promoted_12_mt5_eas_catalog_and_download_variants(tmp_path: Path) -> No
             assert "InpMagicNumber           = 0;" in net_resp.text
 
 
-def test_datasource_dsn_masking_and_startup_recovery(tmp_path: Path) -> None:
+def test_datasource_dsn_masking_and_startup_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from datetime import UTC, datetime
 
-    from aulab.db.state import BacktestRunRow, init_state_store
+    from aulab.db.state import init_state_store
 
     db_path = tmp_path / "mask_and_recover.db"
     settings = Settings(use_sqlite_state=True, sqlite_path=str(db_path))
@@ -325,13 +425,17 @@ def test_datasource_dsn_masking_and_startup_recovery(tmp_path: Path) -> None:
         assert detail["status"] == "failed"
         assert "restart" in (detail["error_message"] or "").lower()
 
-        # Creating a datasource with embedded PG password must mask password in API responses.
+        dsn = (
+            "postgresql://alice:SuperSecretPass@db.internal:5432/market"
+            "?sslmode=require&password=query%40secret&Passfile=privatefile&sslkey=privatekey"
+        )
+        safe_dsn = "postgresql://alice:***@db.internal:5432/market?sslmode=require"
         created = client.post(
             "/api/datasources",
             json={
                 "name": "Secret PG",
                 "instrument": "XAU",
-                "dsn": "postgresql://alice:SuperSecretPass@db.internal:5432/market",
+                "dsn": dsn,
                 "schema_name": "public",
                 "table_name": "market_bars_1h",
                 "symbol_pattern": "XAUUSD%",
@@ -340,9 +444,72 @@ def test_datasource_dsn_masking_and_startup_recovery(tmp_path: Path) -> None:
             },
         )
         assert created.status_code == 200, created.text
-        assert "SuperSecretPass" not in (created.json()["dsn"] or "")
-        assert "***" in (created.json()["dsn"] or "")
+        assert created.json()["dsn"] == safe_dsn
 
         listed = client.get("/api/datasources").json()
         secret_row = next(d for d in listed if d["name"] == "Secret PG")
-        assert "SuperSecretPass" not in (secret_row["dsn"] or "")
+        assert secret_row["dsn"] == safe_dsn
+        assert client.post("/api/datasources", json={
+            **secret_row, "id": None, "dsn": "postgresql://alice@db/market?password=querysecret",
+        }).json()["dsn"] == "postgresql://alice@db/market"
+
+        def fail_pg(*args: Any) -> None:
+            raise ValueError(f"Failed for {dsn} and query@secret")
+
+        monkeypatch.setattr("aulab.api.routes.inspect_tables", fail_pg)
+        monkeypatch.setattr("aulab.api.routes.preview_datasource", fail_pg)
+        for response in (
+            client.post("/api/datasources/inspect", json={"dsn": dsn}),
+            client.post(f"/api/datasources/{secret_row['id']}/preview"),
+        ):
+            assert response.status_code == 400
+            assert safe_dsn in response.json()["detail"]
+            for secret in ("SuperSecretPass", "query@secret", "query%40secret", "privatefile", "privatekey"):
+                assert secret not in response.text
+
+        async def fail_worker(*args: Any) -> None:
+            raise RuntimeError(f"Driver failed for {dsn} with query%40secret and privatekey")
+
+        monkeypatch.setattr("aulab.api.routes.run_job_in_subprocess", fail_worker)
+        run = client.post("/api/backtests", json={
+            "strategy_id": "builtin_dual_ma_atr", "instrument": "XAU", "timeframe": "1h",
+            "datasource_id": secret_row["id"], "start_time": "2026-09-01T00:00:00Z",
+            "end_time": "2026-09-02T00:00:00Z",
+        })
+        assert run.status_code == 200
+        detail = client.get(f"/api/backtests/{run.json()['run_id']}").json()
+        assert detail["status"] == "failed"
+        assert detail["error_message"] == f"Driver failed for {safe_dsn} with *** and ***"
+        assert detail["error_message"] in detail["logs"]
+
+
+@pytest.mark.parametrize("schema", ["public", "PuBlIc"])
+def test_pg_state_rejects_public_before_creating_engine(
+    schema: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aulab.db.state import init_state_store
+
+    def unexpected_engine(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("State initialization attempted to connect to PostgreSQL")
+
+    monkeypatch.setattr("aulab.db.state.create_engine", unexpected_engine)
+    with pytest.raises(ValueError, match="state_schema cannot be public"):
+        init_state_store(Settings(state_db_dsn="postgresql://localhost/test", state_schema=schema))
+
+
+def test_alpha_gate_reads_datasource_from_existing_read_only_state(tmp_path: Path) -> None:
+    from scripts.alpha_gate import _read_duka_dsn
+
+    path = tmp_path / "state.db"
+    settings = Settings(use_sqlite_state=True, sqlite_path=str(path))
+    with pytest.raises(sqlite3.OperationalError):
+        _read_duka_dsn(settings)
+    assert not path.exists()
+
+    with closing(sqlite3.connect(path)) as db:
+        with db:
+            db.execute("CREATE TABLE datasources (id TEXT, dsn TEXT)")
+            db.execute("INSERT INTO datasources VALUES (?, ?)", ("xau-dukascopy-bid-1h", "postgresql://test"))
+    before = path.read_bytes()
+    assert _read_duka_dsn(settings) == "postgresql://test"
+    assert path.read_bytes() == before

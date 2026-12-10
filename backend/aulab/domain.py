@@ -4,7 +4,7 @@ from datetime import datetime, time
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 InstrumentCode = Literal["AU", "GC", "XAU"]
 CurrencyCode = Literal["CNY", "USD"]
@@ -41,12 +41,20 @@ class TradingCostModel(BaseModel):
     initial_capital: float = Field(gt=0)
     margin_mode: MarginMode = "rate"
     margin_rate: float = Field(gt=0, le=1.0)
-    fixed_margin: float = Field(default=0.0, ge=0.0)
+    fixed_margin: float = Field(default=0.0, ge=0.0, validate_default=True)
     contract_size: float = Field(gt=0)
     commission_mode: CommissionMode
     commission_value: float = Field(ge=0)
     slippage_mode: SlippageMode
     slippage_value: float = Field(ge=0)
+
+    @field_validator("fixed_margin")
+    @classmethod
+    def validate_fixed_margin(cls, value: float, info: ValidationInfo) -> float:
+        stored_cost = (info.context or {}).get("stored_cost", False)
+        if info.data.get("margin_mode") == "fixed_per_lot" and value <= 0 and not stored_cost:
+            raise ValueError("fixed_margin must be greater than zero in fixed_per_lot mode")
+        return value
 
 
 class InstrumentSpec(BaseModel):

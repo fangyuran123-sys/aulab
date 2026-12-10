@@ -1,7 +1,7 @@
 """月度首周初始平衡突破 (Monthly Opening-Week IB) — 机构日历锚点 + IAR 逆波动定仓 + 5L/5S 对称吊灯。
 
 源自机构大宗商品与黄金月度配置流（Monthly Opening-Week Initial Balance）：
-1. 按 XAU Trading Day 严格聚合每个自然交易月前 5 个完整交易日的高低点，形成当月机构初始平衡区间 (IB)；
+1. 按标的 Trading Day 严格聚合每个自然交易月前 5 个完整交易日的高低点，形成当月机构初始平衡区间 (IB)；
 2. 仅在小时收盘首次向上/向下穿越月度首周 IB 上下沿时触发趋势入场，零 Donchian、极低换手、与常规指标相关性 < 0.52；
 3. 采用 IAR 逆 ATR 分位定仓 + 对称 5.0 ATR 收盘吊灯追踪止盈，全 4 交易所（XAU/OTC/COMEX GC/SHFE AU）正收益。
 """
@@ -58,7 +58,7 @@ class MonthlyOpenWeekIbStrategy(BaseGoldStrategy):
     strategy_name = "月度首周初始平衡突破"
     category = "趋势跟踪"
     description = (
-        "机构月度日历锚点策略：以每月前 5 个完整 XAU 交易日高低点构筑月度初始平衡 (IB) 区间，"
+        "机构月度日历锚点策略：以标的每月前 5 个完整交易日高低点构筑月度初始平衡 (IB) 区间，"
         "捕捉小时收盘首次破位方向，结合 IAR 逆 ATR 分位定仓与 5L/5S 对称收盘吊灯止盈，跨所普适性极强。"
     )
     default_timeframe = "1h"
@@ -118,7 +118,7 @@ class MonthlyOpenWeekIbStrategy(BaseGoldStrategy):
         self.trade_chandelier_signal(direction, lots, width * atr, 0)
 
     def update_structure(self) -> int:
-        day = assign_trading_day(self.bar_datetime(), "XAU")
+        day = assign_trading_day(self.bar_datetime(), self.p.instrument)
         month = (day.year, day.month)
         bar = _Ohlc(self.data.open[0], self.data.high[0], self.data.low[0], self.data.close[0])
         sealed = self.days.push(day, bar)

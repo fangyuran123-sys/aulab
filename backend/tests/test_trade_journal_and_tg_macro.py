@@ -145,3 +145,28 @@ def test_mt5_journal_parses_utf16_html_and_csv_with_macro_attribution() -> None:
     sample = build_sample_journal_report(_EA_METADATA)
     assert sample.total_trades >= 6
     assert len(sample.equity_curve) == sample.total_trades
+
+
+def test_mt5_journal_prioritizes_explicit_magic_and_preserves_localized_values() -> None:
+    csv_text = (
+        "Ticket;Symbol;Type;Volume;Open Time;Close Time;Open Price;Close Price;Commission;Swap;Profit;Magic;Comment\n"
+        "9007199254740993;XAUUSD;buy;1,25;2026-11-20 10:00:00;2026-11-20 11:00:00;"
+        "1.234,56;1,234.56;(12.50);1,25;1.234,56;884422;retry 202671\n"
+        "0009007199254740994;XAUUSD;sell;0,50;2026-11-20 11:00:00;2026-11-20 12:00:00;"
+        "1,234.56;1.234,56;0;0;0;0;retry 202671\n"
+        "9007199254740995;XAUUSD;sell;0,50;2026-11-20 12:00:00;2026-11-20 13:00:00;"
+        "1,234.56;1.234,56;0;0;0;;retry 202671\n"
+    )
+    res = analyze_mt5_statement(base64.b64encode(csv_text.encode()).decode(), "trades.csv", _EA_METADATA)
+
+    assert [trade.ticket for trade in res.trades] == [
+        "9007199254740995", "0009007199254740994", "9007199254740993",
+    ]
+    first = res.trades[-1]
+    assert first.magic == 884422
+    assert first.volume_lots == 1.25
+    assert first.open_price == first.close_price == first.profit_usd == 1234.56
+    assert first.commission_usd == -12.50
+    assert first.swap_usd == 1.25
+    assert first.net_pnl_usd == 1223.31
+    assert [trade.magic for trade in res.trades[:2]] == [202671, 202671]
