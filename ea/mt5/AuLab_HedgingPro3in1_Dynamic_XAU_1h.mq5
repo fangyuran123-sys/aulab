@@ -6,8 +6,9 @@
 //|  Leg 3 (Base+3): 1h ATR 升水 × TR 漂移 + 5.0 ATR 收盘吊灯        |
 //|  三腿独立Magic持仓 · 动态IAR 0.04步长 · 单腿灾备硬损 · 离线非农防线|
 //+------------------------------------------------------------------+
+// v2.11: verified fills, durable exit replay, broker risk and clock guards.
 #property copyright "AuLab Quantitative Platform"
-#property version   "2.10"
+#property version   "2.11"
 #property description "AuLab 3合1动态锁仓EA (Hedging原生版 · 三腿独立Magic绝不碰手工单 · 首2hIB + 8H升水Qstick + 1h升水TR · 0.04步长动态IAR)"
 
 #include <Trade/Trade.mqh>
@@ -23,12 +24,19 @@ input bool            InpEnableLeg1_First2hIb  = true;         // 启用腿1 (Ba
 input bool            InpEnableLeg2_Mtf8hCont  = true;         // 启用腿2 (Base+2): +0h 8H 波动率升水 × Qstick SuperTrend(2.5)
 input bool            InpEnableLeg3_ContangoTr = true;         // 启用腿3 (Base+3): 1h ATR 升水 × TR 漂移吊灯(5.0)
 
+input bool            InpAllowMinLotUpscale    = true;
+input double          InpMaxUpscaleRatio        = 2.0;
+input double          InpMinFreeMarginPct       = 25.0;
+
 //--- 2. 单腿服务端灾害硬止损 & 离线宏观守卫 (零外部网络依赖)
 input double          InpCatastropheSlAtr      = 8.0;          // 每腿独立服务端灾害硬止损 (ATR14倍数, 0=关闭; 平时由收盘线平仓)
 input double          InpMaxLossUsdPerLeg      = 600.0;        // 单腿服务端绝对兜底上限 (USD, 0=不限; 与ATR硬损取更紧者)
 input bool            InpBlockNfpWindow        = true;         // 每月首周五非农前后禁开新仓 (美东 07:30-09:00，不影响持仓平仓)
 input bool            InpBlockMondayOpen       = true;         // 周一开盘首小时薄流动性禁开新仓 (美东周日 18:00-19:00)
 input int             InpBrokerUtcOffsetHours  = 2;            // 券商服务器相对 UTC 偏移 (冬令时+2 / 夏令时+3 / 纯UTC填0)
+
+input bool            InpAutoBrokerUtcOffset   = true;
+input int             InpBrokerDstMode         = 1; // 0=Fixed, 1=EET/EEST (EU DST), 2=US DST
 
 //--- 3. 锁仓 Magic 隔离与可视化 (手工单 Magic=0，EA 绝对不触碰手工单！)
 input ulong           InpMagicNumber           = 202660;       // 锁仓主Magic基数 (三腿隔离为 Base+1 / Base+2 / Base+3，禁止填0)
@@ -42,7 +50,6 @@ CTrade                  g_trade;
 ENUM_ORDER_TYPE_FILLING g_fillingMode    = ORDER_FILLING_FOK;
 bool                    g_initialized    = false;
 bool                    g_indReady       = false;
-datetime                g_lastBarTime    = 0;
 datetime                g_lastHudTs      = 0;
 string                  g_macroStatusTxt = "绿灯常规";
 
@@ -65,15 +72,14 @@ int                     g_st8hDir        = 0;
 int                     g_st8hFlip       = 0;
 double                  g_st8hLine       = 0.0;
 bool                    g_sealed8hNow    = false;
-long                    g_last8hBucketId = 0;
 
 double                  g_contango1h     = 1.0;
 double                  g_trDrift10      = 0.0;
 double                  g_sma48          = 0.0;
 
 //--- Per-leg signals & lightweight persisted tracking (actual positions read directly from MT5!)
-int                     g_legSignal[3]   = {0, 0, 0};
-int                     g_lastEntryDay[3]= {0, 0, 0};
+int                     g_legSignal[3];
+int                     g_lastEntryDay[3];
 ulong                   g_l3PeakTicket   = 0;
 double                  g_l3PeakClose    = 0.0;
 bool                    g_l3PeakReady    = false;
@@ -94,42 +100,128 @@ string LegComment(const int idx)
    return StringFormat("AuLab_Hedge_L3_TR_%I64u", LegMagic(2));
 }
 
-string GvKey(const string suffix)
+// One complete snapshot is committed by switching banks after the data is flushed.
+datetime g_lastProcessedBar[3];
+datetime g_pendingExit[3];
+bool     g_stateDirty = false;
+bool     g_recovery = true;
+bool     g_suppressEntries = true;
+bool     g_recoveryWarning = false;
+int      g_liveBrokerOffset = 0;
+bool     g_haveLiveBrokerOffset = false;
+const int STATE_FIELDS_PER_LEG = 16;
+
+ulong StateHash(const string value)
 {
-   string env = (MQLInfoInteger(MQL_TESTER) != 0) ? "Test" : "Live";
-   return StringFormat("AuLab_%s_%I64d_%s_HedgePro3_%I64u_%s",
-                       env, AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, InpMagicNumber, suffix);
+   ulong hash = 1469598103934665603;
+   for(int i = 0; i < StringLen(value); i++)
+   {
+      hash ^= (ulong)StringGetCharacter(value, i);
+      hash *= 1099511628211;
+   }
+   return hash;
 }
+
+string GvKey(const int leg, const string field)
+{
+   string scope = "HedgeA|" + AccountInfoString(ACCOUNT_SERVER) + "|" + _Symbol;
+   // At most 60 characters: prefix and separators, signed login, two 16-digit hex fields, suffix.
+   return StringFormat("AL%I64d.%016I64X.%016I64X.%s",
+                       AccountInfoInteger(ACCOUNT_LOGIN),
+                       StateHash(scope), LegMagic(leg), field);
+}
+
+string StateCellKey(const int bank, const int index)
+{
+   return GvKey(index / STATE_FIELDS_PER_LEG,
+                StringFormat("%d%02d", bank, index % STATE_FIELDS_PER_LEG));
+}
+
+bool SaveStateRecord(double &values[])
+{
+   if(MQLInfoInteger(MQL_TESTER)) return true;
+   string commit = GvKey(0, "V3");
+   int bank = (GlobalVariableGet(commit) == 1.0) ? 2 : 1;
+   for(int i = 0; i < ArraySize(values); i++)
+   {
+      if(GlobalVariableSet(StateCellKey(bank, i), values[i]) == 0)
+      {
+         Print("AuLab: failed to persist state; new entries blocked");
+         return false;
+      }
+   }
+   GlobalVariablesFlush();
+   if(GlobalVariableSet(commit, (double)bank) == 0)
+   {
+      Print("AuLab: failed to commit state; new entries blocked");
+      return false;
+   }
+   GlobalVariablesFlush();
+   return true;
+}
+
+bool LoadStateRecord(double &values[])
+{
+   if(MQLInfoInteger(MQL_TESTER)) return false;
+   int bank = (int)GlobalVariableGet(GvKey(0, "V3"));
+   if(bank != 1 && bank != 2) return false;
+   for(int i = 0; i < ArraySize(values); i++)
+   {
+      if(!GlobalVariableGet(StateCellKey(bank, i), values[i])) return false;
+   }
+   return true;
+}
+
+datetime g_entryIntent[3];
+ulong g_pendingPosition[3];
+ulong g_nextExitAttempt[3];
+ulong g_nextProtectionAttempt = 0;
 
 string HudPrefix()
 {
    return StringFormat("AuLabHdgPro3_%I64u_", InpMagicNumber);
 }
 
-void SaveAuxState()
+bool SaveAuxState()
 {
-   if(!g_initialized) return;
-   GlobalVariableSet(GvKey("Last8hB"),  (double)g_last8hBucketId);
-   GlobalVariableSet(GvKey("L3Tk"),     (double)g_l3PeakTicket);
-   GlobalVariableSet(GvKey("L3Pk"),     g_l3PeakClose);
-   GlobalVariableSet(GvKey("L3PkRdy"),  g_l3PeakReady ? 1.0 : 0.0);
-   GlobalVariableSet(GvKey("L3Stop"),   g_l3ChandStop);
-   for(int i = 0; i < 3; i++)
-      GlobalVariableSet(GvKey(StringFormat("L%d_Day", i)), (double)g_lastEntryDay[i]);
+   double state[48];
+   ArrayInitialize(state, 0.0);
+   for(int leg = 0; leg < 3; leg++)
+   {
+      int base = leg * STATE_FIELDS_PER_LEG;
+      state[base] = (double)g_lastProcessedBar[leg];
+      state[base + 1] = (double)g_pendingExit[leg];
+      state[base + 2] = (double)g_entryIntent[leg];
+      state[base + 12] = (double)(g_pendingPosition[leg] >> 32);
+      state[base + 13] = (double)(uint)g_pendingPosition[leg];
+      state[base + 3] = (double)g_lastEntryDay[leg];
+   }
+   state[36] = (double)(g_l3PeakTicket >> 32);
+   state[37] = (double)(uint)g_l3PeakTicket;
+   state[38] = g_l3PeakClose;
+   state[39] = g_l3PeakReady ? 1.0 : 0.0;
+   state[40] = g_l3ChandStop;
+   g_stateDirty = !SaveStateRecord(state);
+   return !g_stateDirty;
 }
 
 void LoadAuxState()
 {
-   if(GlobalVariableCheck(GvKey("Last8hB"))) g_last8hBucketId = (long)GlobalVariableGet(GvKey("Last8hB"));
-   if(GlobalVariableCheck(GvKey("L3Tk")))    g_l3PeakTicket   = (ulong)GlobalVariableGet(GvKey("L3Tk"));
-   if(GlobalVariableCheck(GvKey("L3Pk")))    g_l3PeakClose    = GlobalVariableGet(GvKey("L3Pk"));
-   if(GlobalVariableCheck(GvKey("L3PkRdy"))) g_l3PeakReady    = (GlobalVariableGet(GvKey("L3PkRdy")) > 0.5);
-   if(GlobalVariableCheck(GvKey("L3Stop")))  g_l3ChandStop    = GlobalVariableGet(GvKey("L3Stop"));
-   for(int i = 0; i < 3; i++)
+   double state[48];
+   if(!LoadStateRecord(state)) return;
+   for(int leg = 0; leg < 3; leg++)
    {
-      string k = GvKey(StringFormat("L%d_Day", i));
-      if(GlobalVariableCheck(k)) g_lastEntryDay[i] = (int)GlobalVariableGet(k);
+      int base = leg * STATE_FIELDS_PER_LEG;
+      g_lastProcessedBar[leg] = (datetime)state[base];
+      g_pendingExit[leg] = (datetime)state[base + 1];
+      g_entryIntent[leg] = (datetime)state[base + 2];
+      g_pendingPosition[leg] = ((ulong)state[base + 12] << 32) | (ulong)state[base + 13];
+      g_lastEntryDay[leg] = (int)state[base + 3];
    }
+   g_l3PeakTicket = ((ulong)state[36] << 32) | (ulong)state[37];
+   g_l3PeakClose = state[38];
+   g_l3PeakReady = state[39] > 0.5;
+   g_l3ChandStop = state[40];
 }
 
 //+------------------------------------------------------------------+
@@ -155,35 +247,72 @@ bool IsUsDstUtc(const datetime utcTs)
    return (dt.hour < 6);
 }
 
-datetime ServerToNyTime(const datetime serverTs)
+bool IsEuDstUtc(const datetime utcTs)
 {
-   datetime utcTs = (datetime)((long)serverTs - (long)InpBrokerUtcOffsetHours * 3600);
-   int nyShift = IsUsDstUtc(utcTs) ? -4 : -5;
-   return (datetime)((long)utcTs + (long)nyShift * 3600);
+   MqlDateTime dt;
+   TimeToStruct(utcTs, dt);
+   if(dt.mon < 3 || dt.mon > 10) return false;
+   if(dt.mon > 3 && dt.mon < 10) return true;
+   // Both transition months have 31 days. EU clocks change at 01:00 UTC.
+   int lastSunday = 31 - ((dt.day_of_week + 31 - dt.day) % 7);
+   bool pastTransition = dt.day > lastSunday || (dt.day == lastSunday && dt.hour >= 1);
+   return (dt.mon == 3) ? pastTransition : !pastTransition;
+}
+
+void RefreshLiveBrokerOffset()
+{
+   if(!InpAutoBrokerUtcOffset || MQLInfoInteger(MQL_TESTER) ||
+      !TerminalInfoInteger(TERMINAL_CONNECTED)) return;
+   g_liveBrokerOffset = (int)MathMax(-12, MathMin(14,
+       MathRound((double)(TimeCurrent() - TimeGMT()) / 3600.0)));
+   g_haveLiveBrokerOffset = true;
+}
+
+datetime ServerToNyTime(const datetime serverTs, const bool live = false)
+{
+   int offset = InpBrokerUtcOffsetHours;
+   if(InpAutoBrokerUtcOffset && live && g_haveLiveBrokerOffset)
+      offset = g_liveBrokerOffset;
+   else if(InpAutoBrokerUtcOffset && InpBrokerDstMode != 0)
+   {
+      // At the repeated fall-back hour prefer standard time. XAU normally has no Sunday bars here.
+      datetime winterUtc = serverTs - offset * 3600;
+      bool winterIsSummer = (InpBrokerDstMode == 1) ? IsEuDstUtc(winterUtc) : IsUsDstUtc(winterUtc);
+      datetime summerUtc = winterUtc - 3600;
+      bool summerIsSummer = (InpBrokerDstMode == 1) ? IsEuDstUtc(summerUtc) : IsUsDstUtc(summerUtc);
+      if(winterIsSummer && summerIsSummer) offset++;
+   }
+   datetime utcTs = serverTs - offset * 3600;
+   return utcTs + (IsUsDstUtc(utcTs) ? -4 : -5) * 3600;
+}
+
+void XauTradingClock(const datetime serverBarTime, MqlDateTime &day)
+{
+   datetime shifted = ServerToNyTime(serverBarTime) + 7 * 3600;
+   TimeToStruct(shifted, day);
+   if(day.day_of_week == 6) TimeToStruct(shifted + 2 * 86400, day);
+   else if(day.day_of_week == 0) TimeToStruct(shifted + 86400, day);
 }
 
 int XauTradingDayKey(const datetime serverBarTime)
 {
-   datetime shifted = (datetime)((long)ServerToNyTime(serverBarTime) + 7 * 3600);
    MqlDateTime dt;
-   TimeToStruct(shifted, dt);
+   XauTradingClock(serverBarTime, dt);
    return dt.year * 10000 + dt.mon * 100 + dt.day;
 }
 
 long Xau8hBucketId(const datetime serverBarTime)
 {
-   datetime shifted = (datetime)((long)ServerToNyTime(serverBarTime) + 7 * 3600);
    MqlDateTime dt;
-   TimeToStruct(shifted, dt);
-   long dayKey = (long)dt.year * (long)10000 + (long)dt.mon * (long)100 + (long)dt.day;
-   long bIdx   = (long)(dt.hour / 8);
-   return dayKey * (long)10 + bIdx;
+   XauTradingClock(serverBarTime, dt);
+   long dayKey = (long)dt.year * 10000 + dt.mon * 100 + dt.day;
+   return dayKey * 10 + dt.hour / 8;
 }
 
 bool IsMacroEntryBlocked(const datetime serverBarTime, string &reasonOut)
 {
    reasonOut = "绿灯常规";
-   datetime nyTs = ServerToNyTime(serverBarTime);
+   datetime nyTs = ServerToNyTime(serverBarTime, true);
    MqlDateTime ny;
    TimeToStruct(nyTs, ny);
 
@@ -227,30 +356,166 @@ bool ResolveFillingMode(const string sym, ENUM_ORDER_TYPE_FILLING &modeOut)
 
 double PriceValuePerLot()
 {
-   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   double tickVal  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-   double cSize    = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE);
-   if(tickSize > 0.0 && tickVal > 0.0) return tickVal / tickSize;
-   return MathMax(1.0, cSize);
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double lossValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   if(tick <= 0.0) return 0.0;
+   if(lossValue > 0.0) return lossValue / tick;
+
+   double lots = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(lots <= 0.0 || price <= tick) return 0.0;
+   double buyLoss, sellLoss;
+   if(!OrderCalcProfit(ORDER_TYPE_BUY, _Symbol, lots, price, price - tick, buyLoss) ||
+      !OrderCalcProfit(ORDER_TYPE_SELL, _Symbol, lots, price, price + tick, sellLoss)) return 0.0;
+   return MathMax(MathAbs(buyLoss), MathAbs(sellLoss)) / (lots * tick);
 }
 
-double QuantizePositiveLots(const double rawLots, const double capLots)
+int VolumeDigits(const double step)
 {
-   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
-   double step   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   if(minLot <= 0.0) minLot = 0.04;
-   if(step   <= 0.0) step   = 0.04;
-   if(maxLot <= 0.0) maxLot = 100.0;
+   for(int digits = 0; digits < 8; digits++)
+      if(MathAbs(NormalizeDouble(step, digits) - step) < 1e-12) return digits;
+   return 8;
+}
 
-   double hi = MathMin(maxLot, capLots);
-   if(hi + 1e-9 < minLot) return 0.0;
-   double clamped = MathMax(minLot, MathMin(hi, rawLots));
-   double steps = MathRound((clamped - minLot) / step);
-   if(steps < 0.0) steps = 0.0;
-   double res = minLot + steps * step;
-   if(res > hi + 1e-9) res -= step;
-   return NormalizeDouble(MathMax(minLot, MathMin(hi, res)), 2);
+double FloorLots(const double raw, const double vmin, const double vstep)
+{
+   // Tolerate binary representation error at an exact grid boundary.
+   double steps = MathFloor((raw - vmin) / vstep + 1e-9);
+   int digits = MathMax(VolumeDigits(vmin), VolumeDigits(vstep));
+   return NormalizeDouble(vmin + steps * vstep, digits);
+}
+
+double QuantizePositiveLots(const double rawLots, const double capLots, const bool allowUpscale = true)
+{
+   double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double vmax = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double vstep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double cap = MathMin(vmax, capLots);
+   if(vmin <= 0.0 || vstep <= 0.0 || cap + 1e-9 < vmin || rawLots <= 0.0) return 0.0;
+   if(rawLots + 1e-9 < vmin)
+   {
+      if(!allowUpscale) return 0.0;
+      if(!InpAllowMinLotUpscale || vmin / rawLots > InpMaxUpscaleRatio)
+      {
+         PrintFormat("AuLab: entry skipped, minimum %.8f lots exceeds allowed risk for %.8f lots", vmin, rawLots);
+         return 0.0;
+      }
+      return vmin;
+   }
+   return FloorLots(MathMax(vmin, MathMin(rawLots, cap)), vmin, vstep);
+}
+
+int OrderSide(const ENUM_ORDER_TYPE type)
+{
+   switch(type)
+   {
+      case ORDER_TYPE_BUY:
+      case ORDER_TYPE_BUY_LIMIT:
+      case ORDER_TYPE_BUY_STOP:
+      case ORDER_TYPE_BUY_STOP_LIMIT: return 1;
+      case ORDER_TYPE_SELL:
+      case ORDER_TYPE_SELL_LIMIT:
+      case ORDER_TYPE_SELL_STOP:
+      case ORDER_TYPE_SELL_STOP_LIMIT: return -1;
+   }
+   return 0;
+}
+
+bool EntryOrderCheck(MqlTradeRequest &req, const double eaGrossAfter, const double symbolGrossAfter,
+                     const double directionalAfter)
+{
+   double directionLots = directionalAfter;
+   int side = OrderSide(req.type);
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if(OrderGetTicket(i) == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
+      if(OrderSide((ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE)) == side)
+         directionLots += OrderGetDouble(ORDER_VOLUME_CURRENT);
+   }
+
+   double limit = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_LIMIT);
+   if(eaGrossAfter > InpMaxTotalLots + 1e-9 || symbolGrossAfter > InpMaxTotalLots + 1e-9 ||
+      (limit > 0.0 && directionLots > limit + 1e-9))
+   {
+      Print("AuLab: entry skipped, EA or symbol volume limit reached");
+      return false;
+   }
+
+   MqlTradeCheckResult check = {};
+   if(!OrderCheck(req, check) || (check.retcode != 0 && check.retcode != TRADE_RETCODE_DONE) ||
+      check.margin_free <= AccountInfoDouble(ACCOUNT_EQUITY) * InpMinFreeMarginPct / 100.0)
+   {
+      PrintFormat("AuLab: entry OrderCheck blocked ret=%u free=%.2f (%s)",
+                  check.retcode, check.margin_free, check.comment);
+      return false;
+   }
+   return true;
+}
+
+bool ConfirmedDeal()
+{
+   uint retcode = g_trade.ResultRetcode();
+   return (retcode == TRADE_RETCODE_DONE || retcode == TRADE_RETCODE_DONE_PARTIAL) &&
+          g_trade.ResultVolume() > 0.0;
+}
+
+bool UncertainExecution(const uint retcode)
+{
+   return retcode == TRADE_RETCODE_TIMEOUT || retcode == TRADE_RETCODE_CONNECTION ||
+          retcode == TRADE_RETCODE_PLACED;
+}
+
+void MarketRequest(MqlTradeRequest &req, const int side, const double volume,
+                   const ulong magic, const double sl, const string comment)
+{
+   ZeroMemory(req);
+   req.action = TRADE_ACTION_DEAL;
+   req.symbol = _Symbol;
+   req.magic = magic;
+   req.type = (side > 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   req.volume = volume;
+   req.price = SymbolInfoDouble(_Symbol, side > 0 ? SYMBOL_ASK : SYMBOL_BID);
+   req.sl = sl;
+   req.deviation = InpSlippagePoints;
+   req.type_filling = g_fillingMode;
+   req.comment = comment;
+}
+
+ulong ExecutionClock()
+{
+   return MQLInfoInteger(MQL_TESTER) ? (ulong)TimeCurrent() * 1000 : GetTickCount64();
+}
+
+bool TradeSessionOpen()
+{
+   if(!MQLInfoInteger(MQL_TESTER) && !TerminalInfoInteger(TERMINAL_CONNECTED)) return false;
+   MqlDateTime now;
+   TimeToStruct(TimeCurrent(), now);
+   int seconds = now.hour * 3600 + now.min * 60 + now.sec;
+   // Session times are seconds from midnight and may cross midnight.
+   bool listed = false;
+   datetime from, to;
+   for(int previous = 0; previous <= 1; previous++)
+   {
+      ENUM_DAY_OF_WEEK day = (ENUM_DAY_OF_WEEK)((now.day_of_week + 7 - previous) % 7);
+      for(uint session = 0; SymbolInfoSessionTrade(_Symbol, day, session, from, to); session++)
+      {
+         if(previous == 0) listed = true;
+         int start = (int)from;
+         int end = (int)to;
+         if(end <= start) end += 86400;
+         int elapsed = seconds + previous * 86400;
+         if(elapsed >= start && elapsed < end) return true;
+      }
+   }
+   // Some symbols expose no session table. Let the server decide on a live tick.
+   if(!listed)
+   {
+      for(int day = 0; day < 7; day++)
+         if(SymbolInfoSessionTrade(_Symbol, (ENUM_DAY_OF_WEEK)day, 0, from, to)) return false;
+      return true;
+   }
+   return false;
 }
 
 double CalcDynamicLegLots(const double atrVal, const double baseRiskPct, const double iarRank, const double convMult, const double remainingCap)
@@ -344,12 +609,12 @@ void RunSuperTrendSeries(const double &h[], const double &l[], const double &c[]
 //+------------------------------------------------------------------+
 //| Master Causal Evaluation of All 3 Orthogonal Legs                |
 //+------------------------------------------------------------------+
-bool ComputeAllIndicatorsAndSignals()
+bool ComputeAllIndicatorsAndSignals(const int shift)
 {
    const int NEED = 750;
    MqlRates rates[];
    ArraySetAsSeries(rates, false);
-   int copied = CopyRates(_Symbol, InpTimeframe, 1, NEED, rates);
+   int copied = CopyRates(_Symbol, PERIOD_H1, shift, NEED, rates);
    if(copied < 400) return false;
 
    double o[], h[], l[], c[];
@@ -447,7 +712,7 @@ bool ComputeAllIndicatorsAndSignals()
          bc = c[i];
       }
    }
-   datetime liveBarTime = iTime(_Symbol, InpTimeframe, 0);
+   datetime liveBarTime = iTime(_Symbol, PERIOD_H1, shift - 1);
    long liveBucket = (liveBarTime > 0) ? Xau8hBucketId(liveBarTime) : Xau8hBucketId((datetime)((long)rates[last].time + 3600));
    bool sealedNow = (curB >= 0 && firstPartialSkipped && liveBucket != curB);
    if(sealedNow && mCount < 150)
@@ -478,7 +743,7 @@ bool ComputeAllIndicatorsAndSignals()
          g_st8hLine = stLine8;
 
          long latestSealedId = mbId[mlst];
-         if(latestSealedId > g_last8hBucketId)
+         if(sealedNow && latestSealedId == curB)
          {
             g_sealed8hNow = true;
             g_st8hFlip = stFlip8;
@@ -494,7 +759,6 @@ bool ComputeAllIndicatorsAndSignals()
                if((double)side8 * (mc[mlst] - sma24) > 0.0 && (double)side8 * qsum6 > 0.0)
                   g_legSignal[1] = side8;
             }
-            g_last8hBucketId = latestSealedId;
          }
       }
    }
@@ -550,22 +814,54 @@ bool GetLegRealPosition(const int idx, ulong &ticketOut, int &sideOut, double &v
    return false;
 }
 
+bool SelectOwnedTicket(const ulong ticket, const int leg)
+{
+   return ticket != 0 && PositionSelectByTicket(ticket) &&
+          PositionGetString(POSITION_SYMBOL) == _Symbol &&
+          (ulong)PositionGetInteger(POSITION_MAGIC) == LegMagic(leg);
+}
+
+bool HasLegOrder(const int leg)
+{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+      if(OrderGetTicket(i) != 0 && OrderGetString(ORDER_SYMBOL) == _Symbol &&
+         (ulong)OrderGetInteger(ORDER_MAGIC) == LegMagic(leg)) return true;
+   return false;
+}
+
 double TotalEaGrossLots()
 {
    double total = 0.0;
-   for(int i = 0; i < 3; i++)
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      ulong tk; int side; double vol, entry, sl, pnl;
-      if(GetLegRealPosition(i, tk, side, vol, entry, sl, pnl))
-         total += vol;
+      if(PositionGetTicket(i) == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      ulong magic = (ulong)PositionGetInteger(POSITION_MAGIC);
+      if(magic >= LegMagic(0) && magic <= LegMagic(2)) total += PositionGetDouble(POSITION_VOLUME);
    }
-   return NormalizeDouble(total, 2);
+   return total;
 }
 
-double ComputeCatastropheSlPrice(const int side, const double refPx, const double lots)
+bool CheckLegEntry(MqlTradeRequest &req)
+{
+   double symbolGross = req.volume;
+   double directional = req.volume;
+   int side = OrderSide(req.type);
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(PositionGetTicket(i) == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      double volume = PositionGetDouble(POSITION_VOLUME);
+      symbolGross += volume;
+      int positionSide = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1;
+      if(positionSide == side) directional += volume;
+   }
+   return EntryOrderCheck(req, TotalEaGrossLots() + req.volume, symbolGross, directional);
+}
+
+double ComputeCatastropheSlPrice(const int side, const double refPx, const double lots, const bool strict)
 {
    if(g_atr14 <= 1e-12 || lots <= 0.0) return 0.0;
    double perPrice = PriceValuePerLot();
+   if(strict && InpMaxLossUsdPerLeg > 0.0 && perPrice <= 0.0) return 0.0;
    double dist = 0.0;
    if(InpCatastropheSlAtr > 0.0) dist = InpCatastropheSlAtr * g_atr14;
    if(InpMaxLossUsdPerLeg > 0.0 && perPrice > 1e-9)
@@ -575,87 +871,176 @@ double ComputeCatastropheSlPrice(const int side, const double refPx, const doubl
    }
    if(dist <= 0.0) return 0.0;
 
-   double pt = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
-   int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
-   double stopLvl = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * pt;
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-
-   double sl = (side > 0) ? (refPx - dist) : (refPx + dist);
-   if(side > 0) sl = MathMin(sl, bid - stopLvl - 5.0 * pt);
-   else         sl = MathMax(sl, ask + stopLvl + 5.0 * pt);
-   return NormalizeDouble(sl, digits);
-}
-
-bool CloseLegPosition(const int idx, const string reason)
-{
-   ulong targetMagic = LegMagic(idx);
-   bool allOk = true;
-   int closedCnt = 0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(point <= 0.0 || tick <= 0.0) return 0.0;
+   double stopDist = MathMax(point, SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * point);
+   double quote = SymbolInfoDouble(_Symbol, side > 0 ? SYMBOL_BID : SYMBOL_ASK);
+   if(quote <= 0.0) return 0.0;
+   double sl = refPx - side * dist;
+   double limit = quote - side * stopDist;
+   if(strict)
    {
-      ulong tk = PositionGetTicket(i);
-      if(tk == 0 || !PositionSelectByTicket(tk)) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != targetMagic) continue;
-
-      g_trade.SetExpertMagicNumber(targetMagic);
-      if(g_trade.PositionClose(tk, (ulong)InpSlippagePoints))
-      {
-         closedCnt++;
-         PrintFormat("[AuLab HedgePro3] 腿%d 平仓成功 #%I64u (Magic=%I64u) 原因=%s", idx + 1, tk, targetMagic, reason);
-      }
-      else
-      {
-         allOk = false;
-         PrintFormat("[AuLab HedgePro3] 腿%d 平仓失败 #%I64u ret=%u", idx + 1, tk, g_trade.ResultRetcode());
-      }
+      sl = (side > 0 ? MathCeil(sl / tick) : MathFloor(sl / tick)) * tick;
+      if(side * (sl - limit) > point * 1e-6) return 0.0;
    }
-   return (closedCnt > 0 && allOk);
+   else
+   {
+      sl = side > 0 ? MathMin(sl, limit) : MathMax(sl, limit);
+      sl = (side > 0 ? MathFloor(sl / tick) : MathCeil(sl / tick)) * tick;
+   }
+   return NormalizeDouble(sl, _Digits);
 }
 
-bool OpenLegPosition(const int idx, const int side, const double lots)
+void ArmPendingExit(const int leg, const datetime bar, const string reason)
 {
-   if(side == 0 || lots <= 0.0) return false;
-   long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
-   if(InpMaxSpreadPoints > 0 && spread > InpMaxSpreadPoints)
+   if(g_pendingExit[leg] != 0) return;
+   ulong ticket; int side; double volume, entry, sl, pnl;
+   if(!GetLegRealPosition(leg, ticket, side, volume, entry, sl, pnl)) return;
+   g_pendingPosition[leg] = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+   g_pendingExit[leg] = bar;
+   g_nextExitAttempt[leg] = 0;
+   PrintFormat("AuLab: exit armed magic=%I64u bar=%s reason=%s",
+               LegMagic(leg), TimeToString(bar), reason);
+}
+
+bool PendingPositionClosed(const int leg)
+{
+   ulong identifier = g_pendingPosition[leg];
+   if(identifier == 0) return true;
+   if(!HistorySelectByPosition(identifier)) return false;
+   double opened = 0.0, closed = 0.0;
+   for(int i = 0; i < HistoryDealsTotal(); i++)
    {
-      PrintFormat("[AuLab HedgePro3] 腿%d 点差过高 %d > %d，跳过本次开仓", idx + 1, (int)spread, InpMaxSpreadPoints);
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0) continue;
+      double volume = HistoryDealGetDouble(deal, DEAL_VOLUME);
+      long entry = HistoryDealGetInteger(deal, DEAL_ENTRY);
+      if(entry == DEAL_ENTRY_IN) opened += volume;
+      else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY) closed += volume;
+   }
+   return opened > 0.0 && closed + 1e-9 >= opened;
+}
+
+bool ReconcilePendingLeg(const int leg)
+{
+   if(g_pendingExit[leg] == 0 || g_entryIntent[leg] != 0 || HasLegOrder(leg)) return false;
+   ulong ticket; int side; double volume, entry, sl, pnl;
+   if(GetLegRealPosition(leg, ticket, side, volume, entry, sl, pnl) || !PendingPositionClosed(leg))
+      return false;
+   g_pendingExit[leg] = 0;
+   g_pendingPosition[leg] = 0;
+   return true;
+}
+
+void RetryPendingExits()
+{
+   if(!MQLInfoInteger(MQL_TESTER) && !TerminalInfoInteger(TERMINAL_CONNECTED)) return;
+   ulong now = ExecutionClock();
+   bool changed = false;
+   for(int leg = 0; leg < 3; leg++)
+   {
+      if(g_pendingExit[leg] == 0 || now < g_nextExitAttempt[leg] || HasLegOrder(leg)) continue;
+      ulong ticket; int side; double volume, entry, sl, pnl;
+      if(!GetLegRealPosition(leg, ticket, side, volume, entry, sl, pnl))
+      {
+         if(ReconcilePendingLeg(leg)) changed = true;
+         continue;
+      }
+      if(!TradeSessionOpen()) continue;
+
+      g_nextExitAttempt[leg] = now + 5000;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         ulong current = PositionGetTicket(i);
+         if(!SelectOwnedTicket(current, leg)) continue;
+         g_trade.SetExpertMagicNumber(LegMagic(leg));
+         g_trade.PositionClose(current, InpSlippagePoints);
+         uint retcode = g_trade.ResultRetcode();
+         bool filled = ConfirmedDeal();
+         bool remaining = SelectOwnedTicket(current, leg);
+         PrintFormat("AuLab: exit ticket=%I64u ret=%u confirmed=%d remaining=%d",
+                     current, retcode, (int)filled, (int)remaining);
+         if(UncertainExecution(retcode))
+         {
+            g_nextExitAttempt[leg] = now + 30000;
+            break;
+         }
+      }
+      if(ReconcilePendingLeg(leg)) changed = true;
+   }
+   if(changed) SaveAuxState();
+}
+
+bool OpenLegPosition(const int leg, const int side, const double lots)
+{
+   if(side == 0 || lots <= 0.0 || g_pendingExit[leg] != 0 || !TradeSessionOpen()) return false;
+   for(int i = 0; i < 3; i++)
+      if(g_entryIntent[i] != 0 || HasLegOrder(i)) return false;
+   if(InpMaxSpreadPoints > 0 && SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) > InpMaxSpreadPoints)
+      return false;
+
+   MqlTradeRequest req;
+   double price = SymbolInfoDouble(_Symbol, side > 0 ? SYMBOL_ASK : SYMBOL_BID);
+   double sl = ComputeCatastropheSlPrice(side, price, lots, true);
+   if(DisasterSlEnabled() && sl <= 0.0) return false;
+   MarketRequest(req, side, lots, LegMagic(leg), sl, LegComment(leg));
+   req.price = price;
+   if(!CheckLegEntry(req)) return false;
+
+   g_entryIntent[leg] = TimeCurrent();
+   if(!SaveAuxState())
+   {
+      g_entryIntent[leg] = 0;
       return false;
    }
-
-   double refPx = (side > 0) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double slPx  = ComputeCatastropheSlPrice(side, refPx, lots);
-
-   ulong magic = LegMagic(idx);
-   g_trade.SetExpertMagicNumber(magic);
-   string cmt = LegComment(idx);
-   bool ok = (side > 0)
-             ? g_trade.Buy(lots, _Symbol, 0.0, slPx, 0.0, cmt)
-             : g_trade.Sell(lots, _Symbol, 0.0, slPx, 0.0, cmt);
-   if(ok)
-      PrintFormat("[AuLab HedgePro3] 腿%d 开%s %.2f手 Magic=%I64u 灾害SL=%.2f",
-                  idx + 1, side > 0 ? "多" : "空", lots, magic, slPx);
-   else
-      PrintFormat("[AuLab HedgePro3] 腿%d 开仓失败 side=%d lots=%.2f ret=%u",
-                  idx + 1, side, lots, g_trade.ResultRetcode());
-   return ok;
+   g_trade.SetExpertMagicNumber(req.magic);
+   g_trade.PositionOpen(req.symbol, req.type, req.volume, req.price, req.sl, 0.0, req.comment);
+   uint retcode = g_trade.ResultRetcode();
+   ulong ticket; int liveSide; double volume, entry, liveSl, pnl;
+   bool filled = ConfirmedDeal();
+   bool opened = filled && GetLegRealPosition(leg, ticket, liveSide, volume, entry, liveSl, pnl) &&
+                 liveSide == side && volume > 0.0;
+   if(opened || (!filled && !UncertainExecution(retcode))) g_entryIntent[leg] = 0;
+   PrintFormat("AuLab: entry magic=%I64u requested=%.8f ret=%u confirmed_open=%d",
+               req.magic, lots, retcode, (int)opened);
+   return opened;
 }
 
-void EnsureLegCatastropheSl(const int idx)
+bool DisasterSlEnabled()
 {
-   if(InpCatastropheSlAtr <= 0.0 && InpMaxLossUsdPerLeg <= 0.0) return;
-   ulong tk; int side; double vol, entry, curSl, pnl;
-   if(!GetLegRealPosition(idx, tk, side, vol, entry, curSl, pnl)) return;
-   if(curSl > 0.0) return; // already protected at entry
+   return InpCatastropheSlAtr > 0.0 || InpMaxLossUsdPerLeg > 0.0;
+}
 
-   double slPx = ComputeCatastropheSlPrice(side, entry, vol);
-   if(slPx <= 0.0) return;
-   if(!PositionSelectByTicket(tk)) return;
-   double tp = PositionGetDouble(POSITION_TP);
-   g_trade.SetExpertMagicNumber(LegMagic(idx));
-   if(g_trade.PositionModify(tk, slPx, tp))
-      PrintFormat("[AuLab HedgePro3] 腿%d 补挂服务端灾害硬止损 #%I64u SL=%.2f", idx + 1, tk, slPx);
+bool MaintainProtection(const bool repair)
+{
+   if(!DisasterSlEnabled()) return true;
+   bool protectedAll = true;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      ulong magic = (ulong)PositionGetInteger(POSITION_MAGIC);
+      if(magic < LegMagic(0) || magic > LegMagic(2) || PositionGetDouble(POSITION_SL) > 0.0) continue;
+      int leg = (int)(magic - LegMagic(0));
+      int side = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1;
+      if(repair && g_atr14 > 0.0 && TradeSessionOpen())
+      {
+         double sl = ComputeCatastropheSlPrice(side, PositionGetDouble(POSITION_PRICE_OPEN),
+                                               PositionGetDouble(POSITION_VOLUME), false);
+         double tp = PositionGetDouble(POSITION_TP);
+         if(sl > 0.0)
+         {
+            g_trade.SetExpertMagicNumber(magic);
+            g_trade.PositionModify(ticket, sl, tp);
+            uint retcode = g_trade.ResultRetcode();
+            if(!SelectOwnedTicket(ticket, leg) || PositionGetDouble(POSITION_SL) > 0.0) continue;
+            PrintFormat("AuLab: disaster SL repair unconfirmed ticket=%I64u ret=%u", ticket, retcode);
+         }
+      }
+      protectedAll = false;
+   }
+   return protectedAll;
 }
 
 //+------------------------------------------------------------------+
@@ -828,9 +1213,313 @@ void RenderDashboard()
 //+------------------------------------------------------------------+
 //| Lifecycle & Bar Close Engine                                     |
 //+------------------------------------------------------------------+
+void EvaluateExits(const int shift, const datetime bar)
+{
+   double closePx = iClose(_Symbol, PERIOD_H1, shift);
+   // 1. Evaluate independent EXITS on each leg's real MT5 ticket (NEVER blocked by macro guard!)
+   // Leg 0 (First-2h IB): Wide 1h SuperTrend(14, 4.5) flip exit
+   {
+      ulong tk; int side; double vol, entry, sl, pnl;
+      if(bar <= g_lastProcessedBar[0] || g_pendingExit[0] != 0) {}
+      else if(GetLegRealPosition(0, tk, side, vol, entry, sl, pnl))
+      {
+         datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
+         if(opened < bar + 3600)
+         {
+            if(!InpEnableLeg1_First2hIb)
+               ArmPendingExit(0, bar, "leg_disabled");
+            else if(g_st1hFlip == -side)
+               ArmPendingExit(0, bar, "supertrend_1h_flip");
+         }
+      }
+   }
+
+   // Leg 1 (+0h 8H Contango Qstick): 8H SuperTrend(10, 2.5) flip exit on 8H seal
+   {
+      ulong tk; int side; double vol, entry, sl, pnl;
+      if(bar <= g_lastProcessedBar[1] || g_pendingExit[1] != 0) {}
+      else if(GetLegRealPosition(1, tk, side, vol, entry, sl, pnl))
+      {
+         datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
+         if(opened < bar + 3600)
+         {
+            if(!InpEnableLeg2_Mtf8hCont)
+               ArmPendingExit(1, bar, "leg_disabled");
+            else if(g_sealed8hNow && g_st8hFlip == -side)
+               ArmPendingExit(1, bar, "supertrend_8h_flip");
+         }
+      }
+   }
+
+   // Leg 2 (1h Contango TR Drift): Pure 5.0 ATR close-based Chandelier exit (keyed by real ticket!)
+   {
+      ulong tk; int side; double vol, entry, sl, pnl;
+      if(bar <= g_lastProcessedBar[2] || g_pendingExit[2] != 0) {}
+      else if(GetLegRealPosition(2, tk, side, vol, entry, sl, pnl))
+      {
+         datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
+         if(opened < bar + 3600)
+         {
+            if((ulong)PositionGetInteger(POSITION_IDENTIFIER) != g_l3PeakTicket)
+            {
+               g_l3PeakTicket = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+               g_l3PeakClose  = closePx;
+               g_l3PeakReady  = true;
+            }
+            else if(!g_l3PeakReady)
+            {
+               g_l3PeakClose = closePx;
+               g_l3PeakReady = true;
+            }
+            else
+            {
+               g_l3PeakClose = (side > 0) ? MathMax(g_l3PeakClose, closePx) : MathMin(g_l3PeakClose, closePx);
+            }
+            double w = 5.0 * g_atr14;
+            g_l3ChandStop = (side > 0) ? (g_l3PeakClose - w) : (g_l3PeakClose + w);
+
+            if(!InpEnableLeg3_ContangoTr)
+               ArmPendingExit(2, bar, "leg_disabled");
+            else if((double)side * (g_l3PeakClose - closePx) >= w)
+               ArmPendingExit(2, bar, "chandelier_5atr_exit");
+         }
+      }
+      else
+      {
+         g_l3PeakTicket = 0;
+         g_l3PeakClose  = 0.0;
+         g_l3PeakReady  = false;
+         g_l3ChandStop  = 0.0;
+      }
+   }
+
+}
+
+void EvaluateEntries(const int shift, const datetime bar)
+{
+   double closePx = iClose(_Symbol, PERIOD_H1, shift);
+   int dayKey = XauTradingDayKey(bar);
+   // Leg 0: First-2h IB x CLV
+   {
+      ulong tk; int side; double vol, entry, sl, pnl;
+      bool hasPos = GetLegRealPosition(0, tk, side, vol, entry, sl, pnl);
+      if(InpEnableLeg1_First2hIb && !hasPos && g_legSignal[0] != 0 && g_lastEntryDay[0] != dayKey)
+      {
+         double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
+         double lots0 = CalcDynamicLegLots(g_atr14, 0.25, g_iarRank1h, g_convScale, rem);
+         if(lots0 > 0.0 && OpenLegPosition(0, g_legSignal[0], lots0))
+            g_lastEntryDay[0] = dayKey;
+      }
+   }
+
+   // Leg 1: +0h 8H Contango x Qstick (only on 8H seal)
+   {
+      ulong tk; int side; double vol, entry, sl, pnl;
+      bool hasPos = GetLegRealPosition(1, tk, side, vol, entry, sl, pnl);
+      if(InpEnableLeg2_Mtf8hCont && g_sealed8hNow && !hasPos && g_legSignal[1] != 0 && g_lastEntryDay[1] != dayKey)
+      {
+         double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
+         double lots1 = CalcDynamicLegLots(g_atr14_8h, 0.50, g_iarRank8h, 1.0, rem);
+         if(lots1 > 0.0 && OpenLegPosition(1, g_legSignal[1], lots1))
+            g_lastEntryDay[1] = dayKey;
+      }
+   }
+
+   // Leg 2: 1h Contango x TR Drift
+   {
+      ulong tk; int side; double vol, entry, sl, pnl;
+      bool hasPos = GetLegRealPosition(2, tk, side, vol, entry, sl, pnl);
+      if(InpEnableLeg3_ContangoTr && !hasPos && g_legSignal[2] != 0 && g_lastEntryDay[2] != dayKey)
+      {
+         double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
+         double lots2 = CalcDynamicLegLots(g_atr14, 0.25, g_iarRank1h, 1.0, rem);
+         if(lots2 > 0.0 && OpenLegPosition(2, g_legSignal[2], lots2))
+         {
+            g_lastEntryDay[2] = dayKey;
+            g_l3PeakReady = false;
+            g_l3ChandStop = closePx - (double)g_legSignal[2] * 5.0 * g_atr14;
+         }
+      }
+   }
+   SaveAuxState();
+}
+
+bool PrepareBarReplay(const datetime latest)
+{
+   for(int leg = 0; leg < 3; leg++)
+   {
+      ulong ticket; int side; double volume, entry, sl, pnl;
+      if(!GetLegRealPosition(leg, ticket, side, volume, entry, sl, pnl))
+      {
+         g_lastProcessedBar[leg] = latest;
+         continue;
+      }
+      if(g_lastProcessedBar[leg] != 0) continue;
+      // An upgrade with no bookmark can reconstruct exits from the position's opening bar.
+      datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
+      int shift = iBarShift(_Symbol, PERIOD_H1, opened, false);
+      if(shift < 0) return false;
+      g_lastProcessedBar[leg] = iTime(_Symbol, PERIOD_H1, shift + 1);
+      if(g_lastProcessedBar[leg] <= 0) return false;
+   }
+   return true;
+}
+
+void RecordEntryDay(const int leg, const datetime time)
+{
+   int shift = iBarShift(_Symbol, PERIOD_H1, time, false);
+   datetime signal = shift < 0 ? 0 : iTime(_Symbol, PERIOD_H1, shift + 1);
+   if(signal > 0) g_lastEntryDay[leg] = MathMax(g_lastEntryDay[leg], XauTradingDayKey(signal));
+}
+
+void ReconcileEntryIntents()
+{
+   if(!MQLInfoInteger(MQL_TESTER) && !TerminalInfoInteger(TERMINAL_CONNECTED)) return;
+   datetime now = TimeCurrent();
+   datetime oldest = now;
+   for(int i = 0; i < 3; i++)
+      if(g_entryIntent[i] != 0 && g_entryIntent[i] < oldest) oldest = g_entryIntent[i];
+   if(oldest == now || !HistorySelect(oldest, now)) return;
+
+   bool changed = false;
+   for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
+   {
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0 || HistoryDealGetString(deal, DEAL_SYMBOL) != _Symbol ||
+         HistoryDealGetInteger(deal, DEAL_ENTRY) != DEAL_ENTRY_IN ||
+         HistoryDealGetDouble(deal, DEAL_VOLUME) <= 0.0) continue;
+      ulong magic = (ulong)HistoryDealGetInteger(deal, DEAL_MAGIC);
+      if(magic < LegMagic(0) || magic > LegMagic(2)) continue;
+      int leg = (int)(magic - LegMagic(0));
+      datetime dealTime = (datetime)HistoryDealGetInteger(deal, DEAL_TIME);
+      if(g_entryIntent[leg] == 0 || dealTime < g_entryIntent[leg]) continue;
+      RecordEntryDay(leg, g_entryIntent[leg]);
+      g_entryIntent[leg] = 0;
+      changed = true;
+   }
+   for(int leg = 0; leg < 3; leg++)
+   {
+      if(g_entryIntent[leg] != 0 && now - g_entryIntent[leg] > 30 && !HasLegOrder(leg))
+      {
+         g_entryIntent[leg] = 0;
+         changed = true;
+      }
+   }
+   if(changed) SaveAuxState();
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+{
+   if(!g_initialized || trans.type != TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(trans.deal) ||
+      HistoryDealGetString(trans.deal, DEAL_SYMBOL) != _Symbol) return;
+   ulong magic = (ulong)HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
+   int leg = (int)(magic - LegMagic(0));
+   if(magic < LegMagic(0) || magic > LegMagic(2))
+   {
+      ulong identifier = (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
+      leg = -1;
+      for(int i = 0; i < 3; i++)
+         if(g_pendingPosition[i] != 0 && g_pendingPosition[i] == identifier) leg = i;
+      if(leg < 0) return;
+   }
+
+   PrintFormat("AuLab: broker deal=%I64u position=%I64u volume=%.8f reason=%s",
+               trans.deal, trans.position, HistoryDealGetDouble(trans.deal, DEAL_VOLUME),
+               EnumToString((ENUM_DEAL_REASON)HistoryDealGetInteger(trans.deal, DEAL_REASON)));
+   if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) == DEAL_ENTRY_IN &&
+      HistoryDealGetDouble(trans.deal, DEAL_VOLUME) > 0.0)
+   {
+      datetime intended = g_entryIntent[leg];
+      if(intended == 0) intended = (datetime)HistoryDealGetInteger(trans.deal, DEAL_TIME);
+      RecordEntryDay(leg, intended);
+      g_entryIntent[leg] = 0;
+   }
+   ReconcilePendingLeg(leg);
+   SaveAuxState();
+   MaintainProtection(true);
+}
+
+void ReportRecoveryBlocked(const string reason)
+{
+   if(!g_recoveryWarning) Print("AuLab: ", reason, "; new entries blocked");
+   g_recoveryWarning = true;
+   g_suppressEntries = true;
+}
+
+void ProcessClosedBars()
+{
+   if(!MQLInfoInteger(MQL_TESTER) && !TerminalInfoInteger(TERMINAL_CONNECTED)) return;
+   if(!SeriesInfoInteger(_Symbol, PERIOD_H1, SERIES_SYNCHRONIZED)) return;
+   datetime latest = iTime(_Symbol, PERIOD_H1, 1);
+   if(latest <= 0) return;
+   if(g_recovery && !PrepareBarReplay(latest))
+   {
+      ReportRecoveryBlocked("H1 recovery data or broker reconciliation unavailable");
+      return;
+   }
+
+   int oldestShift = 1;
+   for(int leg = 0; leg < 3; leg++)
+   {
+      int cursorShift = iBarShift(_Symbol, PERIOD_H1, g_lastProcessedBar[leg], true);
+      if(cursorShift < 1)
+      {
+         ReportRecoveryBlocked("missing H1 checkpoint history");
+         return;
+      }
+      oldestShift = MathMax(oldestShift, cursorShift - 1);
+   }
+   datetime currentOpen = iTime(_Symbol, PERIOD_H1, 0);
+   bool fresh = currentOpen > 0 && TimeCurrent() >= currentOpen && TimeCurrent() - currentOpen <= 60;
+   bool replay = g_recovery || oldestShift > 1 || g_suppressEntries || !fresh;
+   if(replay) g_suppressEntries = true;
+   int lastShift = MathMax(1, oldestShift - 23);
+   for(int shift = oldestShift; shift >= lastShift; shift--)
+   {
+      datetime bar = iTime(_Symbol, PERIOD_H1, shift);
+      bool unprocessed = false;
+      for(int leg = 0; leg < 3; leg++)
+         if(bar > g_lastProcessedBar[leg]) unprocessed = true;
+      if(!unprocessed && g_indReady) continue;
+      if(!ComputeAllIndicatorsAndSignals(shift))
+      {
+         ReportRecoveryBlocked("H1 indicator history unavailable");
+         return;
+      }
+      if(!unprocessed) continue;
+
+      EvaluateExits(shift, bar);
+      for(int leg = 0; leg < 3; leg++)
+         if(bar > g_lastProcessedBar[leg]) g_lastProcessedBar[leg] = bar;
+      bool saved = SaveAuxState();
+      if(!replay) RetryPendingExits();
+      if(saved && !replay && shift == 1 && !g_stateDirty && MaintainProtection(false) &&
+         !IsMacroEntryBlocked(TimeCurrent(), g_macroStatusTxt))
+         EvaluateEntries(shift, bar);
+   }
+   if(lastShift == 1)
+   {
+      if(g_recovery) SaveAuxState();
+      g_recovery = false;
+      g_suppressEntries = false;
+      g_recoveryWarning = false;
+   }
+}
+
 int OnInit()
 {
    g_initialized = false;
+   g_recovery = true;
+   g_suppressEntries = true;
+   if(InpTimeframe != PERIOD_H1 || _Period != PERIOD_H1 ||
+      InpBrokerUtcOffsetHours < -12 || InpBrokerUtcOffsetHours > 14 ||
+      InpBrokerDstMode < 0 || InpBrokerDstMode > 2 ||
+      InpMaxUpscaleRatio < 1.0 || InpMinFreeMarginPct < 0.0 || InpMinFreeMarginPct > 100.0)
+   {
+      Alert("AuLab requires H1 chart and inputs, valid UTC/DST settings and valid sizing limits.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
 
    if(InpMagicNumber == 0)
    {
@@ -853,24 +1542,18 @@ int OnInit()
    if(!ResolveFillingMode(_Symbol, g_fillingMode))
       return INIT_FAILED;
 
+   g_trade.SetAsyncMode(false);
    g_trade.SetDeviationInPoints(InpSlippagePoints);
    g_trade.SetTypeFilling(g_fillingMode);
 
    LoadAuxState();
-   g_lastBarTime = iTime(_Symbol, InpTimeframe, 1);
-   if(g_lastBarTime > 0)
-   {
-      ComputeAllIndicatorsAndSignals();
-      IsMacroEntryBlocked(TimeCurrent(), g_macroStatusTxt);
-   }
-
-   // Ensure any existing EA tickets have catastrophe SL attached
-   for(int i = 0; i < 3; i++) EnsureLegCatastropheSl(i);
-
    g_initialized = true;
-   SaveAuxState();
+   ComputeAllIndicatorsAndSignals(1);
+   ReconcileEntryIntents();
+   ProcessClosedBars();
+   MaintainProtection(true);
    RenderDashboard();
-   PrintFormat("[AuLab HedgePro3 v2.10] Ready %s %s | Magics=%I64u/%I64u/%I64u | Dyn=%s Scale=%.2f MaxLeg=%.2f MaxTot=%.2f",
+   PrintFormat("[AuLab HedgePro3 v2.11] Ready %s %s | Magics=%I64u/%I64u/%I64u | Dyn=%s Scale=%.2f MaxLeg=%.2f MaxTot=%.2f",
                _Symbol, EnumToString(InpTimeframe), LegMagic(0), LegMagic(1), LegMagic(2),
                InpUseDynamicSizing ? "ON" : "OFF", InpRiskScale, InpMaxLotsPerLeg, InpMaxTotalLots);
    return INIT_SUCCEEDED;
@@ -878,7 +1561,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
-   if(g_initialized && reason != REASON_INITFAILED) SaveAuxState();
+   if(g_initialized && g_stateDirty && reason != REASON_INITFAILED) SaveAuxState();
    ObjectsDeleteAll(0, HudPrefix());
    Comment("");
 }
@@ -886,145 +1569,23 @@ void OnDeinit(const int reason)
 void OnTick()
 {
    if(!g_initialized) return;
-
-   datetime barTime = iTime(_Symbol, InpTimeframe, 1);
-   if(barTime <= 0 || barTime == g_lastBarTime)
+   RefreshLiveBrokerOffset();
+   if(g_stateDirty) SaveAuxState();
+   ReconcileEntryIntents();
+   RetryPendingExits();
+   ProcessClosedBars();
+   RetryPendingExits();
+   if(ExecutionClock() >= g_nextProtectionAttempt)
    {
-      datetime nowTs = TimeCurrent();
-      if(nowTs != g_lastHudTs)
-      {
-         g_lastHudTs = nowTs;
-         IsMacroEntryBlocked(nowTs, g_macroStatusTxt);
-         RenderDashboard();
-      }
-      return;
+      g_nextProtectionAttempt = ExecutionClock() + 5000;
+      MaintainProtection(true);
    }
-
-   if(!ComputeAllIndicatorsAndSignals()) return;
-   g_lastBarTime = barTime;
-
-   double closePx = iClose(_Symbol, InpTimeframe, 1);
-   if(closePx <= 0.0 || g_atr14 <= 1e-12) return;
-
-   int dayKey = XauTradingDayKey(barTime);
-   bool macroBlocked = IsMacroEntryBlocked(TimeCurrent(), g_macroStatusTxt);
-
-   // 1. Evaluate independent EXITS on each leg's real MT5 ticket (NEVER blocked by macro guard!)
-   // Leg 0 (First-2h IB): Wide 1h SuperTrend(14, 4.5) flip exit
+   datetime now = TimeCurrent();
+   if(now != g_lastHudTs)
    {
-      ulong tk; int side; double vol, entry, sl, pnl;
-      if(GetLegRealPosition(0, tk, side, vol, entry, sl, pnl))
-      {
-         if(!InpEnableLeg1_First2hIb)
-            CloseLegPosition(0, "leg_disabled");
-         else if(g_st1hFlip == -side)
-            CloseLegPosition(0, "supertrend_1h_flip");
-         else
-            EnsureLegCatastropheSl(0);
-      }
+      g_lastHudTs = now;
+      IsMacroEntryBlocked(now, g_macroStatusTxt);
+      RenderDashboard();
    }
-
-   // Leg 1 (+0h 8H Contango Qstick): 8H SuperTrend(10, 2.5) flip exit on 8H seal
-   {
-      ulong tk; int side; double vol, entry, sl, pnl;
-      if(GetLegRealPosition(1, tk, side, vol, entry, sl, pnl))
-      {
-         if(!InpEnableLeg2_Mtf8hCont)
-            CloseLegPosition(1, "leg_disabled");
-         else if(g_sealed8hNow && g_st8hFlip == -side)
-            CloseLegPosition(1, "supertrend_8h_flip");
-         else
-            EnsureLegCatastropheSl(1);
-      }
-   }
-
-   // Leg 2 (1h Contango TR Drift): Pure 5.0 ATR close-based Chandelier exit (keyed by real ticket!)
-   {
-      ulong tk; int side; double vol, entry, sl, pnl;
-      if(GetLegRealPosition(2, tk, side, vol, entry, sl, pnl))
-      {
-         if(tk != g_l3PeakTicket)
-         {
-            g_l3PeakTicket = tk;
-            g_l3PeakClose  = closePx;
-            g_l3PeakReady  = true;
-         }
-         else if(!g_l3PeakReady)
-         {
-            g_l3PeakClose = closePx;
-            g_l3PeakReady = true;
-         }
-         else
-         {
-            g_l3PeakClose = (side > 0) ? MathMax(g_l3PeakClose, closePx) : MathMin(g_l3PeakClose, closePx);
-         }
-         double w = 5.0 * g_atr14;
-         g_l3ChandStop = (side > 0) ? (g_l3PeakClose - w) : (g_l3PeakClose + w);
-
-         if(!InpEnableLeg3_ContangoTr)
-            CloseLegPosition(2, "leg_disabled");
-         else if((double)side * (g_l3PeakClose - closePx) >= w)
-            CloseLegPosition(2, "chandelier_5atr_exit");
-         else
-            EnsureLegCatastropheSl(2);
-      }
-      else
-      {
-         g_l3PeakTicket = 0;
-         g_l3PeakClose  = 0.0;
-         g_l3PeakReady  = false;
-         g_l3ChandStop  = 0.0;
-      }
-   }
-
-   // 2. Evaluate independent NEW ENTRIES per leg (only when that leg is flat & macro guard is GREEN)
-   if(!macroBlocked)
-   {
-      // Leg 0: First-2h IB x CLV
-      {
-         ulong tk; int side; double vol, entry, sl, pnl;
-         bool hasPos = GetLegRealPosition(0, tk, side, vol, entry, sl, pnl);
-         if(InpEnableLeg1_First2hIb && !hasPos && g_legSignal[0] != 0 && g_lastEntryDay[0] != dayKey)
-         {
-            double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
-            double lots0 = CalcDynamicLegLots(g_atr14, 0.25, g_iarRank1h, g_convScale, rem);
-            if(lots0 > 0.0 && OpenLegPosition(0, g_legSignal[0], lots0))
-               g_lastEntryDay[0] = dayKey;
-         }
-      }
-
-      // Leg 1: +0h 8H Contango x Qstick (only on 8H seal)
-      {
-         ulong tk; int side; double vol, entry, sl, pnl;
-         bool hasPos = GetLegRealPosition(1, tk, side, vol, entry, sl, pnl);
-         if(InpEnableLeg2_Mtf8hCont && g_sealed8hNow && !hasPos && g_legSignal[1] != 0 && g_lastEntryDay[1] != dayKey)
-         {
-            double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
-            double lots1 = CalcDynamicLegLots(g_atr14_8h, 0.50, g_iarRank8h, 1.0, rem);
-            if(lots1 > 0.0 && OpenLegPosition(1, g_legSignal[1], lots1))
-               g_lastEntryDay[1] = dayKey;
-         }
-      }
-
-      // Leg 2: 1h Contango x TR Drift
-      {
-         ulong tk; int side; double vol, entry, sl, pnl;
-         bool hasPos = GetLegRealPosition(2, tk, side, vol, entry, sl, pnl);
-         if(InpEnableLeg3_ContangoTr && !hasPos && g_legSignal[2] != 0 && g_lastEntryDay[2] != dayKey)
-         {
-            double rem = MathMax(0.0, InpMaxTotalLots - TotalEaGrossLots());
-            double lots2 = CalcDynamicLegLots(g_atr14, 0.25, g_iarRank1h, 1.0, rem);
-            if(lots2 > 0.0 && OpenLegPosition(2, g_legSignal[2], lots2))
-            {
-               g_lastEntryDay[2] = dayKey;
-               g_l3PeakReady = false;
-               g_l3ChandStop = closePx - (double)g_legSignal[2] * 5.0 * g_atr14;
-            }
-         }
-      }
-   }
-
-   SaveAuxState();
-   RenderDashboard();
 }
 //+------------------------------------------------------------------+
